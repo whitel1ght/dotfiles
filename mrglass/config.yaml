@@ -1,4 +1,4 @@
-# mrglass configuration — the merge-request dashboard built from
+# mrglass configuration — the merge-request tracker built from
 # ~/projects/mrglass and installed to ~/go/bin by `go install ./cmd/mrglass`.
 #
 # Every field is optional; upstream's defaults are in the repo's
@@ -7,32 +7,18 @@
 # NO CREDENTIALS IN THIS FILE. It is committed. JIRA_EMAIL and JIRA_API_TOKEN
 # come from ~/.secrets/secrets.env (JIRA_USER, JIRA_TOKEN): the mrglass function
 # in .zshrc passes them to this process only.
-# GitLab and GitHub auth belong to glab and gh, not here.
-
-# The ecfx repos are all on gitlab.com; mrglass reaches them through glab.
-forge: gitlab
+# GitLab auth belongs to glab, not here.
 
 # Matches ghostty, superfile, newsboat, fzf and nvim.
 theme: tokyonight
 
-# Where local clones live, so the `c` review can find the MR's repo and run
-# against a real checkout rather than the diff alone.
-projectsDir: ~/projects
-
 tickets:
-  # `J` on a selected MR opens its ticket. {key} is substituted with the
-  # matched key (ECFX-15234). Empty disables J — which is what an absent
-  # config amounts to, and why the key appeared to do nothing.
+  # `J` opens the selected MR's or feature's ticket. {key} is substituted with
+  # the matched key (ECFX-15234). Empty disables J.
   urlTemplate: "https://ecfxdev.atlassian.net/browse/{key}"
 
-  # Inline ticket status when an MR is expanded. This is what the Jira token
-  # actually buys: without status/jiraBaseURL the credentials are never used.
+  # Jira titles on feature headers and ticket status in the details. This is
+  # what the Jira token buys: without status/jiraBaseURL the credentials are
+  # never used.
   status: jira
   jiraBaseURL: "https://ecfxdev.atlassian.net"
-
-# `w` opens an MR's branch in a throwaway worktree. Left disabled: the command
-# below works, but tmux window management here is already handled by
-# tmux-claude-picker and fuzzmux, so enable it only if you want a second route.
-# worktree:
-#   openCommand: "tmux new-window -c {dir} {cmd}"
-#   workCmd: "claude"
