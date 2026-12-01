@@ -39,6 +39,9 @@
 #   team plugins  `team-plugins-sync` ($START_DAY_TEAM_PLUGINS_SYNC overrides
 #                 it), right after repos-sync in the same background job:
 #                 team Claude plugins updated to the clone, pi's skills by plink
+#   laptop watch  `laptop-watch finish --no-sync` then `laptop-watch unseen`
+#                 ($START_DAY_LAPTOP_WATCH overrides it), before repos-sync starts:
+#                 what the ThinkPad's evening /watch-mrs replied, held or skipped
 # Slack and the calendar come through claude.ai connectors, which the command
 # reads itself; there's no script access to either.
 set -euo pipefail
@@ -59,6 +62,15 @@ JQ_UTC='def utc: if test("Z$") or test("\\+00:?00$") then sub("\\.[0-9]+"; "") |
 '
 epoch_of() { date -j -u -f %Y-%m-%dT%H:%M:%SZ "$1" +%s 2>/dev/null || date -u -d "$1" +%s; }
 section() { printf '\n## %s\n\n' "$1"; }
+
+# Before repos-sync: finishing waits for a round still in flight, and repos-sync must see
+# what that round pushed.
+collect_laptop_watch() {
+  local lw="${START_DAY_LAPTOP_WATCH:-$HERE/laptop-watch}"
+  section "Laptop watch (last evening)"
+  "$lw" finish --no-sync >/dev/null 2>&1 || echo "laptop-watch finish failed (laptop away?); reports saved earlier follow"
+  "$lw" unseen 2>&1 || echo "laptop-watch unseen failed"
+}
 
 collect_carryover() {
   section "Carry-over from the last diary entry"
@@ -507,6 +519,7 @@ case "${1:-}" in
     else SINCE=$(iso $((now - 86400 - 10#$(date +%H) * 3600 - 10#$(date +%M) * 60 - 10#$(date +%S) + 8 * 3600))); fi
     mkdir -p "$STATE_DIR"; iso "$now" > "$STATE_DIR/pending"
     printf '# Since %s (%s local)\n' "$SINCE" "$(date -r "$(epoch_of "$SINCE")" '+%a %H:%M' 2>/dev/null || echo ?)"
+    collect_laptop_watch
     repos_out="$(mktemp)"; plugins_out="$(mktemp)"
     # team plugins after repos-sync, so they update from the clone it just fast-forwarded
     ( "${START_DAY_REPOS_SYNC:-$HERE/repos-sync}" >"$repos_out" 2>&1

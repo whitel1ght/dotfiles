@@ -33,7 +33,11 @@ when they depend on each other), MRs waiting on my review, Jira, `## Jira mentio
 (every comment or description on an ECFX ticket that mentioned me in the window, each
 `awaiting reply` or `replied`: I commented on the ticket after it), `## QA candidates`
 (other people's tickets in Ready for QA, each with its QA ledger state from the
-claude-components QA skills), and last `## Repos`:
+claude-components QA skills), `## Laptop watch (last evening)` (what the ThinkPad's
+evening `/watch-mrs` did, one line per round: `replied` needs nothing; a `HELD` or
+`SKIPPED` round's notes are still unanswered and also show under my open MRs, so plan
+them there, once, with "left by the laptop watch"; one line in the closing message says
+how many rounds it replied to), and last `## Repos`:
 `repos-sync` has fetched every GitLab repo in `~/projects` and fast-forwarded its default
 branch where that was safe, then `## Team plugins`: `team-plugins-sync` has updated the
 team's Claude plugins to that clone and regenerated pi's team skills (`plink`). Repos are

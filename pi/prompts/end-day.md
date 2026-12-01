@@ -282,6 +282,23 @@ under a **Coach** line in the closing message to me, never in the diary report.
 Do not wait for the land or read its log: it writes each result to the ledger, `wiki-sync`'s next
 run commits it, and tomorrow's /start-day reports what landed or why it failed.
 
+## Start the laptop watch
+
+After the coach's land. The ThinkPad answers review notes on my MRs this evening, until 23:00,
+with no one watching and nothing sent to me. Start it:
+
+```bash
+~/.local/bin/laptop-watch start
+```
+
+It brings the laptop's code up to date, checks GitLab and the models, and starts `/watch-mrs`
+every 30 minutes in pi on the laptop. It refuses after 23:00 and when the laptop is unreachable; say
+so in one line and go on. Put its lines under a **Laptop watch** line in the closing message to me,
+never in the diary report. A `skipped tonight` line names an MR whose branch has unpushed or
+uncommitted work on this Mac: the laptop leaves it alone, and I can push it and run the start
+again. To end the watch early and bring its results here, I run `laptop-watch finish`;
+otherwise tomorrow's /start-day does it.
+
 ## Offer reviews
 
 Do not run these; ask whether to:

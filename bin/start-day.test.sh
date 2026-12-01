@@ -31,6 +31,10 @@ export START_DAY_REPOS_SYNC="$STUBS/repos-sync"
 printf '#!/bin/bash\necho "- backend: 1.0.5 → 1.0.7"\necho "team plugins: 1 updated, 0 failed; pi skills regenerated; new sessions load them"\n' >"$STUBS/team-plugins-sync"
 chmod +x "$STUBS/team-plugins-sync"
 export START_DAY_TEAM_PLUGINS_SYNC="$STUBS/team-plugins-sync"
+# Nor the real laptop-watch: it would ssh to the ThinkPad and stop its watch.
+printf '#!/bin/bash\necho "$*" >>"%s/laptop-watch.log"\n[ "$1" = unseen ] || exit "${LAPTOP_FAIL:-0}"\necho "Laptop watch 2026-09-24T16:05:00–2026-09-24T23:01:00"\necho "- grp/api!3 replied (round r)"\n' "$SANDBOX" >"$STUBS/laptop-watch"
+chmod +x "$STUBS/laptop-watch"
+export START_DAY_LAPTOP_WATCH="$STUBS/laptop-watch"
 # A dummy, older diary entry: collect_carryover pipes ls through grep, and an
 # empty DIARY_DIR (grep matches nothing) trips set -o pipefail and aborts the
 # whole run. Real usage never hits this since ~/wiki/diary is never empty.
@@ -349,6 +353,18 @@ assert_contains "$out" "(repos-sync printed nothing)" "an empty run says so"
 out=$(START_DAY_REPOS_SYNC=/nonexistent/repos-sync START_DAY_TEAM_PLUGINS_SYNC=/nonexistent/team-plugins-sync run collect --since 2026-09-20T00:00:00Z)
 assert_contains "$out" "## Jira" "a missing repos-sync or team-plugins-sync does not stop the digest"
 assert_contains "$out" "## Team plugins" "and both sections still print"
+
+echo "start-day — laptop watch"
+rm -f "$SANDBOX/laptop-watch.log"
+out=$(run collect --since 2026-09-20T00:00:00Z)
+assert_eq "finish --no-sync
+unseen" "$(cat "$SANDBOX/laptop-watch.log")" "it finishes the laptop watch without its own repos-sync, then prints the unseen reports"
+assert_contains "$out" "## Laptop watch (last evening)
+" "under its own section"
+assert_contains "$out" "- grp/api!3 replied (round r)" "with the report"
+out=$(LAPTOP_FAIL=1 run collect --since 2026-09-20T00:00:00Z)
+assert_contains "$out" "laptop-watch finish failed (laptop away?); reports saved earlier follow" "an unreachable laptop is a note, not a stop"
+assert_contains "$out" "## Jira" "and the digest goes on"
 
 todos() { awk '/^## GitLab to-dos/{f=1;next} /^## /{if(f)exit} f' <<<"$1" | sed '/./,$!d'; }
 

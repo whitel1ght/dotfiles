@@ -789,6 +789,11 @@ if [ -f "$DOTFILES_DIR/bin/mr-watch" ]; then
     create_symlink "$DOTFILES_DIR/bin/mr-watch" "$HOME/.local/bin/mr-watch"
 fi
 
+# laptop-watch runs /watch-mrs on the ThinkPad from /end-day until 23:00; /start-day reports it.
+if [ -f "$DOTFILES_DIR/bin/laptop-watch" ]; then
+    create_symlink "$DOTFILES_DIR/bin/laptop-watch" "$HOME/.local/bin/laptop-watch"
+fi
+
 # mr-ship takes an MR out of draft, assigns me and requests the standing reviewers; driven by /ship-mr.
 if [ -f "$DOTFILES_DIR/bin/mr-ship" ]; then
     create_symlink "$DOTFILES_DIR/bin/mr-ship" "$HOME/.local/bin/mr-ship"

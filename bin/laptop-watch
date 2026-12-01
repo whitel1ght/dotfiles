@@ -1,0 +1,384 @@
+#!/usr/bin/env bash
+# laptop-watch: the ThinkPad answers MR reviews in the evening, from /end-day until 23:00.
+#
+# On the Mac:
+#   laptop-watch start [--until HH:MM] [--every SECS] [--rehearse]
+#       copy this script to the laptop, update it there (dotfiles ubuntu, repos-sync,
+#       team-plugins-sync), check it can work, then start /watch-mrs in pi inside the
+#       laptop's tmux session "laptop-watch" (qwen4-max; subagents on deepseek-v4.1-flash,
+#       qwen3.8-flash, qwen3.8-max). It stops itself at --until (default 23:00) once the
+#       round in flight is done, 45 minutes later at most. --every is the check
+#       interval (default 1800). --rehearse runs a harmless check-everything prompt
+#       instead of /watch-mrs, waits for its result and stops: it posts and pushes nothing.
+#   laptop-watch finish [--no-sync]
+#       end the watch now (waiting up to 10 minutes for the round in flight), print
+#       what it did (each round: replied, held, acked or not handled, with the reply's
+#       first lines), save that in ~/.local/state/laptop-watch/reports/<day>.md on the
+#       Mac, and run repos-sync so the Mac's MR worktrees take what the laptop pushed.
+#       Also fine after the watch stopped itself: it reports and syncs.
+#   laptop-watch unseen   print the saved reports not shown before (/start-day runs
+#                         `finish --no-sync`, then this).
+#   laptop-watch status   running or not, since when, until when, rounds so far.
+#
+# The watch runs unattended and tells nobody anything: pi starts with --no-mcp (no
+# decisions deck, no Slack), and an appended instruction says to skip whatever needs
+# the user (no reply, no ack) and carry on. The finish report is where it shows up.
+#
+# Before starting, the Mac lists my open MRs whose branch has uncommitted changes or
+# unpushed commits in a Mac worktree. The laptop's mr-watch reports those as STALE, so
+# /watch-mrs leaves them alone: a laptop push there would leave the Mac's work diverged.
+#
+# Exit codes: 0 done; 1 refused or failed (the message says why); 2 usage.
+# Env: LAPTOP_WATCH_HOST skips the LAN-or-home-link choice; PROJECTS_DIR (Mac clones,
+# default ~/projects); LAPTOP_WATCH_STATE (laptop state, default
+# ~/.local/state/laptop-watch); MR_WATCH_STATE (laptop mr-watch state);
+# LAPTOP_WATCH_DOTFILES (the laptop's dotfiles checkout, default ~/projects/dotfiles).
+set -uo pipefail
+
+STATE="${LAPTOP_WATCH_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/laptop-watch}"
+MRW_STATE="${MR_WATCH_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/mr-watch}"
+PROJECTS_DIR="${PROJECTS_DIR:-$HOME/projects}"
+DOTFILES="${LAPTOP_WATCH_DOTFILES:-$HOME/projects/dotfiles}"
+SESSION=laptop-watch
+MAIN_MODEL=qwen-token-plan/qwen4-max
+SUB_MODELS=qwen-token-plan/deepseek-v4.1-flash,qwen-token-plan/qwen3.8-flash,qwen-token-plan/qwen3.8-max
+GRACE_MIN="${LAPTOP_WATCH_GRACE_MIN:-45}"
+REMOTE_PATH='.local/state/laptop-watch/laptop-watch'
+
+die() { echo "laptop-watch: $*" >&2; exit 1; }
+usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+# ---------------------------------------------------------------- Mac side
+
+pick_host() {
+  [ -n "${LAPTOP_WATCH_HOST:-}" ] && { echo "$LAPTOP_WATCH_HOST"; return; }
+  if nc -z -G 1 dmitry-thinkpad-t480.local 22 2>/dev/null; then echo thinkpad; else echo thinkpad-away; fi
+}
+
+# repo_path NAME: the Mac clone, flat (~/projects/NAME) or one group deeper.
+repo_path() {
+  local p="$PROJECTS_DIR/$1" d
+  if [ ! -d "$p/.git" ]; then
+    for d in "$PROJECTS_DIR"/*/"$1"; do
+      case "${d#"$PROJECTS_DIR"/}" in .*|worktrees/*) continue ;; esac
+      [ -d "$d/.git" ] && { p="$d"; break; }
+    done
+  fi
+  echo "$p"
+}
+
+# Prints "<project path> <branch>\t<why>" for each open MR of mine whose Mac worktree has
+# work not on the remote.
+mac_busy_branches() {
+  local mrs path branch clone wt dirty ahead
+  mrs=$(glab api "merge_requests?scope=created_by_me&state=opened&per_page=100" 2>/dev/null) || {
+    echo "laptop-watch: could not list my MRs; no skip list sent" >&2; return 0; }
+  while IFS=$'\t' read -r path branch; do
+    clone=$(repo_path "${path##*/}")
+    [ -d "$clone/.git" ] || continue
+    wt=$(git -C "$clone" worktree list --porcelain \
+      | awk -v b="branch refs/heads/$branch" '/^worktree / { w = substr($0, 10) } $0 == b { print w; exit }')
+    [ -n "$wt" ] || continue
+    dirty=$(git -C "$wt" status --porcelain --untracked-files=no | wc -l | tr -d ' ')
+    if git -C "$wt" rev-parse -q --verify '@{u}' >/dev/null 2>&1; then
+      ahead=$(git -C "$wt" rev-list --count '@{u}..HEAD')
+    else
+      ahead=$(git -C "$wt" rev-list --count HEAD --not --remotes 2>/dev/null || echo 0)
+    fi
+    if [ "$dirty" -gt 0 ] || [ "$ahead" -gt 0 ]; then
+      printf '%s %s\t%s uncommitted, %s unpushed in %s\n' "$path" "$branch" "$dirty" "$ahead" "$wt"
+    fi
+  done < <(jq -r '.[] | [(.references.full | sub("!.*"; "")), .source_branch] | @tsv' <<<"$mrs")
+}
+
+remote() { # host cmd... : run this script's laptop half; stdin goes along
+  local host="$1"; shift
+  ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" "bash \"\$HOME/$REMOTE_PATH\" $*"
+}
+
+mac_start() {
+  local args=() rehearse=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --until|--every) [ -n "${2:-}" ] || usage; args+=("$1" "$2"); shift 2 ;;
+      --rehearse) args+=("$1"); rehearse=1; shift ;;
+      *) usage ;;
+    esac
+  done
+  local host busy
+  host=$(pick_host)
+  ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" "mkdir -p \"\$HOME/${REMOTE_PATH%/*}\"" </dev/null \
+    || die "the laptop is not reachable over $host; retry with: laptop-watch start"
+  scp -q -o ConnectTimeout=10 -o BatchMode=yes "$0" "$host:$REMOTE_PATH" </dev/null \
+    || die "could not copy the script to the laptop over $host"
+  busy=""
+  [ "$rehearse" = 1 ] || busy=$(mac_busy_branches)
+  if [ -n "$busy" ]; then
+    printf '%s\n' "$busy" | while IFS=$'\t' read -r key why; do
+      echo "skipped tonight (push it to let the laptop answer): ${key} — ${why}"
+    done
+  fi
+  printf '%s\n' "$busy" | cut -f1 | remote "$host" laptop-start ${args[@]+"${args[@]}"}
+}
+
+# finish: stop the watch, keep its report here, and bring the Mac's clones and MR
+# worktrees up to what the laptop pushed (repos-sync), unless --no-sync.
+mac_finish() {
+  local sync=1 host out day
+  case "${1:-}" in --no-sync) sync=0 ;; "") ;; *) usage ;; esac
+  host=$(pick_host)
+  out=$(remote "$host" laptop-finish </dev/null) || die "the laptop did not answer over $host; retry with: laptop-watch finish"
+  printf '%s\n' "$out"
+  day=$(sed -n '1s/^Laptop watch \([0-9-]\{10\}\)T.*/\1/p' <<<"$out")
+  if [ -n "$day" ]; then
+    mkdir -p "$STATE/reports"
+    printf '%s\n' "$out" > "$STATE/reports/$day.md"
+    echo "saved: $STATE/reports/$day.md"
+  fi
+  [ "$sync" = 0 ] || "${LAPTOP_WATCH_REPOS_SYNC:-$HOME/.local/bin/repos-sync}" </dev/null \
+    || echo "laptop-watch: repos-sync failed; run it again to fast-forward the Mac worktrees"
+}
+
+# unseen: print each saved report not printed by unseen before, then remember it.
+mac_unseen() {
+  local f any=0
+  for f in "$STATE"/reports/*.md; do
+    [ -e "$f" ] || continue
+    grep -qxF "${f##*/}" "$STATE/reports/.seen" 2>/dev/null && continue
+    cat "$f"; echo; echo "${f##*/}" >> "$STATE/reports/.seen"; any=1
+  done
+  [ "$any" = 1 ] || echo "(no laptop watch since the last report)"
+}
+
+# ---------------------------------------------------------------- laptop side
+
+lpath() { export PATH="$HOME/.local/bin:$PATH"; }
+pane_alive() { tmux has-session -t "$SESSION" 2>/dev/null; }
+# A round is done when /watch-mrs has started its wait, and no pi-sub child is alive.
+sub_alive() { grep -lsza '^PI_SUB_ID=' /proc/[0-9]*/environ >/dev/null 2>&1; }
+waiting() { pgrep -f 'mr-watch wait' >/dev/null 2>&1; }
+idle() { waiting && ! sub_alive; }
+
+# pi-sub children are left to finish: they commit at most, never push, and their result
+# file waits for the next session.
+kill_watch() {
+  tmux kill-session -t "$SESSION" 2>/dev/null || true
+  pkill -f 'mr-watch wait' 2>/dev/null || true
+  date +%Y-%m-%dT%H:%M:%S > "$STATE/stopped"
+}
+
+epoch_at() { date -d "today $1" +%s; }
+
+laptop_update() {
+  local d="$DOTFILES" out
+  git -C "$d" rev-parse -q --verify '@{u}' >/dev/null 2>&1 || git -C "$d" branch -q -u origin/ubuntu 2>/dev/null
+  if out=$(git -C "$d" pull -q --ff-only origin ubuntu 2>&1); then
+    echo "update: dotfiles ubuntu at $(git -C "$d" log -1 --format=%h)"
+  else
+    echo "update: dotfiles pull failed, watching on $(git -C "$d" log -1 --format=%h): $(printf '%s' "$out" | tail -1)"
+  fi
+  if out=$(repos-sync </dev/null 2>&1); then echo "update: repos-sync ok"; else echo "update: repos-sync failed: $(printf '%s' "$out" | tail -1)"; fi
+  if out=$(team-plugins-sync </dev/null 2>&1); then echo "update: team plugins ok"; else echo "update: team-plugins-sync failed: $(printf '%s' "$out" | tail -1)"; fi
+}
+
+laptop_preflight() {
+  local models m
+  glab api user >/dev/null 2>&1 || die "preflight: glab cannot reach GitLab (glab auth status)"
+  command -v mr-watch >/dev/null || die "preflight: mr-watch is not on PATH"
+  models=$(zsh -ic "pi --list-models qwen-token-plan </dev/null" 2>/dev/null)
+  for m in ${MAIN_MODEL##*/} ${SUB_MODELS//,/ }; do
+    m=${m##*/}
+    grep -qE "^qwen-token-plan +$m " <<<"$models" || die "preflight: pi does not list $m"
+  done
+  ! waiting || die "preflight: an mr-watch wait is already running outside the watch (pgrep -af 'mr-watch wait')"
+}
+
+rehearsal_template() {
+  cat <<'EOF'
+---
+description: laptop-watch rehearsal (posts and pushes nothing)
+---
+This is a rehearsal of the evening MR watch. Post nothing, push nothing, ack nothing, and
+change no file except the report below. Do the steps in order; a failed step is reported,
+not retried.
+
+1. List the exact model ids in your subagent_models block.
+2. Say whether the tools bg_start, subagent and subagent_result exist.
+3. Run `~/.local/bin/mr-watch check` once. Exit 1 (nothing new) is fine. Note the exit code
+   and the number of MRs it reported; do not read review.md, ack or reply.
+4. Launch one subagent: role "worker", model "qwen-token-plan/qwen3.8-flash",
+   cwd "~/projects/dotfiles", label "rehearsal", task "Run `git log --oneline -1` and reply
+   with its output only. Change nothing." Wait for its [pi-sub] wake-up and read its result.
+5. Start `sleep 5` with bg_start, end your turn, and continue when it wakes you.
+6. Write the file STATE_DIR/rehearsal.txt: one line per step, "step N ok: <detail>" or
+   "step N FAIL: <detail>", then a last line "REHEARSAL DONE". Then stop.
+EOF
+}
+
+unattended_text() {
+  cat <<'EOF'
+<laptop_watch>
+This session runs unattended on the ThinkPad, from the user's /end-day until the stop
+time, and nobody reads it. The user is never asked anything and never notified.
+- Never wait for an answer, never ask a question, never stop the loop to report.
+- Whatever /watch-mrs would hold for the user (a product or scope decision, a reviewer
+  asking the user personally, a rejected push) is skipped: no reply, no ack, no card.
+  The finish report and the user's Mac pick it up the next morning.
+- After each round, the status line goes into this chat only.
+</laptop_watch>
+EOF
+}
+
+laptop_start() {
+  local until=23:00 every=1800 rehearse=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --until) until="$2"; shift 2 ;;
+      --every) every="$2"; shift 2 ;;
+      --rehearse) rehearse=1; shift ;;
+      *) usage ;;
+    esac
+  done
+  lpath; mkdir -p "$STATE" "$MRW_STATE"
+  local skip; skip=$(cat)
+  if pane_alive; then
+    echo "already running since $(cat "$STATE/started" 2>/dev/null || echo '?'), until $(cat "$STATE/until" 2>/dev/null || echo '?')"
+    return 0
+  fi
+  local now end
+  now=$(date +%s); end=$(epoch_at "$until") || die "bad --until $until"
+  [ "$rehearse" = 1 ] || [ "$now" -lt "$end" ] || die "it is past $until; not started (pass --until HH:MM to run later)"
+  laptop_update
+  laptop_preflight
+  printf '%s\n' "$skip" | sed '/^$/d' > "$MRW_STATE/skip"
+  rm -f "$STATE/stop-request" "$STATE/stopped" "$STATE/rehearsal.txt"
+  date +%Y-%m-%dT%H:%M:%S > "$STATE/started"; echo "$until" > "$STATE/until"
+  touch "$STATE/started"
+  local prompt tpl=()
+  if [ "$rehearse" = 1 ]; then
+    rehearsal_template | sed "s|STATE_DIR|$STATE|" > "$STATE/laptop-watch-rehearsal.md"
+    tpl=(--prompt-template "$STATE/laptop-watch-rehearsal.md"); prompt="/laptop-watch-rehearsal"
+  else
+    prompt="/watch-mrs $every"
+  fi
+  unattended_text > "$STATE/unattended.md"
+  local cmd
+  cmd="pi --no-mcp --append-system-prompt $STATE/unattended.md --model $MAIN_MODEL --models $SUB_MODELS --session-dir $STATE/sessions --name laptop-watch-$(date +%F) ${tpl[*]} \"$prompt\""
+  tmux new-session -d -s "$SESSION" -n pi -c "$HOME" "zsh -ic '$cmd'" || die "tmux could not start the session"
+  [ "$rehearse" = 1 ] || tmux new-window -d -t "$SESSION" -n stopper "bash '$HOME/$REMOTE_PATH' laptop-stopper"
+  echo "started $([ "$rehearse" = 1 ] && echo rehearsal || echo "/watch-mrs every ${every}s") on ${MAIN_MODEL##*/} (subagents: $(echo "$SUB_MODELS" | sed 's/qwen-token-plan\///g; s/,/, /g'))$([ "$rehearse" = 1 ] || echo ", until $until")"
+  [ -s "$MRW_STATE/skip" ] && echo "skip list: $(paste -sd ';' "$MRW_STATE/skip")"
+  if [ "$rehearse" = 1 ]; then laptop_await_rehearsal; else laptop_await_first_check; fi
+}
+
+laptop_await_first_check() {
+  local i n
+  for i in $(seq 1 "${LAPTOP_WATCH_VERIFY_TRIES:-60}"); do
+    sleep "${LAPTOP_WATCH_VERIFY_SLEEP:-5}"
+    pane_alive || { echo "FAILED: pi exited; its last lines:"; cat "$STATE/last-pane" 2>/dev/null; kill_watch; exit 1; }
+    tmux capture-pane -p -t "$SESSION:pi" -S -30 > "$STATE/last-pane" 2>/dev/null || true
+    n=$(find "$MRW_STATE/rounds" -mindepth 1 -maxdepth 1 -newer "$STATE/started" 2>/dev/null | wc -l | tr -d ' ')
+    if waiting || [ "$n" -gt 0 ]; then
+      echo "first check done: $n MR(s) with new notes$([ "$n" -gt 0 ] && echo ', being answered')"
+      return 0
+    fi
+  done
+  echo "started, but the first check had not finished after $(( ${LAPTOP_WATCH_VERIFY_TRIES:-60} * ${LAPTOP_WATCH_VERIFY_SLEEP:-5} ))s; see: laptop-watch status"
+}
+
+laptop_await_rehearsal() {
+  local i
+  for i in $(seq 1 "${LAPTOP_WATCH_REHEARSE_TRIES:-120}"); do
+    sleep "${LAPTOP_WATCH_VERIFY_SLEEP:-5}"
+    if grep -q 'REHEARSAL DONE' "$STATE/rehearsal.txt" 2>/dev/null; then
+      cat "$STATE/rehearsal.txt"; kill_watch
+      grep -q 'FAIL' "$STATE/rehearsal.txt" && exit 1
+      echo "rehearsal passed; session stopped"; return 0
+    fi
+    pane_alive || { echo "FAILED: pi exited during the rehearsal"; exit 1; }
+    tmux capture-pane -p -t "$SESSION:pi" -S -30 > "$STATE/last-pane" 2>/dev/null || true
+  done
+  echo "FAILED: no rehearsal result after $(( ${LAPTOP_WATCH_REHEARSE_TRIES:-120} * ${LAPTOP_WATCH_VERIFY_SLEEP:-5} ))s; last lines:"
+  tail -15 "$STATE/last-pane" 2>/dev/null; kill_watch; exit 1
+}
+
+# Runs in the session's second window: at the stop time (or on a stop request), stop
+# once the round in flight is done, GRACE_MIN minutes later at most.
+laptop_stopper() {
+  lpath
+  local end due
+  end=$(epoch_at "$(cat "$STATE/until")") || exit 1
+  while :; do
+    due=$end
+    [ -f "$STATE/stop-request" ] && due=$(stat -c %Y "$STATE/stop-request")
+    if [ "$(date +%s)" -ge "$due" ]; then
+      if idle || [ "$(date +%s)" -ge $((due + GRACE_MIN * 60)) ]; then kill_watch; exit 0; fi
+    fi
+    sleep "${LAPTOP_WATCH_STOPPER_SLEEP:-30}"
+  done
+}
+
+laptop_rounds() { # one line per round since the watch started
+  local r ref st
+  [ -f "$STATE/started" ] || { echo "no watch has run on the laptop yet"; return; }
+  for r in $(find "$MRW_STATE/rounds" -mindepth 1 -maxdepth 1 -type d -newer "$STATE/started" 2>/dev/null | sort); do
+    ref=$(cut -f3 "$r/mr" 2>/dev/null)
+    if [ -f "$r/posted" ]; then st="replied"
+    elif [ -f "$r/response.md" ]; then st="HELD: reply written, not posted"
+    elif [ -f "$r/acked" ]; then st="acked, nothing to answer"
+    else st="SKIPPED: left for the Mac (needs the user, DIRTY/STALE, or stopped mid-round)"; fi
+    echo "- ${ref:-?} $st (round $r)"
+    [ ! -f "$r/response.md" ] || grep -v '^[[:space:]]*$' "$r/response.md" | head -3 | sed 's/^/    /'
+  done
+  return 0
+}
+
+laptop_status() {
+  lpath
+  if pane_alive; then
+    echo "running since $(cat "$STATE/started"), until $(cat "$STATE/until"); $(idle && echo "waiting for the next check" || echo "working on a round")"
+  else
+    echo "not running; last watch $(cat "$STATE/started" 2>/dev/null || echo never)–$(cat "$STATE/stopped" 2>/dev/null || echo '?')"
+  fi
+  laptop_rounds
+}
+
+
+# finish: ask the watch to stop, give the round in flight up to 10 minutes, then report.
+# A round still running after that keeps its stop request: the stopper window ends it.
+laptop_finish() {
+  lpath; mkdir -p "$STATE"
+  local i
+  if pane_alive && ! idle; then
+    touch "$STATE/stop-request"
+    tmux list-windows -t "$SESSION" -F '#W' 2>/dev/null | grep -qx stopper \
+      || tmux new-window -d -t "$SESSION" -n stopper "bash '$HOME/$REMOTE_PATH' laptop-stopper"
+    for i in $(seq 1 "${LAPTOP_WATCH_FINISH_TRIES:-60}"); do
+      idle || ! pane_alive && break
+      sleep "${LAPTOP_WATCH_FINISH_SLEEP:-10}"
+    done
+  fi
+  pane_alive && idle && kill_watch
+  echo "Laptop watch $(cat "$STATE/started" 2>/dev/null || echo never)–$(cat "$STATE/stopped" 2>/dev/null || echo 'now')"
+  if pane_alive; then
+    echo "STILL RUNNING: a round was in flight after 10 minutes; it stops by itself once done, in ${GRACE_MIN} minutes at most. Run laptop-watch finish again for its result."
+  fi
+  laptop_rounds
+  local held; held=$(mr-watch held 2>/dev/null || true)
+  [ -z "$held" ] || { echo "mr-watch held:"; echo "$held"; }
+  return 0
+}
+
+case "${1:-}" in
+  start) shift; mac_start "$@" ;;
+  finish) shift; mac_finish "$@" ;;
+  unseen) mac_unseen ;;
+  status)
+    host=$(pick_host)
+    remote "$host" laptop-status </dev/null || die "the laptop did not answer over $host" ;;
+  laptop-start) shift; laptop_start "$@" ;;
+  laptop-stopper) laptop_stopper ;;
+  laptop-status) laptop_status ;;
+  laptop-finish) laptop_finish ;;
+  *) usage ;;
+esac
