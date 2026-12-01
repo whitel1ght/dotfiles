@@ -29,7 +29,9 @@
 # Before an MR's first acked round, the floor is --since, or a week ago.
 # Each MR's worktree is reported clean or DIRTY; a clean one with an upstream is
 # fetched and fast-forwarded first (the branch may have been pushed from another
-# machine), and reported STALE if it diverged or the fetch failed.
+# machine), and reported STALE if it diverged or the fetch failed. A branch listed
+# in $STATE_DIR/skip ("<project path> <branch>" lines, written by laptop-watch from
+# the Mac's unpushed or uncommitted work) is STALE without being looked at.
 # A failed per-MR lookup is logged as tool_error and skipped, not an outage: only
 # the probe and the MR list write the shared outage marker, and only once
 # GLAB_TRIES attempts have failed, so one dropped connection is not a 15-minute
@@ -107,6 +109,9 @@ ignore_re() {
 }
 
 worktree_of() { # project-path branch
+  if grep -qxF "$1 $2" "$STATE_DIR/skip" 2>/dev/null; then
+    echo "skipped (STALE: the Mac has unpushed or uncommitted work on $2)"; return
+  fi
   local clone; clone=$(repo_path "${1##*/}")
   [ -d "$clone/.git" ] || { echo "none (no clone at $clone)"; return; }
   local wt

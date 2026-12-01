@@ -151,6 +151,16 @@ mv "$SANDBOX/api-origin.git" "$SANDBOX/api-origin.moved"
 out="$(run check --since 2026-09-20T00:00:00Z)"
 assert_contains "$out" "worktree: $SANDBOX/wt-a (STALE: fetch failed)" "a failed fetch is stale, not clean"
 mv "$SANDBOX/api-origin.moved" "$SANDBOX/api-origin.git"
+printf 'grp/web feat/x\ngrp/api feat/a\n' > "$STATE/skip"
+before=$(git -C "$SANDBOX/wt-a" rev-parse HEAD)
+git -C "$SANDBOX/other" commit -q --allow-empty -m "pushed while the Mac is busy"
+git -C "$SANDBOX/other" push -q
+out="$(run check --since 2026-09-20T00:00:00Z)"
+assert_contains "$out" "worktree: skipped (STALE: the Mac has unpushed or uncommitted work on feat/a)" "a branch on the skip list is STALE"
+assert_eq "$before" "$(git -C "$SANDBOX/wt-a" rev-parse HEAD)" "and its worktree is not fast-forwarded"
+rm "$STATE/skip"
+out="$(run check --since 2026-09-20T00:00:00Z)"
+assert_contains "$out" "worktree: $SANDBOX/wt-a (clean, fast-forwarded 1 commits)" "off the skip list it is handled again"
 
 echo "mr-watch — ack and reply"
 rm -rf "$STATE/rounds"
