@@ -249,4 +249,12 @@ lacks "$F" "ask the user for the MR link" "a missing MR link is a decision"
 lacks "$F" "post it only if the user says so" "the Jira one-liner is a decision"
 lacks "$F" "offer to add the ticket to today's plan; on yes" "a new assignment is a decision"
 
+echo "== a merged Bug moves with a drafted Resolution Summary (decision 0017) =="
+for f in "$F" "$P"; do
+  side="$(basename "$(dirname "$f")")"
+  has "$f" "Resolution Summary set, Ready for QA" "$side: the merge move drafts and sets the summary"
+  has "$f" "rs-<key>.txt" "$side: the summary goes to a scratch file"
+  lacks "$f" "Jira waits on a Resolution Summary" "$side: a Bug is no longer left waiting for end-day"
+done
+
 finish

@@ -9,7 +9,14 @@ Sync Jira to the MRs first, so the digest's Jira section is already true:
 ~/.local/bin/sync-tickets
 ```
 
-Report what it did in one line (its last line is the summary).
+Report what it did in one line (its summary line). A `needs summary: KEY, …` line after it means a
+merged Bug Jira will not move without a Resolution Summary: for each key, draft one from its merged
+MR's description (the MR whose branch or title carries the key) in the jira-write skill's house
+style, write it to `~/.local/state/run-day/scratch/rs-<key>.txt`, and move it with the skill's script
+(`~/projects/dotfiles/claude/daily/skills/jira-write/scripts/jira-write`)
+`transition <KEY> "Ready for QA" --resolution-summary <file>` — the same automatic forward move as
+run-day's (decision 0017), no card. Count these moves in the reported line; only a failed move stays
+for tomorrow.
 
 Collect the day's work:
 

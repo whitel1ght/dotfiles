@@ -23,7 +23,8 @@ specific to a day run.
 - Hand-offs: `~/.local/state/run-day/handoff/<KEY>.md`
 - Brief templates: `~/projects/dotfiles/claude/daily/templates/ticket-brief.md`, `review-round-brief.md` and `review-brief.md`
 - Vault rules: `~/wiki/AGENTS.md`; log/decision frontmatter: `~/wiki/work/_templates/`
-- Jira writes: `~/.pi/agent/skills/jira-write/SKILL.md` (dry-run, then the user's yes)
+- Jira writes: `~/.pi/agent/skills/jira-write/SKILL.md` (dry-run, then the user's yes; the merge
+  move in step 6, including a Bug's Resolution Summary, is automatic — decision 0017)
 
 The `daily` pi extension injects the plan block and run state as a system section at the start of
 every turn, so a compaction cannot lose the day. Re-read the real files before acting on them —
@@ -42,7 +43,8 @@ the user edits the diary too. `day-plan` opens today's diary in a tmux popup whe
   exceptions: the ship step (step 3), where a finished MR of the user's goes ready without asking
   (D-447); the user's own tickets moving forward with their work (D-1124), which `ticket-move`
   does without a card: `wt add <repo> <KEY>` puts the ticket In Progress, `mr-ship` puts it In MR,
-  and a merge runs it from step 6 (Ready for QA once every MR merged); never transition a ticket
+  and a merge runs it from step 6 (Ready for QA once every MR merged; a Bug's Resolution Summary
+  is drafted from the merged MR and set in the same move); never transition a ticket
   any other way or backwards without a yes; and #flyway: a post in #flyway goes out without asking when it claims, moves or answers
   for a migration on the user's own ticket (`flyway-migration-preflight`, which also says never to
   post about someone else's).
@@ -459,8 +461,12 @@ Then:
   `[/]` with its few words naming what is next. A line already `[X]` or `[-]` stays as it is.
   Move the ticket with `ticket-move <KEY> --from-mrs --by run-day` (the key from the MR's branch or
   title; Ready for QA only once all its MRs merged, only if it is the user's): exit 3 is a Bug Jira
-  won't move without a Resolution Summary, so run `day-agent note <key> progress "merged; Jira waits
-  on a Resolution Summary"` and leave it for end-day's sync-tickets; exit 1 is left to sync-tickets too.
+  won't move without a Resolution Summary: draft one from the merged MR's description in the
+  jira-write skill's house style, write it to `~/.local/state/run-day/scratch/rs-<key>.txt`, and run
+  the skill's script (`~/projects/dotfiles/claude/daily/skills/jira-write/scripts/jira-write`)
+  `transition <KEY> "Ready for QA" --resolution-summary <file>` — the same automatic forward move,
+  no card — then `day-agent note <key> progress "merged; Resolution Summary set, Ready for QA"`.
+  A failed move is noted and left for end-day's sync-tickets; exit 1 is left to sync-tickets too.
   Withdraw and close any open decision about merging that MR (step 9). Then Keep busy (step 11): a
   merge often clears another item's blocker.
 - `[daily-event] assigned | ...` → file a decision `Add <KEY> to today's plan?` (options `Add it`

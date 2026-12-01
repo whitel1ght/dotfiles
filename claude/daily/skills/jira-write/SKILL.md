@@ -6,7 +6,7 @@ allowed-tools: Bash(*/jira-write --dry-run:*)
 
 # jira-write
 
-Two writes, both over `~/bin/jira-api` (it reads the Jira token from `~/.secrets` itself). Jira writes are visible to other people, so **you never run one without the user's yes in this conversation for exactly that change**.
+Two writes, both over `~/bin/jira-api` (it reads the Jira token from `~/.secrets` itself). Jira writes are visible to other people, so **you never run one without the user's yes in this conversation for exactly that change**. Exception: the automatic forward moves of decision 0017 (`~/wiki/work/system/decisions/0017-ticket-statuses-move-with-the-work.md`) — run-day's merged event and end-day's sync step move the user's own merged tickets to Ready for QA without a card, drafting a Bug's Resolution Summary from the merged MR in the house style below.
 
 Each Bash call is a new shell, so every command below spells out the full script path, unquoted so the permission rule matches it. Only the `--dry-run` form is pre-approved; a real write always prompts.
 

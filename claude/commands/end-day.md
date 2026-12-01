@@ -2,7 +2,7 @@
 description: Standup report of the day's work across commits, MRs, Jira and all Claude sessions, filed in the diary, then folded into the project memory in ~/wiki
 argument-hint: [yesterday | YYYY-MM-DD]
 model: sonnet
-allowed-tools: Bash(~/.local/bin/sync-tickets:*), Bash(~/.local/bin/end-day:*), Bash(~/.local/bin/harvest-log:*), Bash(~/.local/bin/diary-links:*), Bash(~/.local/bin/day-agent:*), Bash(DAY_AGENT_DATE=* ~/.local/bin/day-agent:*), Bash(~/.local/bin/friction-mine:*), Bash(~/.local/bin/friction-ledger:*), Bash(~/.local/bin/coach-fix:*), Agent, Bash(qmd:*), Bash(git -C ~/wiki:*), Bash(date:*), Bash(awk:*), Bash(rg:*), Bash(sort:*), Bash(tr:*), Bash(ls:*), Bash(mv:*), Bash(mkdir:*), Bash(fd:*), Bash(grep:*), Bash(glab api:*), Bash(jq:*), Bash(printf:*), Bash(cat:*), Bash(wc:*), Bash([:*), Bash(test:*), Bash(git -C * diff:*), Bash(wt add:*), Read, Edit, Write
+allowed-tools: Bash(~/.local/bin/sync-tickets:*), Bash(~/projects/dotfiles/claude/daily/skills/jira-write/scripts/jira-write:*), Bash(~/.local/bin/end-day:*), Bash(~/.local/bin/harvest-log:*), Bash(~/.local/bin/diary-links:*), Bash(~/.local/bin/day-agent:*), Bash(DAY_AGENT_DATE=* ~/.local/bin/day-agent:*), Bash(~/.local/bin/friction-mine:*), Bash(~/.local/bin/friction-ledger:*), Bash(~/.local/bin/coach-fix:*), Agent, Bash(qmd:*), Bash(git -C ~/wiki:*), Bash(date:*), Bash(awk:*), Bash(rg:*), Bash(sort:*), Bash(tr:*), Bash(ls:*), Bash(mv:*), Bash(mkdir:*), Bash(fd:*), Bash(grep:*), Bash(glab api:*), Bash(jq:*), Bash(printf:*), Bash(cat:*), Bash(wc:*), Bash([:*), Bash(test:*), Bash(git -C * diff:*), Bash(wt add:*), Read, Edit, Write
 disable-model-invocation: true
 ---
 
@@ -12,7 +12,13 @@ Sync Jira to the MRs first, so the digest's Jira section is already true:
 ~/.local/bin/sync-tickets
 ```
 
-Report what it did in one line (its last line is the summary).
+Report what it did in one line (its summary line). A `needs summary: KEY, …` line after it means a
+merged Bug Jira will not move without a Resolution Summary: for each key, draft one from its merged
+MR's description (the MR whose branch or title carries the key) in the jira-write skill's house
+style, write it to `~/.local/state/run-day/scratch/rs-<key>.txt`, and move it with
+`~/projects/dotfiles/claude/daily/skills/jira-write/scripts/jira-write transition <KEY> "Ready for QA" --resolution-summary <file>`
+— the same automatic forward move as run-day's (decision 0017), no card. Count these moves in the
+reported line; only a failed move stays for tomorrow.
 
 Collect the day's work:
 

@@ -127,4 +127,13 @@ done
 lacks "$F" "Bash(~/.local/bin/words:*)" "claude: no words permission"
 lacks "$F" "Bash(~/.local/bin/drills:*)" "claude: no drills permission"
 
+echo "== sync-tickets needs-summary is acted on, not swallowed =="
+for f in "$F" "$P"; do
+  side="$(basename "$(dirname "$f")")"
+  has "$f" "needs summary: KEY" "$side: reads the needs-summary flag"
+  has "$f" "--resolution-summary <file>" "$side: drafts the summary and moves the Bug"
+  has "$f" "decision 0017" "$side: the move is automatic, no card"
+done
+has "$F" "Bash(~/projects/dotfiles/claude/daily/skills/jira-write/scripts/jira-write:*)" "claude: allows jira-write"
+
 finish

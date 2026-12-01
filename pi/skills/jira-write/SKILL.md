@@ -5,7 +5,7 @@ description: Move a Jira ticket to a status or add a comment on it (ecfxdev.atla
 
 # jira-write
 
-Two writes, both over `~/bin/jira-api` (it reads the Jira token from `~/.secrets` itself). Jira writes are visible to other people, so **you never run one without the user's yes in this conversation for exactly that change**. Always run the `--dry-run` form first and show its output.
+Two writes, both over `~/bin/jira-api` (it reads the Jira token from `~/.secrets` itself). Jira writes are visible to other people, so **you never run one without the user's yes in this conversation for exactly that change**. Exception: the automatic forward moves of decision 0017 (`~/wiki/work/system/decisions/0017-ticket-statuses-move-with-the-work.md`) — run-day's merged event and end-day's sync step move the user's own merged tickets to Ready for QA without a card, drafting a Bug's Resolution Summary from the merged MR in the house style below. Always run the `--dry-run` form first and show its output.
 
 The script is shared with Claude Code's `daily` plugin; use it in place:
 
