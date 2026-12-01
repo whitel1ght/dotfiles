@@ -200,9 +200,30 @@ assert_contains "$out" "    ## Round 2 pushed
 assert_lacks "$out" "more" "finish: and no more of it"
 assert_contains "$out" "grp/api!held HELD: reply written, not posted" "finish: a held round"
 assert_contains "$out" "grp/api!acked acked, nothing to answer" "finish: an acked round"
-assert_contains "$out" "grp/api!open SKIPPED: left for the Mac" "finish: a skipped round"
+assert_contains "$out" "grp/api!open SKIPPED: left for you (needs your decision" "finish: a round the watch left open"
 assert_lacks "$out" "rounds/old" "finish: rounds from before the watch are left out"
 assert_contains "$out" "held-list" "finish: mr-watch held is included"
+
+# open rounds: one MR found by two checks, one skipped for Mac work, one with a dirty laptop worktree
+for r in 1-7-20261201T1600 1-7-20261201T1630 1-8-20261201T1600 1-9-20261201T1600; do
+  mkdir -p "$MRW/rounds/$r"; printf '1\t2\tgrp/api!%s\n' "${r:2:1}" > "$MRW/rounds/$r/mr"
+done
+printf -- '- worktree: %s\n' "/wt/a (clean)" > "$MRW/rounds/1-7-20261201T1630/review.md"
+printf -- '- worktree: %s\n' "skipped (STALE: the Mac has unpushed or uncommitted work on feat/b)" > "$MRW/rounds/1-8-20261201T1600/review.md"
+printf -- '- worktree: %s\n' "/wt/c (DIRTY: 2 changed files)" > "$MRW/rounds/1-9-20261201T1600/review.md"
+out=$(lap laptop-status)
+assert_contains "$out" "grp/api!8 SKIPPED: the Mac has unpushed or uncommitted work on the branch" "a branch on the skip list says so"
+assert_contains "$out" "grp/api!9 SKIPPED: laptop worktree DIRTY: 2 changed files" "a dirty laptop worktree says so"
+assert_eq 1 "$(grep -c 'grp/api!7 ' <<<"$out")" "an MR found by two checks is listed once"
+assert_contains "$out" "rounds/1-7-20261201T1630)" "with its newest round"
+touch "$SANDBOX/tmux-up"; rm -f "$SANDBOX/waiting"
+out=$(lap laptop-status)
+assert_contains "$out" "grp/api!7 in progress" "while the watch is working, an open round is in progress, not skipped"
+touch "$SANDBOX/waiting"
+out=$(lap laptop-status)
+assert_contains "$out" "grp/api!7 SKIPPED: left for you" "once it waits for the next check, a round it left open was skipped"
+rm -f "$SANDBOX/tmux-up" "$SANDBOX/waiting"
+rm -rf "$MRW"/rounds/1-*
 
 touch "$SANDBOX/tmux-up" "$SANDBOX/waiting"
 out=$(lap laptop-finish)

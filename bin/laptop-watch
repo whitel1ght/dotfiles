@@ -109,7 +109,10 @@ mac_start() {
   host=$(pick_host)
   ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" "mkdir -p \"\$HOME/${REMOTE_PATH%/*}\"" </dev/null \
     || die "the laptop is not reachable over $host; retry with: laptop-watch start"
-  scp -q -o ConnectTimeout=10 -o BatchMode=yes "$0" "$host:$REMOTE_PATH" </dev/null \
+  # Copy, then rename: a running stopper window is still reading the old file, and bash
+  # reads a script as it goes, so overwriting it in place would break that stopper.
+  scp -q -o ConnectTimeout=10 -o BatchMode=yes "$0" "$host:$REMOTE_PATH.new" </dev/null \
+    && ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" "mv \"\$HOME/$REMOTE_PATH.new\" \"\$HOME/$REMOTE_PATH\"" </dev/null \
     || die "could not copy the script to the laptop over $host"
   busy=""
   [ "$rehearse" = 1 ] || busy=$(mac_busy_branches)
@@ -318,15 +321,39 @@ laptop_stopper() {
   done
 }
 
-laptop_rounds() { # one line per round since the watch started
-  local r ref st
+# What happened to a round no one acked or answered. Its worktree line says when the
+# watch was told to leave it; otherwise it is in progress while the watch is working,
+# and was left for the user once the watch has moved on to waiting or stopped.
+open_round_state() { # round
+  local wt
+  wt=$(sed -n 's/^- worktree: //p' "$1/review.md" 2>/dev/null | head -1)
+  case "$wt" in
+    *"STALE: the Mac has"*) echo "SKIPPED: the Mac has unpushed or uncommitted work on the branch" ;;
+    *DIRTY*|*STALE*) echo "SKIPPED: laptop worktree ${wt#* (}" | sed 's/)$//' ;;
+    *) if pane_alive && ! idle; then echo "in progress"
+       else echo "SKIPPED: left for you (needs your decision, or the watch stopped mid-round)"; fi ;;
+  esac
+}
+
+# One line per round since the watch started. A round left open is found again by the
+# next check, so for each MR only its newest open round is listed.
+laptop_rounds() {
+  local r ref st key
+  declare -A newest_open=()
   [ -f "$STATE/started" ] || { echo "no watch has run on the laptop yet"; return; }
-  for r in $(find "$MRW_STATE/rounds" -mindepth 1 -maxdepth 1 -type d -newer "$STATE/started" 2>/dev/null | sort); do
+  local rounds; rounds=$(find "$MRW_STATE/rounds" -mindepth 1 -maxdepth 1 -type d -newer "$STATE/started" 2>/dev/null | sort)
+  for r in $rounds; do
+    [ -f "$r/posted" ] || [ -f "$r/response.md" ] || [ -f "$r/acked" ] || { key=$(basename "$r"); newest_open[${key%-*}]="$r"; }
+  done
+  for r in $rounds; do
     ref=$(cut -f3 "$r/mr" 2>/dev/null)
     if [ -f "$r/posted" ]; then st="replied"
     elif [ -f "$r/response.md" ]; then st="HELD: reply written, not posted"
     elif [ -f "$r/acked" ]; then st="acked, nothing to answer"
-    else st="SKIPPED: left for the Mac (needs the user, DIRTY/STALE, or stopped mid-round)"; fi
+    else
+      key=$(basename "$r"); [ "${newest_open[${key%-*}]:-}" = "$r" ] || continue
+      st=$(open_round_state "$r")
+    fi
     echo "- ${ref:-?} $st (round $r)"
     [ ! -f "$r/response.md" ] || grep -v '^[[:space:]]*$' "$r/response.md" | head -3 | sed 's/^/    /'
   done
