@@ -89,9 +89,11 @@ test("list: / filters live, esc clears, enter keeps", () => {
   assert.equal(kept.filter, "w");
 });
 
-test("list: zf toggles finished; q and esc close", () => {
+test("list: zf toggles finished, zr toggles running only; q and esc close", () => {
   assert.equal(run(["z", "f"]).view.showFinished, true);
   assert.equal(run(["z", "f", "z", "f"]).view.showFinished, false);
+  assert.equal(run(["z", "r"]).view.runningOnly, true);
+  assert.equal(run(["z", "r", "z", "r"]).view.runningOnly, false);
   assert.deepEqual(run(["q"]).actions, [{ close: true }]);
   assert.deepEqual(run(["esc"]).actions, [{ close: true }]);
 });

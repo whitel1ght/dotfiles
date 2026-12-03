@@ -16,6 +16,8 @@ export type View = {
   follow: boolean;
   /** Show finished agents of earlier days too (today's are always shown). */
   showFinished: boolean;
+  /** Hide finished agents entirely, leaving only the running ones. */
+  runningOnly: boolean;
   /** List filter on role/model/label. */
   filter: string;
   /** First key of a two-key chord (gg, zf). */
@@ -52,7 +54,7 @@ export type ReduceOpts = {
 };
 
 export function initialView(): View {
-  return { mode: "list", cursor: 0, scroll: 0, follow: true, showFinished: false, filter: "" };
+  return { mode: "list", cursor: 0, scroll: 0, follow: true, showFinished: false, runningOnly: false, filter: "" };
 }
 
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n));
@@ -83,6 +85,7 @@ function listKey(view: View, key: string, rows: Row[], opts: ReduceOpts): { view
   const row = rows[clamp(view.cursor, 0, last)];
   if (view.pending === "g" && key === "g") return { view: { ...v, cursor: 0 } };
   if (view.pending === "z" && key === "f") return { view: { ...v, showFinished: !view.showFinished, cursor: 0 } };
+  if (view.pending === "z" && key === "r") return { view: { ...v, runningOnly: !view.runningOnly, cursor: 0 } };
   switch (key) {
     case "j":
     case "down":

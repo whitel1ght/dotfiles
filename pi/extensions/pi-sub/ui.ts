@@ -14,12 +14,13 @@ const GLYPH: Record<string, string> = { run: "● run", done: "✓ done", failed
 export function visibleRows(
   all: Meta[],
   session: string,
-  view: Pick<View, "showFinished" | "filter">,
+  view: Pick<View, "showFinished" | "filter"> & { runningOnly?: boolean },
   now: Date,
   alive: (pid: number) => boolean,
 ): Row[] {
   const today = now.toDateString();
   const keep = (m: Meta, x: Exit | undefined) => {
+    if (x && view.runningOnly) return false;
     if (x && !view.showFinished && new Date(x.ended_at).toDateString() !== today) return false;
     const f = view.filter.toLowerCase();
     return !f || [m.role, m.model, m.label].some((s) => s.toLowerCase().includes(f));
@@ -166,7 +167,7 @@ function promptRow(view: View, rows: Row[], events: object[] | undefined, now: n
   return [[prompt, view.mode === "confirm" ? "warning" : "accent"]];
 }
 
-const LIST_KEYS = "j/k move · l open · x stop · m flag to main · / filter · zf finished · q close";
+const LIST_KEYS = "j/k move · l open · x stop · m flag to main · / filter · zf finished · zr running · q close";
 
 export function renderList(
   view: View,
@@ -190,6 +191,7 @@ export function renderList(
     count(c.failed, "failed", "error");
     count(c.stopped, "stopped", "warning");
   }
+  if (view.runningOnly) title.push([" · ", "dim"], ["running only", "warning"]);
   if (view.filter) title.push([" · ", "dim"], [`filter "${view.filter}"`, "warning"]);
   const out = [top(title, width, p)];
   const cols = (n: string, st: string, role: string, model: string, time: string, task: string, r?: Row): Seg[] => [

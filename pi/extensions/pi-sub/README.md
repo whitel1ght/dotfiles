@@ -28,7 +28,7 @@ session; one past `max_minutes` (60) is stopped. Agents whose owner is gone appe
 orphans in a `session_start` notice and in the window.
 
 `ctrl+space` toggles the window and `/agents [id]` opens it: `j/k` move, `l` open, `x` stop,
-`m` flag to main, `/` filter, `zf` show finished, `q` close. Rebind keys under
+`m` flag to main, `/` filter, `zf` show finished, `zr` only running, `q` close. Rebind keys under
 `piSub.keys` in settings. The popup is shaded with the `userMessageBg` theme
 colour; set `piSub.panelBg` to another bg token, or `"none"`. `/agents adopt <session>` adopts from the command line.
 

@@ -88,6 +88,8 @@ test("visibleRows: own agents numbered by start, orphans after, old finished hid
   assert.ok(all2.some((r) => r.meta.id === "old"));
   const filtered = visibleRows(all, "sess-main", { showFinished: false, filter: "LABEL B" }, new Date(NOW), alive);
   assert.deepEqual(filtered.map((r) => r.meta.id), ["b"]);
+  const running = visibleRows(all, "sess-main", { showFinished: false, filter: "", runningOnly: true }, new Date(NOW), alive);
+  assert.deepEqual(running.map((r) => r.meta.id), ["b", "orph"]);
 });
 
 test("renderList: title counts, columns, cursor, orphan header, exact width", () => {
