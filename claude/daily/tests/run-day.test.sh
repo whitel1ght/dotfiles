@@ -274,4 +274,25 @@ for f in "$F" "$P"; do
   lacks "$f" "Jira waits on a Resolution Summary" "$side: a Bug is no longer left waiting for end-day"
 done
 
+echo "== priority lock: named priorities come first (2026-12-03) =="
+for doc in "$F" "$P"; do
+  n=$(basename "$(dirname "$doc")")
+  has "$doc" "priority: -" "$n: run state carries a priority header"
+  has "$doc" "**Priority lock.**" "$n: names the priority lock"
+  has "$doc" "Record the priorities the user named" "$n: triage records the named priorities"
+  has "$doc" "Resolve the user's words to plan keys" "$n: a name like Kira's tickets resolves to keys"
+  has "$doc" "dispatch only work on the priority items" "$n: dispatch is locked to priorities"
+  has "$doc" "fill slots only with work on those items" "$n: Keep busy fills slots from priorities only"
+  has "$doc" "step 4 (the sprint) is skipped whole" "$n: no sprint pull while priorities are open"
+  has "$doc" "the lock stops new work, not bookkeeping" "$n: ticks and events still happen under the lock"
+  has "$doc" "the round runs when the lock lifts" "$n: a non-priority review round waits for the lock"
+  has "$doc" "adding it is the user's go-ahead" "$n: a line the user adds mid-lock is worked"
+  has "$doc" "Priorities are waiting — start other work?" "$n: blocked priorities ask once, on a decision"
+  has "$doc" "Start other work" "$n: the release option"
+  has "$doc" "Keep focus" "$n: the keep-focus option"
+  has "$doc" "never start other work on your own while the" "$n: no self-release of the lock"
+  has "$doc" "The priority lock is the one exception" "$n: the lock overrides the never-idle rule"
+done
+has "$P" 'echo "priority: -"' "pi: creation writes the priority header"
+
 finish

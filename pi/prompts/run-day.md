@@ -146,6 +146,10 @@ planned pause in the day:
 Every open item from triage gets a run-state line, `me` and `wait` included, a line with no ticket
 key keyed by its `<!-- pN -->`.
 
+Record the priorities the user named (in the opening message or later) as the run state's
+`priority:` header (step 2): their keys, comma-separated. While any of them is open, the priority
+lock (step 11) holds all other work.
+
 Get what you need for each auto item from the plan line (the ticket key), the repo from `day-agent mrs` or the run state's `mr=` (no agent file: from the
 MR links on the plan line), and `jira-issue <KEY>` (summary, status, assignee, description). If an item needs code work and you cannot tell the repo, class it `wait` and
 file a decision (step 9) asking which one; the answer queues it as `auto`. Anything spanning repos or changing a contract between services is **one** item on the
@@ -162,16 +166,21 @@ midnight"):
 ```bash
 T=$(date +%F); S=~/.local/state/run-day; mkdir -p "$S/inbox/done/$T" "$S/inbox/bad" "$S/scratch"
 [ -e "$S/$T.md" ] && exit 0
-{ echo "# run-day $T"; echo "max_agents: 5"; echo "notes:"; } > "$S/$T.md"
+{ echo "# run-day $T"; echo "max_agents: 5"; echo "priority: -"; echo "notes:"; } > "$S/$T.md"
 ~/.local/bin/changes-since --cursor run-day >/dev/null
 ```
 
 If `changes-since` exits non-zero, tell the user in one line and carry on. Then start the watcher
 (step 6).
 
+`priority:` is the priority lock's header (step 11): the keys the user named as today's priorities,
+comma-separated, `-` when none. Write the named keys at creation; the user naming priorities later
+updates the line.
+
 At most `max_agents` agents at once, ticket, review, review-round and fix agents included (pi's
 background dock shows them; `max_agents` is the run state's header and every dispatch path reads
-it). Take the `auto` items in plan order; skip any whose run state says
+it). While the priority lock holds (step 11), dispatch only work on the priority items.
+Take the `auto` items in plan order; skip any whose run state says
 `owner=external:<KEY>`. Queue the rest in plan order and start the next as one finishes.
 For each `auto` item:
 
@@ -369,6 +378,9 @@ events count). As a line, for the brief's `{{EVENT_LINE}}`:
 When the run state says `owner=external:<KEY>` for that ticket, start no round: its branch is in
 a side session. Tell the user the review arrived (MR link per the rule) and that `/pickup` in that
 session can address it, set `needs_you=yes`, and stop there.
+
+While the priority lock holds (step 11) and the ticket is not a priority item, start no round:
+note the event and leave it; the round runs when the lock lifts.
 
 When the summary starts with `[approved by you — reply only, never review]` (`changes-since` marks
 it `approved_by_me`: someone else's MR we already approved), never start a review round or a
@@ -677,6 +689,23 @@ are. A line that names several steps is `steps`: write them as children under it
 like any other item below, and a status list names it (2026-11-06: a pass said it found nothing,
 five minutes after the user added an item).
 
+**Priority lock.** The run state's `priority:` header lists the keys the user named as today's
+priorities; `-` means none and no lock. Resolve the user's words to plan keys (a name like
+"Kira's tickets" means the plan lines about her tickets); unsure which items are meant, file a
+decision asking rather than guessing. While any priority item is open (`[ ]`, `[/]`, `[!]`),
+fill slots only with work on those items: their queued dispatches, their open children, their
+review rounds and their merge decisions. Steps 1-3 skip every other item, step 4 (the sprint) is skipped whole,
+and a review or round event on another MR is noted and held, not dispatched. Ticking done lines
+and reading events go on: the lock stops new work, not bookkeeping. A plan line the user adds
+while the lock holds is worked as normal: adding it is the user's go-ahead. When every priority
+item is ticked or dismissed, set `priority: -` and carry on as normal. When no open priority item
+can move (each waits on the user, a side session or an outage), file one decision (step 9):
+`Priorities are waiting — start other work?`, context listing each open priority item and what it
+waits on, options `Start other work` (sets `priority: -`) and `Keep focus` (the lock stays).
+Never ask twice while that decision is open, and never start other work on your own while the
+lock holds. The user saying other work is fine releases it at any point: set `priority: -`.
+While the lock holds, step 5 names what the open priorities wait on instead of running Finish.
+
 While fewer than `max_agents` agents run (ticket, review and round agents all count; the run
 state's header), fill the free slots in this order:
 
@@ -741,7 +770,8 @@ jt --list -u
 5. Nothing in steps 1-4: Finish (step 8), naming what each step found empty.
 
 Never end a turn saying the rest is the user's while a slot is free and one of steps 1-4 has
-something. A review, a merge check or a sprint ticket is not the user's work because what comes
+something. The priority lock is the one exception: while it holds, other items wait even with
+free slots. A review, a merge check or a sprint ticket is not the user's work because what comes
 out of it is posted under their name: an agent drafts it, and a decision asks before anything is
 posted.
 A correction on one item does not pause Keep busy for the others: apply it to that item and go on

@@ -59,6 +59,10 @@ Classify every open item (`[ ]`, `[/]`, `[!]`; skip `[X]` and `[>]`):
 
 Get what you need for each auto item from the plan line (the ticket key), the repo from `day-agent mrs` or the run state's `mr=` (on a day with no agent file, from the MR links on the plan line), and `jira-issue <KEY>` (summary, status, assignee, description). Show one table: item, class, repo(s), model, depends on. A multi-repo ticket is one item on the heavy route. If an item needs code work and you cannot tell the repo, class it `wait` and file a decision (section 9) asking which one; the answer queues it as `auto`. **Wait for approval or edits.**
 
+Record the priorities the user named (in the opening message or later) as the run state's
+`priority:` header (section 2): their keys, comma-separated. While any of them is open, the priority
+lock (section 11) holds all other work.
+
 With `--dry`: stop after printing the table (a merge-class `me` row says: merged in the UI by you, with the MR link, because the API merge returns 405), then print for each auto item the `wt add` command and the filled-in brief (step 2), and a closing line `dry run: nothing created`. Create no worktree, no agent, no run-state file, and edit nothing.
 
 ## 2. Dispatch
@@ -68,12 +72,15 @@ With `--dry`: stop after printing the table (a merge-class `me` row says: merged
 ```
 # run-day 2026-10-08
 max_agents: 5
+priority: -
 - ecfx-18169 | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main
 notes:
   ecfx: <one line from a state_change>
 ```
 
    Only lines starting with `- ` are items; `notes:` and the indented lines under it carry `state_change` lines for `/end-day`.
+
+   `priority:` is the priority lock's header (section 11): the keys the user named as today's priorities, comma-separated, `-` when none. Write the named keys at creation; the user naming priorities later updates the line.
 
    `owner` is `main` (this session dispatches and checks the item) or `owner=external:<KEY>` (a side session works it after `/daily:handoff`; the item is never dispatched, never gets a review-round agent, and has no agent id). It is optional on read and defaults to `main`; always write it.
 
@@ -90,7 +97,7 @@ changes-since --cursor run-day >/dev/null
    If it exits non-zero, tell the user in one line and carry on: the watcher reports the failure itself once.
 
    The key is the lowercase ticket key from the plan line. Items without a ticket key are not tracked in this file, except a `review` item: its key is `<repo letters>-<iid>` (the repo name without `ecfx-` and without dashes, e.g. `claudecomponents-55`), so decision answers pass the inbox key check (section 7).
-2. For each auto item, in plan order, while fewer than `max_agents` agents are running (ticket, review and round agents all count; `max_agents` is the run state's header): `wt add <repo> <KEY> <branch>` with the branch from `glab mr view` when the item already has an MR or branch, else `wt add <repo> <KEY>` (KEY uppercase, e.g. `ECFX-18169`; `wt add` also moves the user's To-Do ticket to In Progress through `ticket-move`, in the background, so do not transition it yourself), fill `${CLAUDE_PLUGIN_ROOT}/templates/ticket-brief.md` (replace every `{{...}}` placeholder; `grep -c '{{'` on the filled brief must print 0), save it in the scratchpad as `brief-<key>.md`, and spawn a background `sonnet` subagent: `Agent` with `run_in_background: true`, `model: "sonnet"`, `description: "<KEY> <three words>"`, the repo's specialist `subagent_type` when one exists, and a prompt that points at the brief file. Skip items whose run state says `owner=external:<KEY>`. Queue the rest in plan order; start the next as one finishes.
+2. While the priority lock holds (section 11), dispatch only work on the priority items. For each auto item, in plan order, while fewer than `max_agents` agents are running (ticket, review and round agents all count; `max_agents` is the run state's header): `wt add <repo> <KEY> <branch>` with the branch from `glab mr view` when the item already has an MR or branch, else `wt add <repo> <KEY>` (KEY uppercase, e.g. `ECFX-18169`; `wt add` also moves the user's To-Do ticket to In Progress through `ticket-move`, in the background, so do not transition it yourself), fill `${CLAUDE_PLUGIN_ROOT}/templates/ticket-brief.md` (replace every `{{...}}` placeholder; `grep -c '{{'` on the filled brief must print 0), save it in the scratchpad as `brief-<key>.md`, and spawn a background `sonnet` subagent: `Agent` with `run_in_background: true`, `model: "sonnet"`, `description: "<KEY> <three words>"`, the repo's specialist `subagent_type` when one exists, and a prompt that points at the brief file. Skip items whose run state says `owner=external:<KEY>`. Queue the rest in plan order; start the next as one finishes.
 3. Record the agent id the `Agent` call returned, the worktree and `needs_you=no` in the run-state line (`agent=` keeps the id until its report is processed, section 3). Set the diary line to `[/]`.
 4. Each `review` item, in plan order, under the same cap of `max_agents` (ticket, review and round agents all count): first `review-gate <project path> <iid>`; exit 1 (already approved by us, D-011): re-class the item `me` with `already approved`, dispatch nothing; exit 3 (unknown): leave it queued, dispatch nothing this time. Exit 0: read `source_branch`, `sha`, `title` and `author.username` from `glab api "projects/<urlencoded path>/merge_requests/<iid>"`; `wt add <repo> review-<iid> <source branch>` (reuse the worktree when it exists), then `git -C <worktree> fetch -q origin` and `git -C <worktree> checkout -q --detach <sha>`. Fill `${CLAUDE_PLUGIN_ROOT}/templates/review-brief.md` (`{{KIND}}`: `first review`, or `re-review: replies or commits since my review of <date>`; `{{REVIEW_FILE}}`: `<scratchpad>/review-<repo>-<iid>.md`; `grep -c '{{'` must print 0) and spawn a background `sonnet` subagent as in step 2. Run-state line: `class=review`, `agent=<id>`, `worktree=<path>`, `mr=<group>/<repo>!<iid>`. Set the diary line to `[/]`.
 
@@ -141,6 +148,9 @@ LOGF=~/wiki/work/projects/$P/log/$Q.md
 Trigger: a prompt line `[daily-event] review | ...` or `[daily-event] comment | ...` for an MR attached to a today item (the watcher only sends those; event line format: `[daily-event] <kind> | <repo>!<iid> | <TICKET> | <summary> | <url>`).
 
 If the item's run-state `owner` is `external:<KEY>`, do not spawn a review-round agent for it: its branch is in a side session. Tell the user the review arrived (MR link per the rule) and that `/daily:pickup` in that session can address it, set `needs_you=yes`, and stop here.
+
+While the priority lock holds (section 11) and the ticket is not a priority item, start no round:
+note the event and leave it; the round runs when the lock lifts.
 
 If the summary starts with `[approved by you — reply only, never review]` (`changes-since` marks it `approved_by_me`: someone else's MR we already approved), never start a review round or a re-review on that MR, now or later (D-011). Before starting any review round or re-review without that marker, run `review-gate <project path> <iid>`: exit 1 means the same (class `me`, `already approved`, reply only); exit 3 means do not start it this time. If it asks us something, draft the answer and file it as a decision (`Post this reply on <repo>!<iid>?`, options `Post it` and `No`); otherwise do nothing. Stop here.
 
@@ -308,6 +318,23 @@ Run this after every processed agent report, finished or blocked item and answer
 
 Re-read the plan block first: the user edits it during the day. An open top-level line with no run-state line is new, whoever added it. It gets no triage table and no pause, because adding it is the go-ahead. Classify it (section 1), add its run-state line and, when it has no ticket key, a trailing `<!-- pN -->` from `day-agent id`, leaving the user's words as they are. A line that names several steps is `steps`: write them as children under it. Then it is queued like any other item below, and a status list names it (2026-11-06: a pass said it found nothing, five minutes after the user added an item).
 
+**Priority lock.** The run state's `priority:` header lists the keys the user named as today's
+priorities; `-` means none and no lock. Resolve the user's words to plan keys (a name like
+"Kira's tickets" means the plan lines about her tickets); unsure which items are meant, file a
+decision asking rather than guessing. While any priority item is open (`[ ]`, `[/]`, `[!]`),
+fill slots only with work on those items: their queued dispatches, their open children, their
+review rounds and their merge decisions. Steps 1-3 skip every other item, step 4 (the sprint) is skipped whole,
+and a review or round event on another MR is noted and held, not dispatched. Ticking done lines
+and reading events go on: the lock stops new work, not bookkeeping. A plan line the user adds
+while the lock holds is worked as normal: adding it is the user's go-ahead. When every priority
+item is ticked or dismissed, set `priority: -` and carry on as normal. When no open priority item
+can move (each waits on the user, a side session or an outage), file one decision (section 9):
+`Priorities are waiting — start other work?`, context listing each open priority item and what it
+waits on, options `Start other work` (sets `priority: -`) and `Keep focus` (the lock stays).
+Never ask twice while that decision is open, and never start other work on your own while the
+lock holds. The user saying other work is fine releases it at any point: set `priority: -`.
+While the lock holds, step 5 names what the open priorities wait on instead of running Finish.
+
 While fewer than `max_agents` agents run (ticket, review and round agents all count; the run
 state's header), fill the free slots in this order:
 
@@ -327,4 +354,4 @@ jt --list -u
    - `jt` fails (Jira down, a missing secret): say so in one line and try again at the next Keep busy.
 5. Nothing in steps 1-4: Finish (section 8), naming what each step found empty.
 
-Never end a turn saying the rest is the user's while a slot is free and one of steps 1-4 has something. A review, a merge check or a sprint ticket is not the user's work because what comes out of it is posted under their name: an agent drafts it, and a decision asks before anything is posted. A correction on one item does not pause Keep busy for the others: apply it to that item and go on filling slots, without asking first whether to draft (2026-11-06: after one wasted re-review the session stopped dispatching and asked).
+Never end a turn saying the rest is the user's while a slot is free and one of steps 1-4 has something. The priority lock is the one exception: while it holds, other items wait even with free slots. A review, a merge check or a sprint ticket is not the user's work because what comes out of it is posted under their name: an agent drafts it, and a decision asks before anything is posted. A correction on one item does not pause Keep busy for the others: apply it to that item and go on filling slots, without asking first whether to draft (2026-11-06: after one wasted re-review the session stopped dispatching and asked).
