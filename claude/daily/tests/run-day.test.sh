@@ -13,7 +13,8 @@ echo "== rules from the spec =="
 has "$F" "Subagents never write to \`~/wiki\`" "subagents never write the vault"
 has "$F" "except \`~/wiki/work/system/\` and \`~/wiki/tools/\`" "subagents may write the system and tools pages"
 has "$F" "<!-- start-day:start -->" "reads the start-day block"
-has "$F" "fewer than **3** ticket agents" "cap of 3 agents"
+has "$F" "max_agents: 5" "new run state defaults to 5 agents"
+has "$F" "while fewer than \`max_agents\` agents are running" "dispatch cap reads the run state"
 has "$F" "\`[ ]\` todo, \`[/]\` in progress, \`[X]\` done (an older \`[x]\` counts too), \`[!]\` blocked, \`[>]\` deferred (due again on the next working day's plan" "marker legend"
 has "$F" "\`[-]\` dismissed (the user's call only)" "[-] is the user's dismissal"
 has "$F" "git -C <worktree> diff --stat" "check-before-tick reads the diff"
@@ -122,6 +123,22 @@ has "$P" "jt --list -m" "pi: reads the sprint"
 has "$P" "templates/review-brief.md" "pi: uses the review brief"
 has "$P" "[daily-idle] no agent running" "pi: handles the idle prompt"
 has "$B" "run Keep busy of /run-day (section 11)" "busy.ts pi prompt still names section 11"
+
+echo "== one agent cap from the run state (D-1624) =="
+for doc in "$F" "$P"; do
+  n=$(basename "$(dirname "$doc")")
+  has "$doc" "max_agents: 5" "$n: a new run state defaults to 5 agents"
+  has "$doc" "max_agents\` is the run state's header" "$n: the run-state header is the source of truth"
+  has "$doc" "under the same cap of \`max_agents\`" "$n: review dispatch reads the header"
+  has "$doc" "counts toward the cap of \`max_agents\`" "$n: a review round counts toward the header"
+  has "$doc" "within the cap of \`max_agents\`" "$n: a pipeline fix counts toward the header"
+  has "$doc" "While fewer than \`max_agents\` agents run (ticket, review and round agents all count; the run" "$n: Keep busy counts ticket, review and round agents"
+  lacks "$doc" "max_agents: 3" "$n: no literal default of 3"
+  lacks "$doc" "cap of 3" "$n: no literal cap of 3"
+  lacks "$doc" "fewer than **3**" "$n: no literal Keep busy cap of 3"
+done
+has "$F" "while fewer than \`max_agents\` agents are running (ticket, review and round agents all count; \`max_agents\` is the run state's header)" "claude: the dispatch cap names the header and every agent kind"
+has "$P" "At most \`max_agents\` agents at once, ticket, review, review-round and fix agents included" "pi: the dispatch cap names the header and every agent kind"
 
 echo "== child steps are run-day's to keep true and to dispatch (D-407, 2026-11-05) =="
 for doc in "$F" "$P"; do

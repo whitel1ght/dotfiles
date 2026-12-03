@@ -162,15 +162,16 @@ midnight"):
 ```bash
 T=$(date +%F); S=~/.local/state/run-day; mkdir -p "$S/inbox/done/$T" "$S/inbox/bad" "$S/scratch"
 [ -e "$S/$T.md" ] && exit 0
-{ echo "# run-day $T"; echo "max_agents: 3"; echo "notes:"; } > "$S/$T.md"
+{ echo "# run-day $T"; echo "max_agents: 5"; echo "notes:"; } > "$S/$T.md"
 ~/.local/bin/changes-since --cursor run-day >/dev/null
 ```
 
 If `changes-since` exits non-zero, tell the user in one line and carry on. Then start the watcher
 (step 6).
 
-At most 3 agents at once, review-round and fix agents included (pi's background dock shows them;
-`max_agents` in the run state). Take the `auto` items in plan order; skip any whose run state says
+At most `max_agents` agents at once, ticket, review, review-round and fix agents included (pi's
+background dock shows them; `max_agents` is the run state's header and every dispatch path reads
+it). Take the `auto` items in plan order; skip any whose run state says
 `owner=external:<KEY>`. Queue the rest in plan order and start the next as one finishes.
 For each `auto` item:
 
@@ -209,7 +210,7 @@ For each `auto` item:
 7. End the turn. A `[pi-sub]` wake-up starts the next one when the agent finishes, fails, is
    stopped, or goes quiet for 10 minutes — never wait, sleep or poll for it.
 
-Review items, in plan order under the same cap of 3: first `review-gate <project path> <iid>`; exit 1
+Review items, in plan order under the same cap of `max_agents`: first `review-gate <project path> <iid>`; exit 1
 (already approved by us, D-011): re-class the item `me` with `already approved`, dispatch nothing; exit 3
 (unknown): leave it queued. Exit 0: read `source_branch`, `sha`, `title` and
 `author.username` from `glab api "projects/<urlencoded path>/merge_requests/<iid>"`;
@@ -398,7 +399,7 @@ reply, no acknowledgement and no decision, ever, also when the digest marks it a
    `glab api "projects/$ENC/merge_requests/$IID" | jq -r .source_branch` and
    `wt add <repo> <KEY> <branch>`.
 4. `subagent({role:"worker", model:<runtime choice>, task:<brief>, cwd:<worktree>, label:<KEY>})`;
-   it counts toward the cap of 3. It fixes locally and drafts a reply; it does not push. Record
+   it counts toward the cap of `max_agents`. It fixes locally and drafts a reply; it does not push. Record
    its id as `round=<id>` on the item's run-state line.
 5. When it reports (and its id is still the item's `round=`; otherwise ignore it, step 3), run the
    step 3 check on the diff and the tests. Set `round=-` (whatever the outcome, step 3) and
@@ -450,7 +451,7 @@ Then:
 
 - `[daily-event] review | ...` / `comment | ...` → step 5.
 - `[daily-event] pipeline_failed | ...` → dispatch a fix agent (step 2, ticket brief with done-when: the
-  pipeline on the branch is green), within the cap of 3.
+  pipeline on the branch is green), within the cap of `max_agents`.
 - `[daily-event] merged | <repo>!<iid> | ...` → the user merged it in the UI; tick it without being
   told. Take the sha from `glab api "projects/<urlencoded path>/merge_requests/<iid>" | jq -r
   '.merge_commit_sha // .squash_commit_sha // .sha'`. For every item whose run-state `mr=`, plan
@@ -676,7 +677,8 @@ are. A line that names several steps is `steps`: write them as children under it
 like any other item below, and a status list names it (2026-11-06: a pass said it found nothing,
 five minutes after the user added an item).
 
-While fewer than 3 agents run (ticket, review and round agents all count), fill the free slots in this order:
+While fewer than `max_agents` agents run (ticket, review and round agents all count; the run
+state's header), fill the free slots in this order:
 
 1. Queued `auto` and `review` items, in plan order (step 2).
 2. Open children, in plan order, under every open item whatever its class. First tick each child
