@@ -17,18 +17,30 @@ and the digest renewed.
 - `adapted:mr-review-multi-agent` faa9b7d41e59 — Claude agents (`shared:…`, `general-purpose`, `Task`, `SendMessage`) become pi-sub roles and `subagent`; model choice from `<subagent_models>`.
 - `adapted:jira-write` 276a36b777f8 — script called in place from the dotfiles; Ready for QA rule (wiki decision 0005); scratch path; automatic merge-move exception (decision 0021).
 
+## Commands
+
+- `command:learn-mark` — `pi/extensions/learning-sessions` (`/learn-mark`); marks the session through the same `bin/session-save`, so both harnesses write `~/wiki/learning/sessions/`.
+- `command:learn-save` — as learn-mark; also saves the transcript now.
+
+- `command:restart-day` — accepted: superseded by pi's `/daily-update`, which reloads the extension and resumes the day in place; delete `claude/daily/commands/restart-day.md` on the Claude side.
+- `command:unpublish` — accepted, Claude-only: deleting a published claude.ai page needs Claude's Artifact tool, which pi does not have, so `claude/daily/commands/unpublish.md` stays in Claude and is not ported.
+
+Both are accepted for different reasons: `restart-day` is replaced by `/daily-update` and can go;
+`unpublish` has no pi counterpart because the published-page deletion itself stays in Claude.
+
 ## Hooks
 
 - `hook:superpowers/SessionStart[startup|clear|compact]` — the superpowers pi package (`git:github.com/obra/superpowers`) ships its own `.pi/extensions/superpowers.ts`.
 - `hook:shared/PreToolUse[Bash]` — `pi/extensions/claude-hooks` runs it on pi's `bash` tool.
 - `hook:cache-tax/module:register.ts` — keeps Anthropic's prompt cache warm in Claude Code; Claude-only (pi's providers and caching differ).
-- `hook:daily/SessionStart[compact|resume]` — `pi/extensions/daily` injects run state on every turn (`before_agent_start`).
+- `hook:daily/SessionStart[startup|clear,compact|resume]` — `pi/extensions/daily` injects run state on every turn (`before_agent_start`).
 - `hook:daily/module:register.tsx` — `pi/extensions/daily`: diary tick guard (`tool_call`), needs-you announcements; plan view is `day-plan`; agents are pi-sub's footer and `/agents`.
 - `hook:user/WorktreeCreate` — Claude's own worktree tool only; pi has none, and prompts create worktrees with `wt add`.
 - `hook:user/WorktreeRemove` — as WorktreeCreate; `wt rm` / `/clean-worktrees`.
 - `hook:user/SessionStart` — herdr's pi integration (`pi/extensions/herdr-agent-state.ts`, managed by herdr).
 - `hook:user/PreToolUse` — the Bash guards install.sh merges (`secrets-guard`, `docker-guard`, `gitlab-api-guard`); `pi/extensions/claude-hooks` runs them on pi's `bash` tool.
 - `hook:user/PostToolUse` — `dashboard-check` (eslint on an edited ecfx-dashboard file) is Claude-only: `claude-hooks` runs PreToolUse alone, and pi's `edit`/`write` take other input.
+- `hook:user/SessionEnd` — `pi/extensions/learning-sessions` saves a marked session on `session_shutdown` through the same `bin/session-save`.
 
 ## claude.ai synced skills
 

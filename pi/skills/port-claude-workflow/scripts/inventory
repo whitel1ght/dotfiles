@@ -6,7 +6,8 @@
 # records the source digest it was adapted from, which is still current), stale (pi's skill
 # differs and is not a recorded adaptation, or Claude's source changed since), accepted
 # (parity.md says where it lives in pi or why it is not ported), MISSING (none of these),
-# disabled (an installed plugin settings.json does not enable; its contents are not listed).
+# disabled (an installed plugin settings.json does not enable; that entry's contents are not
+# listed, though the same folder named inline in env.CLAUDE_CODE_PLUGIN_DIRS still is).
 # Hooks never have a same-name counterpart, so each one is MISSING until parity.md accounts
 # for it.
 # Read-only. Env overrides for tests: CLAUDE_DIR, PI_DIR, PI_HOME, PARITY.
@@ -54,13 +55,9 @@ plugin_roots() {
       else "-\t\(.key)" end' "$PLUGINS"
 }
 
-# Commands: user-level, then each plugin's.
-for f in "$CLAUDE_DIR"/commands/*.md; do
-  [ -e "$f" ] || continue
-  n="$(basename "$f" .md)"; row command "$n" "$PI_DIR/prompts/$n.md" "$(readlink "$f" || echo "$f")"
-done
-while IFS=$'\t' read -r plugin root; do
-  if [ "$plugin" = - ]; then printf 'plugin\t%s\tdisabled\t%s\n' "$root" "$PLUGINS"; continue; fi
+# The commands, skills, agents and hooks one plugin folder carries.
+plugin_rows() { # plugin root
+  local plugin="$1" root="$2" f d n h
   for f in "$root"/commands/*.md; do
     [ -e "$f" ] || continue
     n="$(basename "$f" .md)"; row command "$n" "$PI_DIR/prompts/$n.md" "$plugin"
@@ -80,7 +77,39 @@ while IFS=$'\t' read -r plugin root; do
     jq -r 'try (.modules // [])[] catch empty' "$h" |
       while read -r m; do row hook "${plugin%%@*}/module:${m#./}" /nonexistent "$plugin"; done
   done
+}
+
+# Commands: user-level, then each plugin's; a folder is listed once even when Claude names
+# it twice.
+for f in "$CLAUDE_DIR"/commands/*.md; do
+  [ -e "$f" ] || continue
+  n="$(basename "$f" .md)"; row command "$n" "$PI_DIR/prompts/$n.md" "$(readlink "$f" || echo "$f")"
+done
+declared=" "
+while IFS=$'\t' read -r plugin root; do
+  if [ "$plugin" = - ]; then printf 'plugin\t%s\tdisabled\t%s\n' "$root" "$PLUGINS"; continue; fi
+  case "$declared" in *" $root "*) continue ;; esac
+  declared="$declared$root "
+  plugin_rows "$plugin" "$root"
 done < <(plugin_roots)
+
+# Claude also loads plugin folders named directly in settings.json's
+# env.CLAUDE_CODE_PLUGIN_DIRS (that is how the daily plugin runs, its marketplace copy off),
+# so their commands, skills, agents and hooks are listed too. `declared` holds the folders
+# already listed above; a folder named twice is listed once, and one without a
+# .claude-plugin/plugin.json (a typo'd or third-party entry) is skipped.
+if [ -f "$CLAUDE_DIR/settings.json" ]; then
+  jq -r 'try (.env.CLAUDE_CODE_PLUGIN_DIRS // "") catch ""' "$CLAUDE_DIR/settings.json" |
+    tr ':' '\n' | while IFS= read -r d; do
+    d="${d/#\~/$HOME}"; d="${d%/}"
+    case "$d" in /*) ;; *) continue ;; esac
+    [ -f "$d/.claude-plugin/plugin.json" ] || continue
+    case "$declared" in *" $d "*) continue ;; esac
+    declared="$declared$d "
+    n="$(jq -r 'try (.name // "") catch ""' "$d/.claude-plugin/plugin.json")"
+    if [ -n "$n" ]; then plugin_rows "$n" "$d"; fi
+  done
+fi
 
 # User-level skills. synced/ holds claude.ai account skills, one copy per account: list
 # each name once.

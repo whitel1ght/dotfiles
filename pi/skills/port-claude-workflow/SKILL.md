@@ -41,11 +41,17 @@ source changed since: see what moved with
 `"$S/scripts/skill-digest" <claude skill dir> ~/projects/dotfiles/pi/skills/<name>`, port
 the upstream change, keep the pi adaptations, then write the new digest
 (`"$S/scripts/skill-digest" <claude skill dir>`) into the `adapted:` line, or delete the line
-when the copies match again. The source column names the plugin; its skill dir is
-`<installPath>/skills/<name>` from `~/.claude/plugins/installed_plugins.json`. `accepted` means `parity.md`
-says where it lives in pi or why it is not ported. `disabled` is an installed Claude plugin
-that `settings.json` does not enable: ignore it unless the user asks. Hooks never match by
-name, so each one is `MISSING` until `parity.md` accounts for it.
+when the copies match again. The source column names the plugin: `name@marketplace` for an
+installed plugin, or the `name` in the folder's `.claude-plugin/plugin.json` for one Claude loads
+inline. An installed plugin's skill dir is `<installPath>/skills/<name>` from
+`~/.claude/plugins/installed_plugins.json`; an inline folder's is `<folder>/skills/<name>`.
+`accepted` means `parity.md` says where it lives in pi or why it is not ported — including a
+command a pi extension registers and a hook an extension covers. `disabled` is an installed plugin
+that `settings.json` does not enable: ignore that row unless the user asks, because its contents are
+not listed from that entry. A folder Claude also loads inline through `settings.json`'s
+`env.CLAUDE_CODE_PLUGIN_DIRS` (the daily plugin's marketplace copy is off) is listed by the name in
+its manifest, next to the `disabled` row, so its commands, skills, agents and hooks are not
+invisible. Hooks never match by name, so each one is `MISSING` until `parity.md` accounts for it.
 
 When the user named one feature, port that one; otherwise show the `MISSING` rows grouped by
 kind and ask which to do. A `ported` prompt can still be behind its Claude twin. `pi-parity`
