@@ -636,7 +636,7 @@ test("the shortcut opens a centred overlay that q closes", async (t) => {
     assert.equal(shown[0].options.overlay, true);
     assert.equal(shown[0].options.overlayOptions.anchor, "center");
     assert.ok(shown[0].closed());
-    assert.match(shown[0].c.render(100)[0], /Subagents · session sess-mai/);
+    assert.match(shown[0].c.render(100)[0].replace(/\x1b\[[0-9;]*m/g, ""), /Subagents · session sess-mai/);
   } finally {
     handlers.session_shutdown({});
   }

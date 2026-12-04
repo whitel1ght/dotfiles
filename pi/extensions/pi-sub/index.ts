@@ -32,6 +32,7 @@ import { loadRole } from "./roles.ts";
 import { deliverPending, flagText, isPidAlive, stop, Watcher } from "./runtime.ts";
 import { isDelivered, listAgents, orphans, owned, readExit, writeMeta } from "./state.ts";
 import { AgentsOverlay, footerText, panelToken, plain, visibleRows } from "./ui.ts";
+import { tokyoNightPaint } from "./tokyo.ts";
 import { liveModels } from "../session-models/index.ts";
 
 const WAKE_TYPE = "pi-sub";
@@ -180,12 +181,12 @@ export default function piSub(pi: ExtensionAPI) {
               onAction: onAction(ctx),
               done: () => done(undefined),
               requestRender: () => tui.requestRender(),
-              paint: {
+              paint: tokyoNightPaint({
                 fg: (c, s) => theme.fg(c, s),
                 bg: (c, s) => theme.bg(c, s),
                 bold: (s) => theme.bold(s),
                 panel: panelToken(piSubSettings().panelBg),
-              },
+              }),
             },
             openId,
           )),
