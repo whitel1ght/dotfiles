@@ -45,7 +45,7 @@ test('the prompt quotes the question and the whole follow-up, and names the repl
   const long = 'x'.repeat(2000)
   const text = followupPrompt([{ ...card, followup: long }])
   expect(text).toBe(
-    `[decisions] The user followed up on your answer card D-180 (their question: "Why is CI red?"): "${long}". Do what it asks, then answer with the decisions reply tool (${REPLY}, id "D-180"; in Claude Code load it with ToolSearch select:${REPLY}); the reply shows on the same card. If the decisions tools are not there, answer in the chat.`,
+    `[decisions] The user followed up on your answer card D-180 (their question: "Why is CI red?"): "${long}". Do what it asks, then answer with the decisions reply tool (${REPLY}, arguments {"id":"D-180","text":"…"}; in Claude Code load it with ToolSearch select:${REPLY}); the reply shows on the same card. If the decisions tools are not there, answer in the chat.`,
   )
   expect(REPLY).toBe('mcp__decisions__reply')
 })
@@ -55,7 +55,7 @@ test('several follow-ups go in one prompt, one paragraph each; no question, no p
   const [first, second] = text.split('\n\n')
   expect(first).toContain('card D-180 (their question')
   expect(second).toContain('card D-181: "and the flaky one?"')
-  expect(second).toContain('id "D-181"')
+  expect(second).toContain('"id":"D-181"')
 })
 
 test('after /clear a session still picks up the cards addressed to any id it has had', async () => {
@@ -72,7 +72,7 @@ test("a message from the deck's prompt line is delivered as a message, not as a 
   const text = followupPrompt([message])
   expect(text).toContain('The user sent you this message from the decisions deck (card D-180): "how far along?"')
   expect(text).not.toContain('followed up')
-  expect(text).toContain(`${REPLY}, id "D-180"`)
+  expect(text).toContain(`${REPLY}, arguments {"id":"D-180","text":"…"}`)
 })
 
 test('a second message on the same card is a follow-up', async () => {

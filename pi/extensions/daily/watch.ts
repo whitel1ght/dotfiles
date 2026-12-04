@@ -82,6 +82,8 @@ export class DayWatcher {
       }
       if (this.failed) this.deps.notify("run-day: changes-since is working again", "info");
       this.failed = false;
+      const skipped = firstLine(ran.stderr);
+      if (skipped.includes("cursor") && skipped.includes("skipped")) this.deps.notify(`run-day: ${skipped}`, "warning");
 
       const p = this.deps.paths();
       const items = parseItems(readOr(p.diary));

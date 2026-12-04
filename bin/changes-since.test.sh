@@ -167,6 +167,13 @@ out=$(run --peek)
 assert_eq "ECFX-9190" "$(jq -r .ticket <<<"$out")" "--peek prints events"
 assert_eq "2026-10-08T07:00:00Z" "$(cat "$STATE/default")" "--peek leaves the cursor alone"
 
+reset; cursor 2026-10-08T07:00:00Z
+issues "$(issue ECFX-2 "Recent" "To-Do" "$(date -u +%Y-%m-%dT%H:%M:%S).000+0000"),$(issue ECFX-1 "Old" "To-Do" "2026-10-08T09:30:00.000+0000")" > "$FIX/jira-updated.json"
+out=$(CHANGES_SINCE_MAX_AGE=3600 run)
+assert_eq "ECFX-2" "$(jq -r .ticket <<<"$out")" "CHANGES_SINCE_MAX_AGE drops events older than the cap and keeps the recent one"
+assert_contains "$(errs)" "skipped" "the skipped span is said on stderr"
+assert_eq "yes" "$([[ "$(cat "$STATE/default")" != 2026-10-08T07:00:00Z ]] && echo yes || echo no)" "the cursor moves past the cap"
+
 reset; cursor 2026-10-08T07:00:00Z; cursor 2026-10-08T09:00:00Z run-day
 issues "$(issue ECFX-9190 "Retry" "To-Do" "2026-10-08T10:12:33.000+0300")" > "$FIX/jira-updated.json"
 assert_eq "" "$(run --cursor run-day)" "--cursor NAME reads that cursor (event is before 09:00Z)"

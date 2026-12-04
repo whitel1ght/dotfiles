@@ -582,7 +582,12 @@ async function watch($: EngineInterface) {
     const ctx = await load($)
     if (!ctx || !ctx.active || !(await isOwner($, ctx.day))) return
     const ran = await $.process.run(
-      ['/bin/sh', '-c', 'exec "$(command -v changes-since || echo "$HOME/.local/bin/changes-since")" --cursor run-day'],
+      [
+        '/bin/sh',
+        '-c',
+        'CHANGES_SINCE_MAX_AGE=43200 CHANGES_SINCE_BUDGET=100 CHANGES_SINCE_DEADLINE=110 ' +
+          'exec "$(command -v changes-since || echo "$HOME/.local/bin/changes-since")" --cursor run-day',
+      ],
       { timeoutMs: 120_000 },
     )
     if (ran.exitCode === CHANGES_SINCE_TIMED_OUT || ran.exitCode === 124) {

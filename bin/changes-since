@@ -140,6 +140,18 @@ else
   SINCE=$(iso $((now - 10#$(date +%H) * 3600 - 10#$(date +%M) * 60 - 10#$(date +%S))))
 fi
 
+# A cursor left behind by a long pause replays everything since then on every tick and never
+# finishes. The watcher sets a cap; a skipped span is said out loud, not silently dropped.
+MAX_AGE="${CHANGES_SINCE_MAX_AGE:-0}"
+if [ "$MAX_AGE" -gt 0 ] 2>/dev/null; then
+  SINCE_EPOCH=$(epoch_of "$SINCE") || die "cursor $SINCE is not a UTC timestamp"
+  CUTOFF=$((now - MAX_AGE))
+  if [ "$SINCE_EPOCH" -lt "$CUTOFF" ]; then
+    echo "changes-since: cursor $SINCE is older than ${MAX_AGE}s; skipped $((CUTOFF - SINCE_EPOCH))s of events" >&2
+    SINCE=$(iso "$CUTOFF")
+  fi
+fi
+
 # Timestamps from GitLab and Jira, as UTC to the second, so they compare as strings.
 JQ_DEFS='
 def utc: if test("Z$") or test("\\+00:?00$") then sub("\\.[0-9]+"; "") | sub("\\+00:?00$"; "Z")

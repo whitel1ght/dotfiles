@@ -65,7 +65,7 @@ export function followupPrompt(items: readonly Card[]): string {
         ? `The user sent you this message from the decisions deck (card ${c.id}): "${c.followup}".`
         : `The user followed up on your answer card ${c.id}${asked}: "${c.followup}".`
       const read = NAMES_FILES.test(c.followup) ? READ_FILES : ''
-      return `[decisions] ${said}${read} Do what it asks, then answer with the decisions reply tool (${REPLY}, id "${c.id}"; in Claude Code load it with ToolSearch select:${REPLY}); the reply shows on the same card. If the decisions tools are not there, answer in the chat.`
+      return `[decisions] ${said}${read} Do what it asks, then answer with the decisions reply tool (${REPLY}, arguments {"id":"${c.id}","text":"…"}; in Claude Code load it with ToolSearch select:${REPLY}); the reply shows on the same card. If the decisions tools are not there, answer in the chat.`
     })
     .join('\n\n')
 }

@@ -234,8 +234,7 @@ or `re-review: replies or commits since my review of <date>`; `{{REVIEW_FILE}}`:
 When a review agent reports (and its id is still the item's `agent=`): check the review file exists
 and spot-check two `file:line` claims in the worktree. Set `agent=-` and `needs_you=yes` and file a
 decision (step 9): `--blocks post`, question `Post the review of <repo>!<iid>?`, context the
-verdict line, counts and the whole review file, options `Post it` (`Post it and approve` when the
-verdict is approve; recommended), `Change it first (add a note with n)`, `Post nothing`. On post:
+verdict line, counts and the whole review file, options `The agent posts it` (`The agent posts it and approves` when the verdict is approve; recommended), `The agent changes it first (add a note with n)`, `The agent posts nothing`. On post:
 `glab api --method POST "projects/<urlencoded path>/merge_requests/<iid>/notes" -F "body=@<review file>"`,
 and for approve
 `glab api --method POST "projects/<urlencoded path>/merge_requests/<iid>/approve" -f sha=<reviewed sha>`
@@ -387,7 +386,7 @@ it `approved_by_me`: someone else's MR we already approved), never start a revie
 re-review on that MR, now or later (D-011). Before starting any review round or re-review without that
 marker, run `review-gate <project path> <iid>`: exit 1 means the same (class `me`, `already approved`,
 reply only), exit 3 means do not start it this time. If it asks us something, draft the answer and file it
-as a decision (step 9: `Post this reply on <repo>!<iid>?`, options `Post it` and `No`); otherwise
+as a decision (step 9: `Post this reply on <repo>!<iid>?`, options `The agent posts it` and `The agent posts nothing`); otherwise
 do nothing. Stop there.
 
 Read the note before anything else. A note with no finding, no question and no action asked of us
@@ -418,14 +417,14 @@ reply, no acknowledgement and no decision, ever, also when the digest marks it a
    `needs_you=yes` and file the round as a decision (step 9): `--blocks reply`, question `Push the
    fixes and post the review reply on <repo>!<iid>?`, the context the findings with their status
    and SHAs, `git log --oneline @{u}..HEAD` and the **full** draft reply (`cat` the reply file),
-   and the options `Push and post the reply` (recommended), `Change the reply first (add a note
-   with n)`, `Push nothing and post nothing`. When the answer arrives (step 7), option 1 is yes,
+   and the options `The agent pushes and posts the reply` (recommended), `The agent changes the reply first (add a note
+   with n)`, `The agent pushes and posts nothing`. When the answer arrives (step 7), option 1 is yes,
    option 3 is no, and option 2 or a question back with changes is edit.
 6. yes → push,
    `glab api "projects/$ENC/merge_requests/$IID/discussions/$DID/notes" -X POST -F body=@<reply>`
    (`$DID` is the report's `discussion:` line), `needs_you=no`, apply the memory block, file a
    decision without `--blocks`, `Post a Jira one-liner with the new head SHA on <KEY>?` (options
-   `Post it` and `No`); on `Post it`, post it through `jira-write`.
+   `The agent posts it` and `The agent posts nothing`); on `The agent posts it`, post it through `jira-write`.
    edit → apply the user's changes to the reply file yourself, or launch a fresh `subagent` worker
    in the same worktree whose task names the earlier result file and the requested edits
    (`round=<id>` again until it reports). When the changes came as a question back, the round's
@@ -482,8 +481,8 @@ Then:
   A failed move is noted and left for end-day's sync-tickets; exit 1 is left to sync-tickets too.
   Withdraw and close any open decision about merging that MR (step 9). Then Keep busy (step 11): a
   merge often clears another item's blocker.
-- `[daily-event] assigned | ...` → file a decision `Add <KEY> to today's plan?` (options `Add it`
-  and `Not today`); on `Add it`, add one `- [ ] <key> <summary>` line under `**Today**` (never on
+- `[daily-event] assigned | ...` → file a decision `Add <KEY> to today's plan?` (options `The agent adds it`
+  and `The agent leaves it`); on `The agent adds it`, add one `- [ ] <key> <summary>` line under `**Today**` (never on
   your own) and triage it like step 1.
 - `[daily-event:info] ...` lines: no action. Mention them only if the user asks what changed.
 - GitLab or Jira unavailable (5xx, timeout, connection refused; not 401/403/404) → no retry. Add `waiting=<service>`
@@ -632,6 +631,9 @@ decide add --key <KEY, or '' for off-plan> --mr <MR url, optional> --blocks "<wh
 EOF
 ```
 
+- Every option names who acts: `The agent …` for this session's work, `You … in the GitLab UI`
+  for the user's own. Never I, me, my or we in an option; a command the user must run goes in a
+  fenced block in the context.
 - Set the item's `needs_you=yes`, and write one line: `decision D-<n> queued: <question>`. Never
   ask the question in the thread and never wait: continue with other items.
 - Recommend when one option is clearly better, and say why in the context.
@@ -701,7 +703,7 @@ while the lock holds is worked as normal: adding it is the user's go-ahead. When
 item is ticked or dismissed, set `priority: -` and carry on as normal. When no open priority item
 can move (each waits on the user, a side session or an outage), file one decision (step 9):
 `Priorities are waiting — start other work?`, context listing each open priority item and what it
-waits on, options `Start other work` (sets `priority: -`) and `Keep focus` (the lock stays).
+waits on, options `The agent starts other work` (sets `priority: -`) and `The agent keeps focus` (the lock stays).
 Never ask twice while that decision is open, and never start other work on your own while the
 lock holds. The user saying other work is fine releases it at any point: set `priority: -`.
 While the lock holds, step 5 names what the open priorities wait on instead of running Finish.
@@ -752,8 +754,8 @@ jt --list -u
    step 2.
    - An unassigned ticket is not the user's yet: add `## Not yours yet` to its brief with
      `Commit locally; do not push and do not open an MR.`, and file a decision (step 9):
-     `Take <KEY> from the sprint?` with options `Take it` (assigns it to you in Jira; the agent
-     pushes and opens the Draft MR) and `Leave it`. On `Take it`:
+     `Take <KEY> from the sprint?` with options `The agent takes it` (assigns it in Jira; the agent
+     pushes and opens the Draft MR) and `The agent leaves it`. On `The agent takes it`:
      `jira-api GET myself | jq -r .accountId`, then
      `jira-api PUT "issue/<KEY>/assignee" '{"accountId":"<id>"}'`, then
      `ticket-move <KEY> "In Progress" --by run-day` (`wt add` skipped it: it was not the user's yet),

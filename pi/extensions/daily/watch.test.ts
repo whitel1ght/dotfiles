@@ -137,6 +137,15 @@ test("a failing check is reported once, a timeout logged as friction, and recove
   rmSync(root, { recursive: true });
 });
 
+test("a skipped catch-up span is surfaced", async () => {
+  const stderr = "changes-since: cursor 2026-11-30T13:17:42Z is older than 43200s; skipped 86400s of events";
+  const { root, calls, watcher } = setup({ changes: [{ code: 0, stdout: "", stderr }] });
+  await watcher.checkEvents();
+  assert.equal(calls.notices.length, 1);
+  assert.match(calls.notices[0], /skipped 86400s of events/);
+  rmSync(root, { recursive: true });
+});
+
 test("a non-timeout failure is noticed but not logged (changes-since logs its own)", async () => {
   const { root, calls, watcher } = setup({ changes: [{ code: 1, stdout: "", stderr: "jira down" }] });
   await watcher.checkEvents();

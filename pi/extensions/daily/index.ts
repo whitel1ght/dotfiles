@@ -331,7 +331,9 @@ export function guardVerdict(
 
 /** changes-since --cursor run-day, without blocking pi; a timeout reports exit 124. */
 function changesSince(): Promise<Exec> {
-  const cmd = 'exec "$(command -v changes-since || echo "$HOME/.local/bin/changes-since")" --cursor run-day';
+  const cmd =
+    'CHANGES_SINCE_MAX_AGE=43200 CHANGES_SINCE_BUDGET=100 CHANGES_SINCE_DEADLINE=110 ' +
+    'exec "$(command -v changes-since || echo "$HOME/.local/bin/changes-since")" --cursor run-day';
   return new Promise((resolve) => {
     execFile("/bin/sh", ["-c", cmd], { timeout: 120_000, maxBuffer: 4 << 20 }, (err, stdout, stderr) => {
       const e = err as (NodeJS.ErrnoException & { killed?: boolean; code?: number | string }) | null;
@@ -497,9 +499,20 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
 export default function daily(pi: ExtensionAPI) {
   let ui: Ui;
   let session = "unknown";
+  const nameSession = (name: string | undefined) => {
+    if (process.env.PI_SUBAGENT) return;
+    execFile(
+      "decisions",
+      ["session-name", "--pid", String(process.pid), name ?? ""],
+      { env: { ...process.env, DECISIONS_DIR: join(paths().stateDir, "decisions") }, timeout: 5_000 },
+      () => {},
+    );
+  };
+  pi.on("session_info_changed", (event) => nameSession((event as { name?: string }).name));
   pi.on("session_start", (event, ctx) => {
     ui = ctx?.ui as Ui;
     session = ctx?.sessionManager?.getSessionId?.() ?? session;
+    nameSession(pi.getSessionName?.());
     // The fresh copy after /daily-update's reload resumes the day with the new playbook, once.
     if ((event as { reason?: string })?.reason !== "reload") return;
     const marker = paths().resumeMarker;
