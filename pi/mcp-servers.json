@@ -19,6 +19,11 @@
       "env": {
         "DECISIONS_WAIT": "3000"
       }
+    },
+    "mixpanel": {
+      "url": "https://mcp.mixpanel.com/mcp",
+      "description": "Query Mixpanel product analytics",
+      "exposure": "deferred"
     }
   }
 }

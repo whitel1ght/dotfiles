@@ -27,14 +27,40 @@ test("a server with an unset variable is skipped, the rest are kept", () => {
   assert.deepEqual(out.skipped, [{ name: "b", missing: ["NOPE"] }]);
 });
 
+function committed(): unknown {
+  return JSON.parse(readFileSync(new URL("../../mcp-servers.json", import.meta.url), "utf8"));
+}
+
 test("the committed mcp-servers.json names its secrets only as variables", () => {
-  const file = JSON.parse(readFileSync(new URL("../../mcp-servers.json", import.meta.url), "utf8"));
-  const out = expandServers(file, {});
-  assert.deepEqual(out.servers, []);
-  assert.deepEqual(
-    Object.fromEntries(out.skipped.map((s) => [s.name, s.missing])),
-    { slack: ["SLACK_MCP_CLIENT_ID", "SLACK_MCP_CLIENT_SECRET"] },
-  );
+  const out = expandServers(committed(), {});
+  assert.deepEqual(out.servers.map((s) => s.name), ["decisions", "mixpanel"]);
+  assert.deepEqual(out.skipped, [{ name: "slack", missing: ["SLACK_MCP_CLIENT_ID", "SLACK_MCP_CLIENT_SECRET"] }]);
+});
+
+test("the committed decisions server is unchanged", () => {
+  const { servers } = expandServers(committed(), {});
+  assert.deepEqual(servers.find((s) => s.name === "decisions"), {
+    name: "decisions",
+    config: {
+      command: "~/.local/bin/decisions",
+      args: ["mcp"],
+      description: "Ask the user through the decisions deck (tmux prefix y) instead of the chat",
+      timeout: 3600,
+      env: { DECISIONS_WAIT: "3000" },
+    },
+  });
+});
+
+test("mixpanel is the Claude OAuth endpoint, deferred, with no credentials", () => {
+  const { servers } = expandServers(committed(), {});
+  assert.deepEqual(servers.find((s) => s.name === "mixpanel"), {
+    name: "mixpanel",
+    config: {
+      url: "https://mcp.mixpanel.com/mcp",
+      description: "Query Mixpanel product analytics",
+      exposure: "deferred",
+    },
+  });
 });
 
 test("rejects a file without mcpServers", () => {
