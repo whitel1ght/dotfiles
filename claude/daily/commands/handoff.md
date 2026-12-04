@@ -1,7 +1,7 @@
 ---
-description: For the /run-day session — hand a tracked ticket over to a Claude session the user drives ("hand off 18384", "I'll take ECFX-18384 myself"); opens it in a tmux window. Only when the user explicitly asks to work this item themselves; never on your own initiative.
+description: For the /run-day session — hand a tracked ticket over to a session the user drives ("hand off 18384", "I'll take ECFX-18384 myself"); leaves the worktree and pickup command for the user to open with the model they choose. Only when the user explicitly asks to work this item themselves; never on your own initiative.
 argument-hint: KEY
-allowed-tools: Bash(diary-links:*), Bash(day-agent:*), Bash(git -C:*), Bash(mkdir:*), Bash(date:*), Bash(ls:*), Bash(handoff-open:*), Read, Edit, Write, TaskStop
+allowed-tools: Bash(diary-links:*), Bash(day-agent:*), Bash(git -C:*), Bash(mkdir:*), Bash(date:*), Bash(ls:*), Read, Edit, Write, TaskStop
 ---
 
 # Hand off a ticket
@@ -55,10 +55,11 @@ MR: <url or none>
    done
    ```
 6. Diary: set the item's line to `[/]` and run `day-agent note <key> with-you "<KEY>"` (`<key>` is the line's `<!-- pN -->` id when it has one, else the lowercase ticket key). The MR link is already in the agent file; the plan line keeps only its marker and its few words. Edit only that line. Old format (no `~/wiki/diary/.agent/<date>.md`): put `· with you: <KEY>` first in the line's evidence, keeping any MR evidence after it (for example `- [/] ecfx-18169 fix the 3 majors · with you: ECFX-18169 · draft MR dashboard!2231  [↗][dashboard!2231]`), keep its trailing refs last, then run `diary-links ~/wiki/diary/$(date +%F).md`.
-7. Open the side session, and tell the user to run `/daily:report-back done` (or `handback`) in it when they stop. Run, with the literal key and the absolute worktree path from the run-state line (a leading `~` becomes `$HOME`):
+7. Do not open the session yourself. Tell the user the hand-off note is ready and give them the absolute worktree path and the pickup command, so they choose the model:
 
 ```bash
-handoff-open <KEY> "<worktree>"
+cd <worktree>
+claude -n <KEY> "/daily:pickup <KEY>"
 ```
 
-   It finds this session's tmux session even when `$TMUX` is empty, focuses the ticket's window if one is open (never a second claude session), else opens one running `claude -n <KEY> "/daily:pickup <KEY>"`. Say which window it opened or focused (`opened …` / `focused …`). Only when it prints `run: …` (no tmux at all) give the user that command to run in a new terminal. Never tell the user to open the window themselves after it printed `opened` or `focused`.
+   Use the literal key and the absolute worktree path from the run-state line (a leading `~` becomes `$HOME`). Tell them to run `/daily:report-back done` (or `handback`) in that session when they stop. Do not run the command, open a tmux window, or start pickup yourself — opening the harness and picking its model is the user's step.

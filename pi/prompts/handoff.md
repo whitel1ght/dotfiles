@@ -78,16 +78,17 @@ MR: <url or none>
    `- [/] ecfx-18169 fix the 3 majors · with you: ECFX-18169 · draft MR dashboard!2231  [↗][dashboard!2231]`;
    keep its trailing refs last, then run `~/.local/bin/diary-links ~/wiki/diary/$(date +%F).md`.
 
-6. Open the side session, and tell the user to run `/report-back done` (or `handback`) in it when
-   they stop. Run, with the literal key and the absolute worktree path from the run-state line
-   (a leading `~` becomes `$HOME`):
+6. Do not open the session yourself. Tell the user the hand-off note is ready and give them the
+   absolute worktree path and both pickup commands, so they choose the harness and model:
 
 ```bash
-~/.local/bin/handoff-open <KEY> "<worktree>" pi
+cd <worktree>
+pi -n <KEY> "/pickup <KEY>"                # pi
+claude -n <KEY> "/daily:pickup <KEY>"      # Claude Code
 ```
 
-   It finds this session's tmux session even when `$TMUX` is empty, focuses the ticket's window if
-   one is open (never a second pi session), else opens one running `pi -n <KEY> "/pickup <KEY>"`.
-   Say which window it opened or focused (`opened …` / `focused …`). Only when it prints
-   `run: …` (no tmux at all) give the user that command to run in a new terminal. Never tell the
-   user to open the window themselves after it printed `opened` or `focused`.
+   Use the literal key and the absolute worktree path from the run-state line (a leading `~` becomes `$HOME`).
+   Tell them to run `/report-back done` (or `handback`) in that session when they stop; in
+   Claude Code the namespaced `/daily:report-back done`. Do not run either command, open a tmux
+   window, or start pickup yourself — opening the harness and picking its model is the user's
+   step.
