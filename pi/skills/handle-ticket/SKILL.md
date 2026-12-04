@@ -1,7 +1,7 @@
 ---
 name: handle-ticket
 description: >-
-  Drive a Jira ticket from "handed to me" to "reviewed MR pushed" — multi-agent investigation and brainstorming, a single approach gate, a feature branch off master, multi-agent implementation, the project's own checks, full browser verification of dashboard/admin UI changes via the Chrome extension, a draft MR, then a multi-agent review whose findings are evaluated and fixed locally instead of posted. Use when the user says "handle ticket ECFX-15234", "handle this ticket", "take this ticket", "work this ticket end-to-end", or pastes ticket text with a number and asks you to do it.
+  Drive a Jira ticket from "handed to me" to "reviewed MR pushed" — multi-agent investigation and brainstorming, a single approach gate, a feature branch off master, multi-agent implementation, the project's own checks, full browser verification of dashboard/admin UI changes through a Claude Code handoff, a draft MR, then a multi-agent review whose findings are evaluated and fixed locally instead of posted. Use when the user says "handle ticket ECFX-15234", "handle this ticket", "take this ticket", "work this ticket end-to-end", or pastes ticket text with a number and asks you to do it.
 ---
 
 
@@ -18,7 +18,7 @@ read ticket → multi-agent investigate + brainstorm → [ask only if genuinely 
                               ↓
       branch off master → multi-agent implement → project checks
                               ↓
-        🌐 browser test (dashboard/admin) — up to 3 fix rounds
+        🌐 browser test (dashboard/admin) — Claude Code, up to 3 fix rounds
                               ↓
                       draft MR, pushed
                               ↓
@@ -33,8 +33,9 @@ read ticket → multi-agent investigate + brainstorm → [ask only if genuinely 
 
 **One gate, one review cycle, and one MR unless the approved approach names
 several.** Open exactly the MRs the approach lists; ask before opening any MR it
-does not list. Everything after the approach gate runs unattended. Do not
-invent extra checkpoints — the user chose a single pause deliberately.
+does not list. Everything after the approach gate runs unattended, apart from the
+Phase 6 browser handoff, which needs the user to start one Claude Code session. Do
+not invent further checkpoints — the user chose a single pause deliberately.
 
 ## When to invoke
 
@@ -291,6 +292,15 @@ component can pass every test and still render blank, throw in the console,
 break the layout, or wire the button to nothing. This phase closes that gap
 before an MR exists.
 
+The Chrome extension tools are not in this harness, and neither is the signed-in
+session they would see. The extension runs in the user's Chrome, and only Claude
+Code loads it (`claude/CLAUDE.md` → Browser). So this phase is a **handoff**: this
+session writes the plan and the exact target, a Claude Code session in the same
+worktree runs it, and this session carries on only when the evidence comes back.
+Never substitute Playwright, a terminal browser, or a click-through by the user,
+and never call Phase 6 done without that evidence: if no Claude Code session ran
+it, the UI is unverified.
+
 **Assume the app is already running locally.** This skill does not start dev
 servers.
 
@@ -307,22 +317,9 @@ yourself:
 curl -s -o /dev/null -w '%{http_code}\n' http://localhost:4000
 ```
 
-### 6a. Load the browser tools
+### 6a. Derive the test plan from the acceptance criteria
 
-Invoke the `claude-in-chrome` skill first, then load every tool you need in
-**one** `ToolSearch` call — one call per tool wastes a round-trip each:
-
-```
-ToolSearch "select:mcp__claude-in-chrome__tabs_context_mcp,mcp__claude-in-chrome__tabs_create_mcp,mcp__claude-in-chrome__navigate,mcp__claude-in-chrome__computer,mcp__claude-in-chrome__read_page,mcp__claude-in-chrome__form_input,mcp__claude-in-chrome__read_console_messages,mcp__claude-in-chrome__tabs_close_mcp"
-```
-
-Call `tabs_context_mcp` before anything else, then **open a new tab** for the
-test. Never hijack a tab the user is working in, and never reuse a tab id from
-an earlier session.
-
-### 6b. Derive the test plan from the acceptance criteria
-
-Write the plan down before touching the browser — from the ticket's acceptance
+Write the plan down before handing anything over — from the ticket's acceptance
 criteria and the approach you got approved at the gate, not from what the code
 happens to do. A plan derived from the implementation only proves the code does
 what it does. The plan also always covers layout (input heights and label
@@ -333,32 +330,93 @@ Each step is a **URL**, an **action**, and an **observable result**. "Check the
 page works" is not a test step. "Save with the date range cleared → expect an
 inline validation message, not a 500" is.
 
-### 6c. Test it completely
+### 6b. Hand it to Claude Code
 
-Cover all five. Partial coverage is where UI bugs survive:
+Write the handoff to `/tmp/handle-ticket-<KEY>/qa-handoff-<n>.md`, replacing
+`<KEY>` with the ticket key and `<n>` with the round number — counting up across
+the ticket's browser passes, round `1` being the full plan and later rounds the
+steps that still need evidence. **One file per round**: a later round never
+overwrites the plan or the evidence of an earlier one, and the same key and round
+number name the file, the card and the session. Carry the literal key and the
+target you just confirmed — the absolute worktree path (`pwd -P`), the branch, and
+the confirmed URL, not "the repo" or "localhost":
 
-1. **Happy path** — every acceptance criterion, end to end, as a user does it.
-2. **Empty / loading / error states** — no data, slow response, failed request.
-   These are the states nobody builds and everybody hits.
-3. **Validation and boundaries** — blank required fields, wrong types,
-   over-long input, out-of-range dates, special characters.
-4. **Console clean** — read console messages after each significant
-   interaction. Filter to cut noise:
-   ```
-   read_console_messages (pattern: "error|warn|Uncaught|Failed")
-   ```
-   **New errors are failures**, even when the UI looks right. Distinguish new
-   from pre-existing — check the same page on `master` if unsure.
-5. **Adjacent regression** — the flows nearest the change. A shared component,
-   a modified store, or a touched stylesheet reaches further than the diff
-   suggests.
+````markdown
+# ECFX-15234 — browser QA handoff, round 1
 
-Capture a screenshot of each key state — the working feature, and each error or
-empty state you exercised. Screenshots are the evidence for the report.
+**Worktree:** /Users/dmitry/projects/worktrees/ecfx-dashboard/ECFX-15234
+**Branch:** dmitry/ECFX-15234_short-slug
+**App:** ecfx-dashboard — <confirmed URL> (HTTP 200)
+**Changed:** <one line: what to exercise, and why>
 
-**Do not trigger native dialogs** (`alert`, `confirm`, `prompt`). They block the
-extension and kill the session. If a flow requires one — a delete confirmation,
-typically — warn the user before proceeding.
+## Steps
+Each step is a URL, an action and the observable result.
+1. <confirmed URL>/<page> — <action> → <expected result>
+
+## Required coverage
+- Happy path: every acceptance criterion, end to end, as a user does it.
+- Empty / loading / error states: no data, slow response, failed request.
+- Validation and boundaries: blank required fields, wrong types, over-long
+  input, out-of-range dates, special characters.
+- Layout: input heights and label alignment consistent with neighbouring
+  controls, judged on a screenshot.
+- A reset for any filter, and undo or cancel for every change action.
+- Adjacent regression: the flows nearest the change.
+
+## Evidence to send back
+- A screenshot of each key state — the working feature, and each error or empty
+  state exercised. The layout check is judged on one of them.
+- Console messages after each significant interaction, filtered to
+  `error|warn|Uncaught|Failed`. A new error is a failure even when the UI looks
+  right; if you can't tell whether it predates this branch, report it as unknown.
+- Per step: what happened, and whether the expected result appeared.
+
+## Rules
+- Open a new tab for the pass; don't take over a tab I'm using.
+- Stay on the branch above. Do not switch this worktree to `master` or any other
+  branch to compare results — if something might predate the branch, report it as
+  unknown instead.
+- Do not trigger native dialogs (`alert`, `confirm`, `prompt`) — they block the
+  browser extension and kill its session. If a flow needs one, say so and stop.
+````
+
+Then file the handoff on a decisions card (`ask_user`; in a `/run-day` session,
+`decide add` with the same text) — not in the chat alone. The session is named
+`claude -n <KEY>-qa-r<n>`, the card names the key and the round, and the command
+goes in its own fenced block in the card's Context, never only inside an option:
+
+````markdown
+**Question:** ECFX-15234 round 1 browser QA — run the handoff session?
+
+`/tmp/handle-ticket-ECFX-15234/qa-handoff-1.md` has the plan, and Phase 7 waits on
+its evidence.
+
+```bash
+cd /Users/dmitry/projects/worktrees/ecfx-dashboard/ECFX-15234
+claude -n ECFX-15234-qa-r1 "Read /tmp/handle-ticket-ECFX-15234/qa-handoff-1.md and run the browser pass it describes in my Chrome. Send back the per-step results, the screenshots and the console output."
+```
+
+**Options**
+1. You run the session in your Chrome and paste its reply back in the deck.
+2. The agent stops here and reports the UI unverified.
+````
+
+Say one line in the chat ("asked in decisions: D-<n>"), then end the turn and wait
+for that session's reply. Do not run the command and do not open the session
+yourself — opening the harness, and with it the signed-in Chrome, is the user's
+step. Do not poll it, and do not start Phase 7 while this round has no evidence. If
+it never runs, the UI is unverified: stop and say so in the report.
+
+### 6c. Check the evidence
+
+That reply is evidence, not a verdict. Check it against this round's handoff before
+accepting it: every step's expected result stated, a screenshot for each key state,
+the console output. "Looks fine" with no screenshot and no console read does not
+close Phase 6 — hand the missing steps back for another round. A new console error
+is a failure even when the UI looks right. Neither side can compare against
+`master` from this worktree — switching it off the branch would break the work — so
+if an error might predate the branch, record it as unknown: do not claim it is new,
+and do not dismiss it. Screenshots are the evidence in the report.
 
 ### 6d. When it doesn't work
 
@@ -370,11 +428,13 @@ explaining it is not a fix, and the console usually names the real problem.
 
 If it's still broken after 3 rounds, **stop and report** with the failing step,
 the console output, and the screenshots. Grinding a fourth round on an approach
-that isn't working wastes time the user could spend redirecting you. If a round
-reveals the *approved approach* is wrong — not the implementation, the approach
-— stop immediately and say so; that's a gate decision, not a bug fix.
+that isn't working wastes time the user could spend redirecting you. Each round is
+a fresh handoff of the failing steps, not the whole plan, in its own numbered file.
+If a round reveals the *approved approach* is wrong — not the implementation, the
+approach — stop immediately and say so; that's a gate decision, not a bug fix.
 
-Close the tab when you're done.
+The Claude Code session opens its own tab and closes it when done; this session
+never drives the browser itself.
 
 ---
 
@@ -493,11 +553,13 @@ proceeding with the rest.
 
 Re-run the Phase 5 checks in full.
 
-**Then re-verify in the browser** if Phase 6 applied. Review fixes touch real
-code and can break a working UI — a passing unit test does not prove the screen
-still renders. Re-run the affected flows from the Phase 6 plan (not the whole
-plan) plus a console check, and re-test any flow a finding touched directly.
-The same 3-round cap applies.
+**Then re-verify in the browser** if Phase 6 applied, through the same 6b handoff
+and the next round number — this session still cannot open the app. Review fixes
+touch real code and can break a working UI — a passing unit test does not prove the
+screen still renders. Write `qa-handoff-<n>.md` for that round with the affected
+flows from the Phase 6 plan (not the whole plan) plus a console check, and re-test
+any flow a finding touched directly. The same 3-round cap applies, and so does the
+evidence gate: a round with no screenshots and no console output is not a pass.
 
 Then:
 
@@ -535,8 +597,9 @@ One compact summary in chat. No files, no artifacts.
 **Changed:** <2–3 lines, plain language>
 **Files:** <n> files, +<a>/−<b>
 **Checks:** <what ran, and the result>
-**Browser:** <flows verified + states covered, and the console result — or
-"n/a, backend-only". Note anything you could not reach and why.>
+**Browser:** <the Claude Code pass: flows verified + states covered, and the console
+result — or "n/a, backend-only". If the handoff never ran, say the UI is unverified.
+Note anything you could not reach and why.>
 
 **Review:** <n> findings — <x> fixed, <y> rejected, <z> deferred
 - REJECTED `F3` — <finding> → <why it's wrong here, citing file:line>
@@ -563,17 +626,28 @@ report.
 - **Branching off the current branch.** Always off the resolved default branch,
   freshly pulled.
 - **Adding gates.** One pause, at the approach. Asking "shall I proceed?" after
-  every phase defeats the point of the skill.
+  every phase defeats the point of the skill. The Phase 6 handoff is not a gate:
+  there is no question, only a browser session the user has to start.
 - **Spawning implementation agents on coupled work.** Agents that cannot see
   each other's edits will clobber a shared file. Split only what genuinely
   decomposes.
 - **Calling a UI change done because the tests pass.** Tests prove functions
-  behave; they do not prove the feature works. If a human uses it, open it in
-  the browser.
+  behave; they do not prove the feature works. If a human uses it, hand it to a
+  Claude Code session for the browser pass in 6b.
 - **Testing only the happy path.** Empty, error and validation states are where
   UI bugs live, precisely because nobody exercises them.
 - **Ignoring console errors because the page looks fine.** A new console error
-  is a failure. Check it against `master` before dismissing it as pre-existing.
+  is a failure. Neither session can check `master` from the ticket worktree, so if
+  you can't tell whether it predates the branch, record it as unknown — never
+  switch the worktree off its branch to compare.
+- **Passing Phase 6 without evidence.** No handoff, or a reply with no screenshots
+  and no console output, means the UI is unverified. Say so; do not proceed as if
+  the phase ran.
+- **Asking the user to click through the UI.** The handoff goes to a Claude Code
+  session with the Chrome extension, not to the user's patience.
+- **Falling back to Playwright or a terminal browser.** Neither sees the signed-in
+  session, and a pass in them is not this phase. Stop and say the handoff is what
+  is missing.
 - **Starting the dev server yourself.** This skill assumes the app is already
   running. Ask rather than guessing at ports or launching processes.
 - **Skipping the browser re-verify after review fixes.** Those fixes are real
@@ -589,6 +663,8 @@ report.
 - `superpowers:receiving-code-review` — Phase 9.
 - `/frontend-panel`, `/python-panel` — richer specialist panels for Phase 1.
 - `/commit-msg`, `/mr-description` — Phase 7.
-- `claude-in-chrome` — Phase 6, browser automation against the running app.
-- `/qa-comment` — after the MR is ready, for the QA handoff. The Phase 6 test
-  plan and screenshots feed it directly.
+- `claude/CLAUDE.md` → Browser — the rule the Phase 6 handoff follows: Chrome
+  extension in Claude Code, and no silent Playwright or terminal-browser fallback.
+- `/qa-comment` — after the MR is ready, for the QA handoff. The Phase 6 handoff
+  files and screenshots feed it directly: `qa-handoff-1.md` carries the full plan,
+  later rounds the failing steps.
