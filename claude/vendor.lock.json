@@ -3,8 +3,8 @@
     "mattpocock": {
       "repo": "https://github.com/mattpocock/skills.git",
       "ref": "main",
-      "resolved": "59db609eb1e18aaf59b63284d0e52255aff0c63c",
-      "fetchedAt": "2026-10-27T08:48:50Z",
+      "resolved": "abeeaf95660ba9e8b7c753eb38f441ca707a8823",
+      "fetchedAt": "2026-11-20T09:26:27Z",
       "license": "LICENSE",
       "skills": {
         "teach": "skills/productivity/teach"
