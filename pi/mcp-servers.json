@@ -24,6 +24,14 @@
       "url": "https://mcp.mixpanel.com/mcp",
       "description": "Query Mixpanel product analytics",
       "exposure": "deferred"
+    },
+    "chrome-devtools": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "chrome-devtools-mcp@latest"
+      ],
+      "description": "Drive a separate Chrome via DevTools: navigate, click, fill, screenshot, console and network for UI checks"
     }
   }
 }
