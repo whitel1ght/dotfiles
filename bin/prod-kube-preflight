@@ -1,24 +1,57 @@
 #!/usr/bin/env bash
 # prod-kube-preflight [context]: check, before a `kubectl --context prod01` step, that the Duplo
-# sign-in behind the context's exec credential is still valid. kubectl runs `duploctl jit k8s
-# --interactive`, which opens a browser login and blocks when the session has expired (after sleep,
-# say). duploctl has no non-interactive probe, so this reads its cache first (portal token and the
-# tenant's k8s credential, each with an expiry) and starts duploctl only when one is still valid;
-# that run is bounded to 15 s with stdin closed. An expired cache never starts duploctl, so no
-# browser tab is opened and killed. The k8s credential's expiry is the JWT `exp` of its token, not
-# duploctl's stamp (it writes local time labelled UTC); the stamp is used only for a non-JWT token.
-# An expired JWT under a stamp that looks valid is reported with the cache file to remove, since
-# duploctl keeps serving it; the script never deletes anything.
+# sign-in behind the context's exec credential is still valid. This legacy form is unchanged:
+# kubectl runs `duploctl jit k8s --interactive`, which opens a browser login and blocks when the
+# session has expired (after sleep, say). duploctl has no non-interactive probe, so this reads its
+# cache first (portal token and the tenant's k8s credential, each with an expiry) and starts
+# duploctl only when one is still valid; that run is bounded to 15 s with stdin closed. An expired
+# cache never starts duploctl, so no browser tab is opened and killed. The k8s credential's expiry
+# is the JWT `exp` of its token, not duploctl's stamp (it writes local time labelled UTC); the stamp
+# is used only for a non-JWT token. An expired JWT under a stamp that looks valid is reported with
+# the cache file to remove, since duploctl keeps serving it; the script never deletes anything.
 #   exit 0  valid session (ExecCredential expires in the future)
 #   exit 2  duploctl failed for another reason (network, bad output), no kubectl, no exec
 #           credential: message on stderr, no card
 #   exit 3  expired, hung, or the Duplo API answered 401/403: prints the login line, files one decision card (not one per call)
-# Overrides: PROD_KUBE_PREFLIGHT_LIMIT (seconds, default 15), DECIDE_BIN (default decide),
-# PROD_KUBE_PREFLIGHT_CACHE (duploctl cache dir, default --cachedir arg or ~/.duplo/cache).
+#
+# prod-kube-preflight check [prod01]: fixed prod01, cache-only. Never starts duploctl or files a
+#   card. Only the literal prod01 context (or no argument) is accepted; anything else is refused.
+#   exit 0 cached k8s credential is currently usable; 3 expired/missing/stale; 2 config error.
+#   Diagnostics are fixed and never include the host, tenant, token, exec argv or cache path.
+#
+# prod-kube-preflight login [prod01]: fixed prod01, no other caller arguments. Runs the locally
+#   configured kubeconfig exec only when its shape is the documented `duploctl jit k8s ...
+#   --interactive` with --host and --tenant (optional --cachedir). Bounded, own process group,
+#   stdin closed, stdout/stderr captured and never echoed. The browser sign-in is the human's
+#   step: this helper supplies no credentials, answers no prompt, and never removes stale cache
+#   files. exit 0 usable ExecCredential and a cache that check would accept; 3 timed out,
+#   returned an expired or unverifiable credential, or the cache is still unusable; 2 refused/failed.
+# Overrides: PROD_KUBE_PREFLIGHT_LIMIT (legacy probe seconds, default 15), DECIDE_BIN (default
+# decide), PROD_KUBE_PREFLIGHT_CACHE (duploctl cache dir, default --cachedir arg or ~/.duplo/cache).
+# PROD_KUBE_PREFLIGHT_LOGIN_LIMIT bounds login (default 180, or PROD_KUBE_PREFLIGHT_LIMIT when set).
 set -uo pipefail
 
-CTX="${1:-prod01}"
+MODE=""
+case "${1:-}" in
+  check|login)
+    MODE="$1"
+    CTX="prod01"
+    if [ "$#" -gt 2 ] || { [ "$#" -eq 2 ] && [ "$2" != "prod01" ]; }; then
+      echo "prod-kube-preflight: $MODE only accepts the fixed context prod01 (or no argument)" >&2
+      exit 2
+    fi
+    ;;
+  "") CTX="prod01" ;;
+  *) CTX="$1" ;;
+esac
 LIMIT="${PROD_KUBE_PREFLIGHT_LIMIT:-15}"
+if [ -n "${PROD_KUBE_PREFLIGHT_LOGIN_LIMIT:-}" ]; then
+  LOGIN_LIMIT="$PROD_KUBE_PREFLIGHT_LOGIN_LIMIT"
+elif [ -n "${PROD_KUBE_PREFLIGHT_LIMIT:-}" ]; then
+  LOGIN_LIMIT="$PROD_KUBE_PREFLIGHT_LIMIT"
+else
+  LOGIN_LIMIT=180
+fi
 DECIDE="${DECIDE_BIN:-decide}"
 TITLE="Duplo sign-in expired for kubectl $CTX"
 
@@ -30,16 +63,92 @@ if ! command -v kubectl >/dev/null 2>&1; then
   exit 2
 fi
 
+# run_bounded LIMIT ARGV...: same process-group timeout as the legacy probe (macOS has no
+# timeout). Output is left in $OUT/$ERR for the caller; nothing is printed here.
+run_bounded() {
+  local limit="$1" pid rc; shift
+  OUT="$(mktemp)"
+  ERR="$(mktemp)"
+  trap 'rm -f "$OUT" "$ERR"' EXIT
+  perl -e '
+    my $limit = shift @ARGV;
+    my $pid = fork();
+    die "fork: $!" unless defined $pid;
+    if (!$pid) { setpgrp(0, 0); open(STDIN, "<", "/dev/null"); exec @ARGV or exit 127; }
+    my $kill_child = sub { kill "KILL", -$pid; kill "KILL", $pid; waitpid($pid, 0); };
+    $SIG{ALRM} = sub { $kill_child->(); exit 124; };
+    for my $s (qw(INT TERM HUP)) {
+      my $code = $s eq "INT" ? 130 : $s eq "TERM" ? 143 : 129;
+      $SIG{$s} = sub { $kill_child->(); exit $code; };
+    }
+    alarm $limit;
+    waitpid($pid, 0);
+    exit($? >> 8);
+  ' "$limit" "$@" >"$OUT" 2>"$ERR" &
+  pid=$!
+  trap 'kill -TERM "$pid" 2>/dev/null' INT TERM HUP
+  wait "$pid"
+  rc=$?
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    rc=$?
+  fi
+  trap - INT TERM HUP
+  trap 'rm -f "$OUT" "$ERR"' EXIT
+  return "$rc"
+}
+
+# Only this locally configured auth shape is runnable by check/login: the kubeconfig's exec
+# command is duploctl and its args start `jit k8s`, include --interactive, and use only the known
+# flags. The argv comes from the kubeconfig, never from the caller, and is exec'd without a shell.
+valid_auth_shape() {
+  local i v seen_host=0 seen_tenant=0 seen_interactive=0
+  [ "${#cmd[@]}" -ge 3 ] || return 1
+  [ "${cmd[0]##*/}" = "duploctl" ] || return 1
+  [ "${cmd[1]}" = "jit" ] && [ "${cmd[2]}" = "k8s" ] || return 1
+  i=3
+  while [ "$i" -lt "${#cmd[@]}" ]; do
+    case "${cmd[i]}" in
+      --interactive)
+        [ "$seen_interactive" -eq 0 ] || return 1
+        seen_interactive=1; i=$((i + 1))
+        ;;
+      --host|--tenant|--cachedir)
+        [ $((i + 1)) -lt "${#cmd[@]}" ] || return 1
+        v="${cmd[i + 1]}"
+        [ -n "$v" ] || return 1
+        case "$v" in -*) return 1 ;; esac
+        case "${cmd[i]}" in
+          --host) seen_host=1 ;;
+          --tenant) seen_tenant=1 ;;
+        esac
+        i=$((i + 2))
+        ;;
+      *) return 1 ;;
+    esac
+  done
+  [ "$seen_host" -eq 1 ] && [ "$seen_tenant" -eq 1 ] && [ "$seen_interactive" -eq 1 ]
+}
+
 cfg="$(kubectl config view --raw -o json 2>/dev/null || true)"
 user="$(jq -r --arg c "$CTX" '[.contexts[]? | select(.name == $c) | .context.user][0] // empty' <<<"$cfg" 2>/dev/null || true)"
 cmd=()
 while IFS= read -r w; do cmd+=("$w"); done < <(jq -r --arg u "${user:-$CTX}" \
   '[.users[]? | select(.name == $u) | .user.exec | select(. != null) | [.command] + (.args // [])][0] // [] | .[]' <<<"$cfg" 2>/dev/null)
 if [ "${#cmd[@]}" -eq 0 ]; then
-  echo "prod-kube-preflight: no exec credential for context $CTX in the kubeconfig" >&2
+  if [ -n "$MODE" ]; then
+    echo "prod-kube-preflight: $CTX kube config has no documented duploctl jit k8s exec credential; refusing" >&2
+  else
+    echo "prod-kube-preflight: no exec credential for context $CTX in the kubeconfig" >&2
+  fi
   exit 2
 fi
 login="${cmd[*]}"
+if [ -n "$MODE" ] && ! valid_auth_shape; then
+  echo "prod-kube-preflight: $CTX exec credential is not the documented shape duploctl jit k8s ... --interactive; refusing" >&2
+  exit 2
+fi
 
 # value of a --flag in the exec args
 arg() { local i; for ((i = 0; i < ${#cmd[@]} - 1; i++)); do [ "${cmd[i]}" = "$1" ] && { echo "${cmd[i + 1]}"; return; }; done; }
@@ -61,45 +170,82 @@ jwt_exp() {
     | if length % 4 == 2 then . + "==" elif length % 4 == 3 then . + "=" else . end
     | try (@base64d | fromjson | .exp | select(type == "number") | floor) catch empty' "$1" 2>/dev/null
 }
-now_s="$(date -u +%s)"
-k8s_file="$cache/$host,plan,$tenant,k8s-creds.json"
-portal="$(expiry "$cache/$host,duplo-creds.json" .Expiration)"
-k8s_stamp="$(expiry "$k8s_file" .status.expirationTimestamp)"
-k8s_jwt=""
-[ -f "$k8s_file" ] && k8s_jwt="$(jwt_exp "$k8s_file")"
-: "${portal:=0}" "${k8s_stamp:=0}"
-# duploctl serves the cache only while the JWT and its own stamp are both valid, and treats a missing
-# stamp as expired, so gate on the earlier of the two (a 0 stamp stays 0)
-k8s="$k8s_stamp"
-[ -n "$k8s_jwt" ] && [ "$k8s_jwt" -lt "$k8s" ] && k8s="$k8s_jwt"
-stale=""
 stale_note() {
   stale=" duploctl keeps serving this stale cache while its stamp looks valid (it writes local time labelled UTC); remove $k8s_file before signing in."
 }
-[ -n "$k8s_jwt" ] && [ "$k8s_jwt" -le "$now_s" ] && [ "$k8s_stamp" -gt "$now_s" ] && stale_note
+# Recompute the cache verdict check gates on; login reuses this after a sign-in.
+cache_state() {
+  now_s="$(date -u +%s)"
+  k8s_file="$cache/$host,plan,$tenant,k8s-creds.json"
+  portal="$(expiry "$cache/$host,duplo-creds.json" .Expiration)"
+  k8s_stamp="$(expiry "$k8s_file" .status.expirationTimestamp)"
+  k8s_jwt=""
+  [ -f "$k8s_file" ] && k8s_jwt="$(jwt_exp "$k8s_file")"
+  : "${portal:=0}" "${k8s_stamp:=0}"
+  # duploctl serves the cache only while the JWT and its own stamp are both valid, and treats a missing
+  # stamp as expired, so gate on the earlier of the two (a 0 stamp stays 0)
+  k8s="$k8s_stamp"
+  [ -n "$k8s_jwt" ] && [ "$k8s_jwt" -lt "$k8s" ] && k8s="$k8s_jwt"
+  stale=""
+  [ -n "$k8s_jwt" ] && [ "$k8s_jwt" -le "$now_s" ] && [ "$k8s_stamp" -gt "$now_s" ] && stale_note
+}
+cache_state
 
 expired=""
 if [ "$portal" -le "$now_s" ] && [ "$k8s" -le "$now_s" ]; then
   expired="the cached Duplo token and k8s credential in $cache are expired or missing"
 fi
 
-if [ -z "$expired" ]; then
-OUT="$(mktemp)"
-ERR="$(mktemp)"
-trap 'rm -f "$OUT" "$ERR"' EXIT
+if [ "$MODE" = check ]; then
+  if [ -n "$stale" ]; then
+    echo "prod-kube-preflight: prod01 cached k8s credential is stale; nothing was removed; delete the stale k8s-creds.json in the Duplo cache dir, then run: prod-kube-preflight login" >&2
+    exit 3
+  elif [ "$k8s" -le "$now_s" ]; then
+    echo "prod-kube-preflight: prod01 cached Duplo credentials are expired or missing; run: prod-kube-preflight login" >&2
+    exit 3
+  fi
+  echo "prod-kube-preflight: prod01 cached Duplo credentials are valid"
+  exit 0
+fi
 
-# perl: run the command in its own process group, kill the whole group after LIMIT seconds
-# (macOS has no timeout); exit 124 on a kill.
-perl -e '
-  my $limit = shift @ARGV;
-  my $pid = fork();
-  die "fork: $!" unless defined $pid;
-  if (!$pid) { setpgrp(0, 0); open(STDIN, "<", "/dev/null"); exec @ARGV or exit 127; }
-  $SIG{ALRM} = sub { kill "KILL", -$pid; kill "KILL", $pid; waitpid($pid, 0); exit 124; };
-  alarm $limit;
-  waitpid($pid, 0);
-  exit($? >> 8);
-' "$LIMIT" "${cmd[@]}" >"$OUT" 2>"$ERR"
+if [ "$MODE" = login ]; then
+  run_bounded "$LOGIN_LIMIT" "${cmd[@]}"
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    echo "prod-kube-preflight: prod01 sign-in did not complete within ${LOGIN_LIMIT}s" >&2
+    exit 3
+  elif [ "$rc" -ne 0 ]; then
+    echo "prod-kube-preflight: prod01 sign-in failed; the auth command's output was suppressed" >&2
+    exit 2
+  elif ! jq -e '.status.token' "$OUT" >/dev/null 2>&1; then
+    echo "prod-kube-preflight: prod01 sign-in returned no usable ExecCredential; output was suppressed" >&2
+    exit 2
+  fi
+  now_s="$(date -u +%s)"
+  out_jwt="$(jwt_exp "$OUT")"
+  if [ -z "$out_jwt" ]; then
+    echo "prod-kube-preflight: prod01 sign-in returned a credential with no verifiable JWT expiry; not ready" >&2
+    exit 3
+  fi
+  if [ "$out_jwt" -le "$now_s" ]; then
+    echo "prod-kube-preflight: prod01 sign-in returned an expired credential; nothing was removed; delete the stale k8s-creds.json in the Duplo cache dir, then run: prod-kube-preflight login" >&2
+    exit 3
+  fi
+  cache_state
+  if [ -n "$stale" ]; then
+    echo "prod-kube-preflight: prod01 sign-in completed but the cached k8s credential is still stale; nothing was removed; delete the stale k8s-creds.json in the Duplo cache dir, then run: prod-kube-preflight check" >&2
+    exit 3
+  fi
+  if [ "$k8s" -le "$now_s" ]; then
+    echo "prod-kube-preflight: prod01 sign-in completed but the local cache is still expired or missing; run: prod-kube-preflight check" >&2
+    exit 3
+  fi
+  echo "prod-kube-preflight: prod01 Duplo sign-in completed"
+  exit 0
+fi
+
+if [ -z "$expired" ]; then
+run_bounded "$LIMIT" "${cmd[@]}"
 rc=$?
 
 if [ "$rc" -eq 124 ]; then

@@ -50,9 +50,20 @@ the user edits the diary too. `day-plan` opens today's diary in a tmux popup whe
   post about someone else's).
 - Questions for the user go into the decision queue (step 9): never ask the question in the thread,
   never wait for the answer. The only question asked in the thread is the triage go-ahead (step 1).
-- Before the first `kubectl --context prod01` call of a step, run `prod-kube-preflight`. Exit 3 means the
-  Duplo sign-in expired and a card is filed: stop that step and report it blocked, don't call kubectl
-  (it would hang on the login).
+- Production reads of prod01 pods and deployments are `prod_kube_read` with `resource` exactly `pods`
+  or `deployments`, and nothing else — never in a brief: the tool is registered only in this owner
+  interactive session, so subagents, other harness modes and codemode cannot call it. It runs the
+  helper's cache-only preflight dry check itself, then files one deck card for the fixed Duplo login
+  when the cached session is expired (the user completes the browser sign-in) and a separate card
+  for the exact fixed read; rows come back fenced as untrusted cluster data. The login card (when
+  needed) and the read card are the whole approval: file no decision for them
+  (step 9), do not dispatch them in step 11, and expect no extra typed consent in pi. If the tool
+  stops, is refused, is cancelled or is not there, say so and stop; never retry that read through
+  `bash`, a child helper, `prod-kube-preflight` or `kubectl` (the guard refuses those forms).
+- `kubectl exec`, pod logs, database queries and any other direct production cluster action are
+  outside `prod_kube_read` and stay blocked in pi: do not fall back to Bash or a child helper, and
+  say plainly that this session cannot run them. The tool only lists pods or deployments; it never
+  applies or deploys anything, including an approved app change.
 - When the user asks for testing steps for a ticket, answer with the numbered steps first, taken from
   the plan or the hand-off note, and report agent status after them. If they don't exist yet, write
   them from the ticket and the diff, or say in the first line what is missing.

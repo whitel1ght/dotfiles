@@ -170,6 +170,7 @@ Local components:
 | [session-summary](extensions/session-summary/README.md) | On session end, writes `~/wiki/work/sessions/<date>/<id>.md` (skips subagents, short sessions and the run-day session) |
 | [learning-sessions](extensions/learning-sessions/README.md) | `/learn-mark` and `/learn-save`: a marked session is kept in full in `~/wiki/learning/sessions/` (through `bin/session-save`), again on quit |
 | [claude-hooks](extensions/claude-hooks/README.md) | Runs Claude Code's `PreToolUse` hooks for `Bash` (from enabled plugins and `~/.claude/settings.json`) on pi's `bash` tool, with Claude's input and exit-code contract — the ECFX `/mr-description` gate holds in pi too |
+| [prod-kube-guard](extensions/prod-kube-guard/README.md) | Owner-only `prod_kube_read` of prod01 pods/deployments through deck approval (login + read cards); `child-guard.ts` blocks prod kubectl/preflight/duplo mutations in subagent shells |
 
 `settings.json` also declares packages for web search/access, todo lists,
 questions, browser artifacts, context display, memory, background tasks,
@@ -191,7 +192,7 @@ From the repo root, with Node.js 24 (native TypeScript test support):
 
 ```sh
 ./bin/plink.test.sh
-for extension in background-terminals daily inline-files mcp-env session-models; do
+for extension in background-terminals daily inline-files mcp-env prod-kube-guard session-models; do
   (cd "pi/extensions/$extension" && npm test) || break
 done
 ./bin/pi-contract

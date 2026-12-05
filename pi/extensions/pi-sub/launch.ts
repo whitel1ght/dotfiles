@@ -32,12 +32,15 @@ const runMjs = fileURLToPath(new URL("./run.mjs", import.meta.url));
 /**
  * Guards every subagent loads, whatever --no-extensions turns off: claude-hooks
  * runs Claude's PreToolUse hooks (secrets, credentials, GitLab API writes,
- * /mr-description) on bash, and secrets-guard keeps the file tools out of the
- * secrets folder. A fixer without them once read prod CI tokens into its transcript.
+ * /mr-description) on bash, secrets-guard keeps the file tools out of the
+ * secrets folder, and prod-kube-guard's child guard keeps known prod kubectl,
+ * preflight, duplo and pending-deck mutations out of subagent shells. A fixer
+ * without them once read prod CI tokens into its transcript.
  */
 export const GUARD_EXTENSIONS = [
   fileURLToPath(new URL("../claude-hooks/index.ts", import.meta.url)),
   fileURLToPath(new URL("../secrets-guard/index.ts", import.meta.url)),
+  fileURLToPath(new URL("../prod-kube-guard/child-guard.ts", import.meta.url)),
 ];
 
 /** Where the pi-lens / pi-web-access / pi-playwright packages live. */

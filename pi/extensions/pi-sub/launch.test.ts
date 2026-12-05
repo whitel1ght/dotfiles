@@ -103,6 +103,7 @@ test("argv matches the spec order", () => {
     "--tools", "read,edit,bash",
     "-e", GUARD_EXTENSIONS[0],
     "-e", GUARD_EXTENSIONS[1],
+    "-e", GUARD_EXTENSIONS[2],
     "--provider", "prov",
     "--model", "sub/model",
     "--append-system-prompt", "/tmp/prompt.md",
@@ -115,6 +116,15 @@ test("argv matches the spec order", () => {
     "--skill", join(npmRoot(), "pi-playwright/skills/playwright-browser"),
     "--", "do it",
   ]);
+});
+
+test("the prod kube child guard is an explicit guard extension", () => {
+  const guard = GUARD_EXTENSIONS.find((path) =>
+    path.endsWith("/prod-kube-guard/child-guard.ts"),
+  );
+  assert.ok(guard, "child-guard.ts is in GUARD_EXTENSIONS");
+  assert.ok(existsSync(guard));
+  assert.equal(GUARD_EXTENSIONS.length, 3);
 });
 
 test("model without a slash gets no --provider", () => {

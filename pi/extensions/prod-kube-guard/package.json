@@ -1,0 +1,9 @@
+{
+  "name": "prod-kube-guard",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-timeout=10000 *.test.ts"
+  },
+  "pi": { "extensions": ["./index.ts"] }
+}
