@@ -40,15 +40,17 @@ can override personal settings once the project is trusted.
 
 ## Models and authentication
 
-The startup default is **`qwen-token-plan/qwen3.8-max`**. Changing the default affects
+The startup default is **`qwen-token-plan/qwen4-max`**. Changing the default affects
 new sessions, not the model of an already running session.
 
 The model-cycling/session pool in `settings.json` is separate from the default.
 Currently it contains:
 
-- `qwen-token-plan/qwen3.8-max`
-- `qwen-token-plan/qwen3.8-flash`
-- `qwen-token-plan/deepseek-v4.1-flash`
+- `radius/recursive/flint`
+- `qwen-token-plan/qwen4-max`
+- `qwen-token-plan/deepseek-v4.1-flash-1017`
+- `openai/gpt-6.1-terra`
+- `openai/gpt-6.2-sol`
 
 Use `/scoped-models` to change the live session pool; edit `enabledModels` for the
 persistent selection.
@@ -177,6 +179,7 @@ questions, browser artifacts, context display, memory, background tasks,
 Superpowers skills, Ponytail, pi-lens, and Billion Context. npm declarations are
 unversioned. `pi list` shows configured packages; `pi config` controls discovered
 resources.
+
 
 ## Retired setup
 
