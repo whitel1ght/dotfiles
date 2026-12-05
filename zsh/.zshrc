@@ -116,6 +116,7 @@ alias w='words look'
 # is too small. It can use the built-in tools, but extensions, skills, MCP and
 # context files are off: with them Pi sends ~40k tokens before the first message.
 alias pilm='pi --model lmstudio/qwen/qwen2.5-coder-14b --models lmstudio/qwen/qwen2.5-coder-14b -ne -ns -np -nc --no-mcp'
+alias pipi="pi --no-skills --no-extensions --no-mcp"
 
 # Same lean setup on Gemma 4 E4B (8-bit MLX, vision + native tool calls). Load it
 # with `lms load gemma-4-e4b-it-mlx -c 32768 --parallel 1`; ~8.4 GB resident (or
