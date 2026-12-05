@@ -180,6 +180,11 @@ Superpowers skills, Ponytail, pi-lens, and Billion Context. npm declarations are
 unversioned. `pi list` shows configured packages; `pi config` controls discovered
 resources.
 
+The npm packages keep their own config next to the local extensions — because
+`~/.pi/agent/extensions` is a symlink into this checkout,
+`extensions/pi-context-view.json` is pi-context-view's user override file
+(`/context config`, or the icon-style picker), tracked here like `settings.json`
+rather than left as machine-local state.
 
 ## Retired setup
 
