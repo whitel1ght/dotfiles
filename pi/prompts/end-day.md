@@ -109,13 +109,16 @@ How to get there:
   across all four sections. Each one must end up in a line, or be one you dropped as
   noise on purpose. A ticket with activity in several repos is easy to under-report:
   check each of its MRs, because one may have merged while another opened.
-- **Work without a ticket** counts too: investigations, proposals, write-ups, tooling,
-  tickets filed, answers to someone's question. Name what came out of it. Local reviews
-  I ran on my own MRs belong in that ticket's line, as what they found, not as separate
-  lines.
+- **Work without a ticket** counts too when it is ECFX work: investigations, proposals,
+  write-ups, ECFX tooling, tickets filed, answers to someone's question. Name what came
+  out of it. Local reviews I ran on my own MRs belong in that ticket's line, as what they
+  found, not as separate lines.
 - **Leave out the noise:** merge commits, formatting fixes, and a session that only ran
   this report or small talk. Review-round numbers and finding IDs belong in the MR, not
   here.
+- **ECFX work only** (standing direction D-003): leave out personal projects, dotfiles
+  and setup/config work entirely — from the sections and the standup — even when the
+  day's digest lists it.
 - Keep each line under about 20 words. A normal day is 5–12 lines in total.
 
 ## File it
@@ -170,7 +173,8 @@ Compare the digest's four sections with those two lists. A digest item is **unre
 ticket key is not among the plan's keys and, for an MR, its `merge_requests/<n>` is not among the
 plan's MR numbers. Items with neither a key nor an MR (a commit or a session without a ticket) are
 grouped per repo or session topic and shown for me to judge; drop obvious noise (merge commits,
-the edits made by this very report). Only the plan block counts, never the diary's report block.
+the edits made by this very report) and anything outside ECFX work (personal projects, dotfiles,
+setup) — never offer it. Only the plan block counts, never the diary's report block.
 
 If nothing is unreported, say so in one line. Otherwise show a short list, one line each:
 `<key or topic> - <one-line summary> - <evidence: MR link or commit>`. Ask which to add, then stop
