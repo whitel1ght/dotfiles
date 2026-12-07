@@ -34,6 +34,33 @@ forced `/bin/false`, `restrict`, and `permitlisten` limited to
 Mac's own key is a separate, unrestricted line, which is what lets it ask the
 laptop's sshd for `-L` forwards through the same link.
 
+## The M1 review Mac
+
+The M1 has its own tunnel and key, on 12223: `m1/local.home-link.plist`
+(launchd label `local.home-link`, `KeepAlive`), key `~/.ssh/id_homelink_m1`,
+known hosts `~/.ssh/known_hosts_homelink_m1`. `ssh m1-away` on the Mac points
+at it; `laptop-watch` picks `m1` on the LAN, else `m1-away`.
+
+Set it up on the M1:
+
+```bash
+ssh-keygen -t ed25519 -N '' -f ~/.ssh/id_homelink_m1 -C homelink-m1
+ssh-keyscan -p 10001 38.180.151.160 > ~/.ssh/known_hosts_homelink_m1
+cp m1/local.home-link.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.home-link.plist
+```
+
+Then add its public key (`~/.ssh/id_homelink_m1.pub`, type and base64 only) on
+the VPS:
+
+```bash
+ssh vps "HOMELINK_PORT=12223 HOMELINK_COMMENT=homelink-m1 \
+  HOMELINK_PUBKEY='ssh-ed25519 AAAA…' bash -s" < vps/setup-homelink.sh
+```
+
+The script's defaults still write the ThinkPad's line, so an existing setup
+needs no change.
+
 ## Forwarding a laptop service to the Mac
 
 The link carries any `-L` forward, not just shells. `bin/qbit-tunnel`
