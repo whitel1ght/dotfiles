@@ -1,8 +1,7 @@
 #!/bin/bash
 # Tests for bin/laptop-watch. ssh, scp, nc, glab, tmux, pgrep, pkill, zsh, repos-sync and
 # team-plugins-sync are stubs on PATH, so nothing reaches the network, GitLab or a real pi.
-# The Mac half runs anywhere; the laptop half needs GNU date, so it runs only on Linux
-# (run it on the ThinkPad: scp both files there, then bash laptop-watch.test.sh).
+# Both halves run on macOS and Linux.
 set -uo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,6 +20,13 @@ trap 'rm -rf "${SANDBOX:?}"' EXIT
 STUBS="$SANDBOX/stubs"; mkdir -p "$STUBS"
 stub() { printf '#!/bin/bash\n%s\n' "$2" > "$STUBS/$1"; chmod +x "$STUBS/$1"; }
 git_q() { git -c user.email=t@t -c user.name=t -c init.defaultBranch=main "$@" >/dev/null 2>&1; }
+touch_ago() { # file, spec; GNU touch -d, else the BSD equivalent for the two specs used here
+  touch -d "$2" "$1" 2>/dev/null && return
+  case "$2" in
+    '2 days ago') touch -t "$(date -v-2d +%Y%m%d%H%M)" "$1" ;;
+    '1 hour ago') touch -t "$(date -v-1H +%Y%m%d%H%M)" "$1" ;;
+  esac
+}
 
 echo "laptop-watch (Mac half)"
 
@@ -68,12 +74,14 @@ grp/api feat/ahead" "$(sort -r "$SANDBOX/skip.sent")" "the skip list holds the d
 assert_contains "$out" "skipped tonight (push it to let the laptop answer): grp/api feat/ahead — 0 uncommitted, 1 unpushed" "the report names an unpushed branch"
 assert_contains "$out" "grp/api feat/dirty — 1 uncommitted" "the report names a dirty branch"
 assert_lacks "$out" "feat/clean" "untracked files alone do not hold a branch back"
-assert_contains "$(cat "$SANDBOX/scp.log")" "thinkpad-away:.local/state/laptop-watch/laptop-watch" "away from the LAN it copies itself over the home link"
-assert_contains "$(tail -1 "$SANDBOX/ssh.log")" "thinkpad-away|bash \"\$HOME/.local/state/laptop-watch/laptop-watch\" laptop-start" "and runs laptop-start there"
+assert_contains "$(cat "$SANDBOX/scp.log")" "m1-away:.local/state/laptop-watch/laptop-watch" "away from the LAN it copies itself over the home link"
+assert_contains "$(tail -1 "$SANDBOX/ssh.log")" 'm1-away|export PATH=' "and runs on the laptop with the Homebrew and pi paths"
+assert_contains "$(tail -1 "$SANDBOX/ssh.log")" 'laptop-watch" laptop-start' "and starts the watch there"
 
 touch "$SANDBOX/lan-up"; : > "$SANDBOX/ssh.log"
 mac start --until 22:30 --every 900 >/dev/null
-assert_contains "$(tail -1 "$SANDBOX/ssh.log")" "thinkpad|bash \"\$HOME/.local/state/laptop-watch/laptop-watch\" laptop-start --until 22:30 --every 900" "on the LAN it goes straight to the laptop, passing --until and --every"
+assert_contains "$(tail -1 "$SANDBOX/ssh.log")" 'm1|export PATH=' "on the LAN it goes straight to the laptop"
+assert_contains "$(tail -1 "$SANDBOX/ssh.log")" "laptop-start --until 22:30 --every 900" "passing --until and --every"
 
 : > "$SANDBOX/ssh.log"
 mac start --rehearse >/dev/null
@@ -82,7 +90,7 @@ assert_eq "" "$(cat "$SANDBOX/skip.sent")" "a rehearsal sends no skip list"
 touch "$SANDBOX/down"
 out=$(mac start); rc=$?
 assert_eq 1 "$rc" "an unreachable laptop exits 1"
-assert_contains "$out" "not reachable over thinkpad; retry with: laptop-watch start" "and says how to retry"
+assert_contains "$out" "not reachable over m1; retry with: laptop-watch start" "and says how to retry"
 rm -f "$SANDBOX/down"
 
 out=$(mac finish)
@@ -102,24 +110,18 @@ assert_eq 1 "$rc" "finish with the laptop away exits 1"
 assert_contains "$out" "retry with: laptop-watch finish" "and says how to retry"
 out=$(mac bogus); assert_contains "$out" "laptop-watch start" "an unknown command prints usage"
 
-if [ "$(uname)" != Linux ]; then
-  echo "  skip - laptop half (needs Linux; run this file on the ThinkPad)"
-  echo; echo "passed: $PASS, failed: $FAIL"; [ "$FAIL" -eq 0 ]; exit
-fi
-
 echo "laptop-watch (laptop half)"
 H="$SANDBOX/home"; mkdir -p "$H/.local/state" "$H/.local/bin"
 ST="$H/.local/state/laptop-watch"; MRW="$H/.local/state/mr-watch"
-# the laptop's dotfiles checkout: ubuntu with an upstream that moved on
+# the laptop's dotfiles checkout: main with an upstream that moved on
 git_q init --bare "$SANDBOX/dot.git"
 git_q clone "$SANDBOX/dot.git" "$SANDBOX/dot-up"
-git_q -C "$SANDBOX/dot-up" checkout -b ubuntu
 git_q -C "$SANDBOX/dot-up" commit --allow-empty -m one
-git_q -C "$SANDBOX/dot-up" push origin ubuntu
-git_q clone -b ubuntu "$SANDBOX/dot.git" "$SANDBOX/dot"
+git_q -C "$SANDBOX/dot-up" push origin main
+git_q clone -b main "$SANDBOX/dot.git" "$SANDBOX/dot"
 git_q -C "$SANDBOX/dot" branch --unset-upstream
 git_q -C "$SANDBOX/dot-up" commit --allow-empty -m two
-git_q -C "$SANDBOX/dot-up" push origin ubuntu
+git_q -C "$SANDBOX/dot-up" push origin main
 
 # tmux: a session "exists" while $SANDBOX/tmux-up does; new-session logs its command
 stub tmux "case \"\$1\" in
@@ -144,7 +146,7 @@ lap() { ( HOME="$H" PATH="$STUBS:$PATH" LAPTOP_WATCH_DOTFILES="$SANDBOX/dot" \
   LAPTOP_WATCH_VERIFY_TRIES=2 LAPTOP_WATCH_VERIFY_SLEEP=0 LAPTOP_WATCH_STOPPER_SLEEP=0 "$CMD" "$@" ) 2>&1; }
 
 out=$(printf 'grp/api feat/ahead\n' | lap laptop-start --until 23:59 --every 1800)
-assert_contains "$out" "update: dotfiles ubuntu at" "start pulls the ubuntu dotfiles"
+assert_contains "$out" "update: dotfiles main at" "start pulls the main dotfiles"
 assert_eq "two" "$(git -C "$SANDBOX/dot" log -1 --format=%s)" "even when the branch had no upstream set"
 assert_contains "$out" "update: repos-sync ok" "it runs repos-sync"
 assert_contains "$out" "update: team plugins ok" "and team-plugins-sync"
@@ -182,15 +184,15 @@ assert_eq "" "$(ls "$SANDBOX/tmux-up" 2>/dev/null)" "and nothing is started"
 rm -f "$SANDBOX/glab-down"
 
 # rounds since the start: one of each outcome, and one from before
-mkdir -p "$MRW/rounds/old" && touch -d '2 days ago' "$MRW/rounds/old"
-touch -d '1 hour ago' "$ST/started"
+mkdir -p "$MRW/rounds/old" && touch_ago "$MRW/rounds/old" '2 days ago'
+touch_ago "$ST/started" '1 hour ago'
 for r in posted held acked open; do
   mkdir -p "$MRW/rounds/$r"; printf '1\t2\tgrp/api!%s\n' "$r" > "$MRW/rounds/$r/mr"
 done
 touch "$MRW/rounds/posted/posted" "$MRW/rounds/acked/acked"
 printf '\n## Round 2 pushed\n\n| B1 | Fixed |\n| B2 | Fixed |\nmore\n' > "$MRW/rounds/posted/response.md"
 printf 'held reply\n' > "$MRW/rounds/held/response.md"
-touch -d '1 hour ago' "$ST/started"
+touch_ago "$ST/started" '1 hour ago'
 out=$(lap laptop-finish)
 assert_contains "$out" "Laptop watch " "finish: a header with the watch's times"
 assert_contains "$out" "grp/api!posted replied" "finish: a posted round"

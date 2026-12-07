@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# laptop-watch: the ThinkPad answers MR reviews in the evening, from /end-day until 23:00.
+# laptop-watch: the review Mac answers MR reviews in the evening, from /end-day until 23:00.
 #
 # On the Mac:
 #   laptop-watch start [--until HH:MM] [--every SECS] [--rehearse]
-#       copy this script to the laptop, update it there (dotfiles ubuntu, repos-sync,
+#       copy this script to the laptop, update it there (dotfiles main, repos-sync,
 #       team-plugins-sync), check it can work, then start /watch-mrs in pi inside the
 #       laptop's tmux session "laptop-watch" (qwen4-max; subagents on deepseek-v4.1-flash,
 #       qwen3.8-flash, qwen3.8-max). It stops itself at --until (default 23:00) once the
@@ -32,8 +32,17 @@
 # Env: LAPTOP_WATCH_HOST skips the LAN-or-home-link choice; PROJECTS_DIR (Mac clones,
 # default ~/projects); LAPTOP_WATCH_STATE (laptop state, default
 # ~/.local/state/laptop-watch); MR_WATCH_STATE (laptop mr-watch state);
-# LAPTOP_WATCH_DOTFILES (the laptop's dotfiles checkout, default ~/projects/dotfiles).
+# LAPTOP_WATCH_DOTFILES (the laptop's dotfiles checkout, default ~/projects/dotfiles);
+# LAPTOP_WATCH_DOTFILES_BRANCH (default main).
 set -uo pipefail
+
+# macOS ships bash 3.2 as /bin/bash; this script needs bash 4 (declare -A). Re-exec the
+# Homebrew bash when the shell that started it is older.
+if [ "${BASH_VERSINFO:-0}" -lt 4 ]; then
+  for b in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+    [ -x "$b" ] && exec "$b" "$0" "$@"
+  done
+fi
 
 STATE="${LAPTOP_WATCH_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/laptop-watch}"
 MRW_STATE="${MR_WATCH_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/mr-watch}"
@@ -52,7 +61,7 @@ usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 pick_host() {
   [ -n "${LAPTOP_WATCH_HOST:-}" ] && { echo "$LAPTOP_WATCH_HOST"; return; }
-  if nc -z -G 1 dmitry-thinkpad-t480.local 22 2>/dev/null; then echo thinkpad; else echo thinkpad-away; fi
+  if nc -z -G 1 dmitrys-macbook-air-2.local 22 2>/dev/null; then echo m1; else echo m1-away; fi
 }
 
 # repo_path NAME: the Mac clone, flat (~/projects/NAME) or one group deeper.
@@ -93,7 +102,8 @@ mac_busy_branches() {
 
 remote() { # host cmd... : run this script's laptop half; stdin goes along
   local host="$1"; shift
-  ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" "bash \"\$HOME/$REMOTE_PATH\" $*"
+  ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" \
+    "export PATH=\"\$HOME/.local/bin:\$HOME/.pi/agent/bin:\$PATH:/opt/homebrew/bin\"; bash \"\$HOME/$REMOTE_PATH\" $*"
 }
 
 mac_start() {
@@ -155,10 +165,18 @@ mac_unseen() {
 
 # ---------------------------------------------------------------- laptop side
 
-lpath() { export PATH="$HOME/.local/bin:$PATH"; }
+lpath() { export PATH="$HOME/.local/bin:$HOME/.pi/agent/bin:$PATH:/opt/homebrew/bin"; }
 pane_alive() { tmux has-session -t "$SESSION" 2>/dev/null; }
 # A round is done when /watch-mrs has started its wait, and no pi-sub child is alive.
-sub_alive() { grep -lsza '^PI_SUB_ID=' /proc/[0-9]*/environ >/dev/null 2>&1; }
+# Linux exposes each process's environment in /proc; macOS shows it in `ps eww` for the
+# same user. The extra grep drops the pipeline's own grep, whose arguments hold the marker.
+sub_alive() {
+  if [ -d /proc/self ]; then
+    grep -lsza '^PI_SUB_ID=' /proc/[0-9]*/environ >/dev/null 2>&1
+  else
+    ps eww -ax 2>/dev/null | grep ' PI_SUB_ID=' | grep -qv grep
+  fi
+}
 waiting() { pgrep -f 'mr-watch wait' >/dev/null 2>&1; }
 idle() { waiting && ! sub_alive; }
 
@@ -170,13 +188,18 @@ kill_watch() {
   date +%Y-%m-%dT%H:%M:%S > "$STATE/stopped"
 }
 
-epoch_at() { date -d "today $1" +%s; }
+epoch_at() {
+  date -d "today $1" +%s 2>/dev/null && return
+  date -j -f '%Y-%m-%d %H:%M' "$(date +%Y-%m-%d) $1" +%s
+}
+
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 
 laptop_update() {
-  local d="$DOTFILES" out
-  git -C "$d" rev-parse -q --verify '@{u}' >/dev/null 2>&1 || git -C "$d" branch -q -u origin/ubuntu 2>/dev/null
-  if out=$(git -C "$d" pull -q --ff-only origin ubuntu 2>&1); then
-    echo "update: dotfiles ubuntu at $(git -C "$d" log -1 --format=%h)"
+  local d="$DOTFILES" branch="${LAPTOP_WATCH_DOTFILES_BRANCH:-main}" out
+  git -C "$d" rev-parse -q --verify '@{u}' >/dev/null 2>&1 || git -C "$d" branch -q -u "origin/$branch" 2>/dev/null
+  if out=$(git -C "$d" pull -q --ff-only origin "$branch" 2>&1); then
+    echo "update: dotfiles $branch at $(git -C "$d" log -1 --format=%h)"
   else
     echo "update: dotfiles pull failed, watching on $(git -C "$d" log -1 --format=%h): $(printf '%s' "$out" | tail -1)"
   fi
@@ -221,7 +244,7 @@ EOF
 unattended_text() {
   cat <<'EOF'
 <laptop_watch>
-This session runs unattended on the ThinkPad, from the user's /end-day until the stop
+This session runs unattended on the review Mac, from the user's /end-day until the stop
 time, and nobody reads it. The user is never asked anything and never notified.
 - Never wait for an answer, never ask a question, never stop the loop to report.
 - Whatever /watch-mrs would hold for the user (a product or scope decision, a reviewer
@@ -313,7 +336,7 @@ laptop_stopper() {
   end=$(epoch_at "$(cat "$STATE/until")") || exit 1
   while :; do
     due=$end
-    [ -f "$STATE/stop-request" ] && due=$(stat -c %Y "$STATE/stop-request")
+    [ -f "$STATE/stop-request" ] && due=$(mtime "$STATE/stop-request")
     if [ "$(date +%s)" -ge "$due" ]; then
       if idle || [ "$(date +%s)" -ge $((due + GRACE_MIN * 60)) ]; then kill_watch; exit 0; fi
     fi
