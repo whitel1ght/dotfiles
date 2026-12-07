@@ -129,6 +129,8 @@ with `--slots "..."`, use those exact times; otherwise use `--every <interval>`.
 ~/.local/bin/mr-watch wait --slots "18:00,19:00,20:00,21:00,22:00,23:00,02:00,05:00,08:00"
 ```
 
+That block is for a session started with `--slots`; without it, use `~/.local/bin/mr-watch wait --every <interval>`.
+
 It sleeps until the next slot (or the interval) first, checks, and exits only when
 there's something new, so waiting costs nothing. Pi wakes you when it exits. Its output
 is the same summary as `check`: go to "Each round". Never have two waits running.
