@@ -210,6 +210,7 @@ APPROVALS_TIMEOUT="${CHANGES_SINCE_APPROVALS_TIMEOUT:-5}" APPROVALS_BUDGET="${CH
 # The last attempt's stderr is left in $APPROVALS_ERR; a 403/404 is not retried.
 approvals_call() {
   local attempt left run_left t rc=124 out
+  : > "$APPROVALS_ERR"
   for attempt in 1 2; do
     left=$((APPROVALS_BUDGET - ($(date +%s) - approvals_start)))
     run_left=$((BUDGET - ($(date +%s) - now)))
@@ -276,7 +277,6 @@ approved_by_me() {
     marker="$STATE_DIR/approvals-failed/$ref-$iid"
     rc=0; resp=$(approvals_call glab api "projects/$ref/merge_requests/$iid/approvals") || rc=$?
     if [ "$rc" -eq 0 ] && jq -e '.approved_by | type == "array"' <<<"$resp" >/dev/null 2>&1; then
-      rm -f "$marker"
       if jq -e --arg me "$ME" 'any(.approved_by[]; .user.username == $me)' <<<"$resp" >/dev/null; then
         approved=$(jq -c --arg k "$ref:$iid" '. + [$k]' <<<"$approved")
       fi

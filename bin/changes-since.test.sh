@@ -409,6 +409,26 @@ assert_eq "1" "$(grep -c 'approvals lookup failed for 3!100' "$FIX/friction.log"
 assert_eq "4" "$(grep -c 'merge_requests/100/approvals' "$FIX/glab.log")" "each run still tried twice"
 assert_eq "1" "$(errs | grep -c 'approvals of 3!100')" "the second run still leaves its stderr note"
 
+reset; cursor 2026-10-08T07:00:00Z
+echo "[$(todo 1 review_requested alice 100 3 2026-10-08T07:10:00Z)]" > "$FIX/todos.json"
+approvals 3-100 me
+for step in fail ok fail; do
+  cursor 2026-10-08T07:00:00Z
+  if [ "$step" = fail ]; then
+    CHANGES_SINCE_BACKOFF=0 GLAB_FAIL_EXACT='api projects/3/merge_requests/100/approvals' GLAB_ERR_TEXT='glab: 500 Internal Server Error (HTTP 500)' run >/dev/null
+  else
+    CHANGES_SINCE_BACKOFF=0 run >/dev/null
+  fi
+done
+assert_eq "1" "$(grep -c 'approvals lookup failed for 3!100' "$FIX/friction.log" 2>/dev/null)" "fail, succeed, fail on one day: still one friction line"
+
+reset; cursor 2026-10-08T07:00:00Z
+echo "[$(todo 1 review_requested alice 100 3 2026-10-08T07:10:00Z),$(todo 2 review_requested alice 101 3 2026-10-08T07:20:00Z)]" > "$FIX/todos.json"
+# The 2 s backoff outlasts the 1 s approvals budget, so the second MR gets no attempt.
+CHANGES_SINCE_BACKOFF=2 CHANGES_SINCE_APPROVALS_BUDGET=1 GLAB_FAIL_EXACT='api projects/3/merge_requests/100/approvals' GLAB_ERR_TEXT='glab: 500 stale-approvals-error (HTTP 500)' run >/dev/null
+assert_eq "1" "$(errs | grep -c 'stale-approvals-error')" "an MR whose lookup never ran does not repeat the previous MR's stderr"
+assert_not_contains "$(errs)" "No such file" "and prints no cat error"
+
 prefix=$(sed -n 's/.*"\(\[approved by you[^"]*\)".*/\1/p' "$SCRIPT" | head -1)
 assert_eq "[approved by you — reply only, never review] " "$prefix" "the script's reply-only prefix (found in its source)"
 for pb in claude/daily/commands/run-day.md pi/prompts/run-day.md; do
@@ -674,7 +694,7 @@ assert_eq "3" "$(printf '%s\n' "$out" | grep -c '"kind":"assigned"')" "all three
 [ "$(cat "$STATE/default")" != "2026-10-08T07:00:00Z" ] && pass "and the cursor moves" || fail "and the cursor moves" "unchanged"
 # The sub-budget clock is whole seconds, so the first 1 s hang may already use it up.
 calls=$(grep -c approvals "$FIX/glab.log")
-[ "$calls" -ge 1 ] && [ "$calls" -le 2 ] && pass "one attempt each, no retry, until the lookups' own 2 s budget is spent ($calls calls; the third is never made)" \
+[ "$calls" -ge 1 ] && [ "$calls" -le 2 ] && pass "each lookup tries at most twice inside the lookups' own 2 s budget; once spent no call is made ($calls calls)" \
   || fail "one attempt each, until the lookups' own budget is spent" "$calls approvals calls"
 [ "$elapsed" -le 4 ] && pass "lookups stay within their sub-budget (${elapsed}s, run budget 10s)" || fail "lookups stay within their sub-budget" "took ${elapsed}s"
 
