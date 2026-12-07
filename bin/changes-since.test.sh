@@ -424,8 +424,8 @@ assert_eq "1" "$(grep -c 'approvals lookup failed for 3!100' "$FIX/friction.log"
 
 reset; cursor 2026-10-08T07:00:00Z
 echo "[$(todo 1 review_requested alice 100 3 2026-10-08T07:10:00Z),$(todo 2 review_requested alice 101 3 2026-10-08T07:20:00Z)]" > "$FIX/todos.json"
-# The 2 s backoff outlasts the 1 s approvals budget, so the second MR gets no attempt.
-CHANGES_SINCE_BACKOFF=2 CHANGES_SINCE_APPROVALS_BUDGET=1 GLAB_FAIL_EXACT='api projects/3/merge_requests/100/approvals' GLAB_ERR_TEXT='glab: 500 stale-approvals-error (HTTP 500)' run >/dev/null
+# The 3 s backoff outlasts the 2 s approvals budget (whole-second clock: the first attempt always has left >= 1), so the second MR gets no attempt.
+CHANGES_SINCE_BACKOFF=3 CHANGES_SINCE_APPROVALS_BUDGET=2 GLAB_FAIL_EXACT='api projects/3/merge_requests/100/approvals' GLAB_ERR_TEXT='glab: 500 stale-approvals-error (HTTP 500)' run >/dev/null
 assert_eq "1" "$(errs | grep -c 'stale-approvals-error')" "an MR whose lookup never ran does not repeat the previous MR's stderr"
 assert_not_contains "$(errs)" "No such file" "and prints no cat error"
 
@@ -695,7 +695,7 @@ assert_eq "3" "$(printf '%s\n' "$out" | grep -c '"kind":"assigned"')" "all three
 # The sub-budget clock is whole seconds, so the first 1 s hang may already use it up.
 calls=$(grep -c approvals "$FIX/glab.log")
 [ "$calls" -ge 1 ] && [ "$calls" -le 2 ] && pass "each lookup tries at most twice inside the lookups' own 2 s budget; once spent no call is made ($calls calls)" \
-  || fail "one attempt each, until the lookups' own budget is spent" "$calls approvals calls"
+  || fail "each lookup tries at most twice inside the lookups' own 2 s budget; once spent no call is made" "$calls approvals calls"
 [ "$elapsed" -le 4 ] && pass "lookups stay within their sub-budget (${elapsed}s, run budget 10s)" || fail "lookups stay within their sub-budget" "took ${elapsed}s"
 
 reset; cursor 2026-10-08T07:00:00Z
