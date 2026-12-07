@@ -380,6 +380,35 @@ assert_contains "$(errs)" "approvals of 3!100" "and noted on stderr"
 [ ! -e "$FRICTION_DIR/gitlab-down" ] && pass "no GitLab outage marker for one MR" || fail "no GitLab outage marker for one MR" "marker written"
 [ "$(cat "$STATE/default")" != "2026-10-08T07:00:00Z" ] && pass "the cursor moves" || fail "the cursor moves" "unchanged"
 
+echo "changes-since — approvals lookup retry and friction dedupe (F-210)"
+reset; cursor 2026-10-08T07:00:00Z
+echo "[$(todo 1 review_requested alice 100 3 2026-10-08T07:10:00Z),$(todo 2 mentioned alice 100 3 2026-10-08T07:20:00Z)]" > "$FIX/todos.json"
+approvals 3-100 me
+out=$(CHANGES_SINCE_BACKOFF=0 GLAB_FAIL_ONCE='merge_requests/100/approvals' run); rc=$?
+assert_eq "0" "$rc" "an approvals lookup that fails once and then answers: exit 0"
+assert_eq "2" "$(grep -c 'merge_requests/100/approvals' "$FIX/glab.log")" "the lookup was retried once: two calls for that MR"
+assert_eq "true" "$(jq -r 'select(.mr == 100) | .approved_by_me' <<<"$out")" "the MR is still marked approved_by_me"
+[ ! -e "$FIX/friction.log" ] && pass "no friction line when the retry answers" || fail "no friction line when the retry answers" "$(cat "$FIX/friction.log")"
+assert_not_contains "$(errs)" "approvals of 3!100" "and no stderr note"
+
+reset; cursor 2026-10-08T07:00:00Z
+echo "[$(todo 1 review_requested alice 100 3 2026-10-08T07:10:00Z)]" > "$FIX/todos.json"
+out=$(CHANGES_SINCE_BACKOFF=0 GLAB_FAIL_EXACT='api projects/3/merge_requests/100/approvals' GLAB_ERR_TEXT='glab: 404 Not Found (HTTP 404)' run); rc=$?
+assert_eq "0" "$rc" "an unreadable MR (404) does not fail the run"
+assert_eq "null" "$(jq -r .approved_by_me <<<"$out")" "its event is kept unmarked"
+[ ! -e "$FIX/friction.log" ] && pass "a 404 logs no friction line" || fail "a 404 logs no friction line" "$(cat "$FIX/friction.log")"
+assert_eq "1" "$(errs | grep -c 'approvals of 3!100')" "one stderr note"
+assert_eq "1" "$(grep -c 'merge_requests/100/approvals' "$FIX/glab.log")" "a 404 is not retried"
+
+reset; cursor 2026-10-08T07:00:00Z
+echo "[$(todo 1 review_requested alice 100 3 2026-10-08T07:10:00Z)]" > "$FIX/todos.json"
+CHANGES_SINCE_BACKOFF=0 GLAB_FAIL_EXACT='api projects/3/merge_requests/100/approvals' GLAB_ERR_TEXT='glab: 500 Internal Server Error (HTTP 500)' run >/dev/null
+cursor 2026-10-08T07:00:00Z
+CHANGES_SINCE_BACKOFF=0 GLAB_FAIL_EXACT='api projects/3/merge_requests/100/approvals' GLAB_ERR_TEXT='glab: 500 Internal Server Error (HTTP 500)' run >/dev/null
+assert_eq "1" "$(grep -c 'approvals lookup failed for 3!100' "$FIX/friction.log" 2>/dev/null)" "a 500 for the same MR on the same day: one friction line across two runs"
+assert_eq "4" "$(grep -c 'merge_requests/100/approvals' "$FIX/glab.log")" "each run still tried twice"
+assert_eq "1" "$(errs | grep -c 'approvals of 3!100')" "the second run still leaves its stderr note"
+
 prefix=$(sed -n 's/.*"\(\[approved by you[^"]*\)".*/\1/p' "$SCRIPT" | head -1)
 assert_eq "[approved by you — reply only, never review] " "$prefix" "the script's reply-only prefix (found in its source)"
 for pb in claude/daily/commands/run-day.md pi/prompts/run-day.md; do

@@ -49,10 +49,13 @@
 # A call that times out twice fails the run with exit 75 and "timed out" on
 # stderr, no service_down line and no cursor move: the caller skips that tick.
 # The one exception is the approvals lookup behind approved_by_me (one call per
-# MR): one attempt, no retry, CHANGES_SINCE_APPROVALS_TIMEOUT seconds (5) each and
-# CHANGES_SINCE_APPROVALS_BUDGET seconds (10) for all of them. When it fails,
-# times out or the budget is spent, that MR's events go out unmarked, with a
-# note on stderr and a gitlab-approvals friction line, and the run carries on.
+# MR): CHANGES_SINCE_APPROVALS_TIMEOUT seconds (5) per attempt, one retry after
+# CHANGES_SINCE_BACKOFF, and CHANGES_SINCE_APPROVALS_BUDGET seconds (15) for all
+# of them. When it fails, times out or the budget is spent, that MR's events go
+# out unmarked, with a note on stderr, and the run carries on. A 403/404 (the MR
+# or project is not readable) is not retried and logs no friction line. Any other
+# failure logs a gitlab-approvals friction line, at most once a day per MR (marker
+# in $STATE_DIR/approvals-failed/), so a broken MR costs one line, not one per tick.
 #
 # When Jira is down (its reachability check, GET myself, fails; not a timeout, a
 # credentials failure or a failed search), `wait-for jira --detach`
@@ -158,7 +161,7 @@ def utc: if test("Z$") or test("\\+00:?00$") then sub("\\.[0-9]+"; "") | sub("\\
   else capture("^(?<t>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(\\.[0-9]+)?(?<s>[+-])(?<h>[0-9]{2}):?(?<m>[0-9]{2})$")
     | ((.t + "Z") | fromdateiso8601) - ((.s + "1" | tonumber) * ((.h | tonumber) * 3600 + (.m | tonumber) * 60)) | todate end;
 '
-EVENTS="$(mktemp)"; TIMED_OUT="$EVENTS.timeout"; JIRA_ERR="$EVENTS.jira-err"; GLAB_ERR="$EVENTS.glab-err"; trap 'rm -f "$EVENTS" "$TIMED_OUT" "$JIRA_ERR" "$GLAB_ERR"' EXIT
+EVENTS="$(mktemp)"; TIMED_OUT="$EVENTS.timeout"; JIRA_ERR="$EVENTS.jira-err"; GLAB_ERR="$EVENTS.glab-err"; APPROVALS_ERR="$EVENTS.approvals-err"; trap 'rm -f "$EVENTS" "$TIMED_OUT" "$JIRA_ERR" "$GLAB_ERR" "$APPROVALS_ERR"' EXIT
 
 CALL_TIMEOUT="${CHANGES_SINCE_CALL_TIMEOUT:-10}" BACKOFF="${CHANGES_SINCE_BACKOFF:-1}" BUDGET="${CHANGES_SINCE_BUDGET:-40}"
 
@@ -201,17 +204,28 @@ bounded() {
   return 124
 }
 
-APPROVALS_TIMEOUT="${CHANGES_SINCE_APPROVALS_TIMEOUT:-5}" APPROVALS_BUDGET="${CHANGES_SINCE_APPROVALS_BUDGET:-10}"
-# One attempt inside the approvals lookups' own budget (and the run's), so a
+APPROVALS_TIMEOUT="${CHANGES_SINCE_APPROVALS_TIMEOUT:-5}" APPROVALS_BUDGET="${CHANGES_SINCE_APPROVALS_BUDGET:-15}"
+# Two attempts inside the approvals lookups' own budget (and the run's), so a
 # hung endpoint costs the run at most APPROVALS_BUDGET; 124 once it is spent.
+# The last attempt's stderr is left in $APPROVALS_ERR; a 403/404 is not retried.
 approvals_call() {
-  local left run_left t
-  left=$((APPROVALS_BUDGET - ($(date +%s) - approvals_start)))
-  run_left=$((BUDGET - ($(date +%s) - now)))
-  [ "$run_left" -ge "$left" ] || left=$run_left
-  [ "$left" -gt 0 ] || return 124
-  t=$APPROVALS_TIMEOUT; [ "$t" -le "$left" ] || t=$left
-  with_timeout "$t" "$@"
+  local attempt left run_left t rc=124 out
+  for attempt in 1 2; do
+    left=$((APPROVALS_BUDGET - ($(date +%s) - approvals_start)))
+    run_left=$((BUDGET - ($(date +%s) - now)))
+    [ "$run_left" -ge "$left" ] || left=$run_left
+    [ "$left" -gt 0 ] || return "$rc"
+    t=$APPROVALS_TIMEOUT; [ "$t" -le "$left" ] || t=$left
+    if out=$(with_timeout "$t" "$@" 2>"$APPROVALS_ERR"); then
+      [ -z "$out" ] || printf '%s\n' "$out"
+      return 0
+    else
+      rc=$?
+    fi
+    ! grep -Eq 'HTTP 40[34]|40[34] (Not Found|Forbidden)' "$APPROVALS_ERR" || return "$rc"
+    [ "$attempt" -eq 2 ] || sleep "$BACKOFF"
+  done
+  return "$rc"
 }
 
 feed_jira() {
@@ -256,17 +270,26 @@ def mr_ref: (.target.project_id // .project.id // (.project.path_with_namespace 
 # MRs of others among the to-dos that I already approved, as ["<project>:<iid>", ...].
 # A failed lookup is logged and leaves that MR out, so its events stay unmarked.
 approved_by_me() {
-  local approved='[]' ref iid resp rc approvals_start
+  local approved='[]' ref iid resp rc approvals_start marker
   approvals_start=$(date +%s)
   while IFS=$'\t' read -r ref iid; do
+    marker="$STATE_DIR/approvals-failed/$ref-$iid"
     rc=0; resp=$(approvals_call glab api "projects/$ref/merge_requests/$iid/approvals") || rc=$?
     if [ "$rc" -eq 0 ] && jq -e '.approved_by | type == "array"' <<<"$resp" >/dev/null 2>&1; then
+      rm -f "$marker"
       if jq -e --arg me "$ME" 'any(.approved_by[]; .user.username == $me)' <<<"$resp" >/dev/null; then
         approved=$(jq -c --arg k "$ref:$iid" '. + [$k]' <<<"$approved")
       fi
     else
       echo "changes-since: approvals of $ref!$iid unavailable; its to-dos stay unmarked" >&2
-      friction_log --source gitlab-approvals "$([ "$rc" -eq 124 ] && echo timeout || echo tool_error)" "approvals lookup failed for $ref!$iid"
+      if [ "$rc" -ne 124 ] && grep -Eq 'HTTP 40[34]|40[34] (Not Found|Forbidden)' "$APPROVALS_ERR"; then
+        :
+      else
+        cat "$APPROVALS_ERR" >&2
+        [ "$(cat "$marker" 2>/dev/null)" != "$(date +%F)" ] || continue
+        mkdir -p "$STATE_DIR/approvals-failed" && date +%F > "$marker" || true
+        friction_log --source gitlab-approvals "$([ "$rc" -eq 124 ] && echo timeout || echo tool_error)" "approvals lookup failed for $ref!$iid"
+      fi
     fi
   done < <(jq -r --arg since "$SINCE" --arg me "$ME" "$JQ_DEFS$TODO_DEFS"'
     [.[] | select(.target_type == "MergeRequest" and (.target.author.username // "") != $me
