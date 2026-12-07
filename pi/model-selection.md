@@ -31,6 +31,19 @@ Use known capabilities and user preferences; if these are unknown, choose a
 capable listed model conservatively. Providers not in the live list are not
 options, and a model-selection policy never widens the pool.
 
+## The daily session
+
+`/run-day` pins a model pair instead of choosing per piece:
+
+- The orchestrator is always `qwen-token-plan/qwen4-max` (`pi/settings.json`'s
+  `defaultModel`). A day run never moves to another model; if the session was switched,
+  say so and have the user run `/model qwen-token-plan/qwen4-max` before the day starts.
+- Every child — worker, reader and reviewer alike — runs on
+  `qwen-token-plan/deepseek-v4.1-flash-1017`. For a complex piece (ambiguous
+  implementation, root-cause debugging, security or compliance review, architecture,
+  many files or repos) append `:max`; mechanical or bounded work keeps the model's
+  default thinking level.
+
 ## Roles and mechanics
 
 A role is a file in `~/.pi/agent/agents/<role>.md` (linked from `pi/agents/`): its body is

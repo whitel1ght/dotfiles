@@ -13,6 +13,12 @@ Follow `/orchestrate`'s rules (`~/.pi/agent/prompts/orchestrate.md`) for choosin
 models, writing briefs, checking results and escalating; this playbook only adds what is
 specific to a day run.
 
+The day runs one model pair, not a per-piece choice: this session orchestrates on
+`qwen-token-plan/qwen4-max` (the settings default; if the session is on another model, ask the
+user to switch with `/model` before starting), and every child runs on
+`qwen-token-plan/deepseek-v4.1-flash-1017` — `:max` when the piece is complex
+(`~/.pi/agent/model-selection.md`, § The daily session).
+
 ## Paths
 
 - Plan block: `~/wiki/diary/$(date +%F).md`, between `<!-- start-day:start -->` and
@@ -201,10 +207,11 @@ For each `auto` item:
    `~/projects/worktrees/<repo>/<KEY>`.
 2. Fill `templates/ticket-brief.md` into `~/.local/state/run-day/scratch/brief-<key>.md`, replacing
    every `{{TOKEN}}`; `grep -c '{{' <file>` must print 0.
-3. Pick the model at run time from the live `<subagent_models>` list — the cheapest that can plausibly
-   do this work (see `~/.pi/agent/model-selection.md`). Empty list: dispatch nothing and tell the user
-   to repair the pool. Never guess a provider.
-4. `subagent({role:"worker", model:<chosen>, task:<the brief text>, cwd:<worktree>, label:<KEY>})`
+3. Launch on the day's fixed child model, `qwen-token-plan/deepseek-v4.1-flash-1017`, using
+   `qwen-token-plan/deepseek-v4.1-flash-1017:max` when the piece is complex (ambiguous
+   implementation, root-cause debugging, security or compliance review, many files or repos).
+   Empty `<subagent_models>` list: dispatch nothing and tell the user to repair the pool.
+4. `subagent({role:"worker", model:"qwen-token-plan/deepseek-v4.1-flash-1017", task:<the brief text>, cwd:<worktree>, label:<KEY>})`
    → returns an agent id at once. Implementation is always `worker`; a specialist lens
    (`security-compliance-reviewer`, `vue-expert`, …) is a read-only role you can launch first
    and fold into the brief. Raise `max_minutes` (default 60) for long work.
@@ -336,7 +343,8 @@ line, and the URL sits once in a `[<repo>!<iid>]: <url>` definition just above
 After every diary edit run `diary-links` (no output when fine). The old guard refuses a bare `[X]`
 too; a `me` item you tick on the user's word gets `· note: <what the user said>`.
 
-Failed or wrong work: one retry, one tier up in `<subagent_models>`: a fresh `worker` in the same
+Failed or wrong work: one retry with more effort — the same child model with `:max` thinking
+(`:max` again if it already ran with it): a fresh `worker` in the same
 worktree whose brief quotes the failure and names the earlier result file; `retries=1`,
 `agent=<new id>`. Second failure → `[!]` (new format: `day-agent note <key> blocked "<reason>"`; old format: `· blocked: <reason>`), `needs_you=yes` and `agent=-`
 in the run state. The extension notifies the user when `needs_you` flips; you do not send anything
@@ -420,7 +428,7 @@ reply, no acknowledgement and no decision, ever, also when the digest marks it a
 3. Worktree: reuse the item's, or when it has none or it is gone,
    `glab api "projects/$ENC/merge_requests/$IID" | jq -r .source_branch` and
    `wt add <repo> <KEY> <branch>`.
-4. `subagent({role:"worker", model:<runtime choice>, task:<brief>, cwd:<worktree>, label:<KEY>})`;
+4. `subagent({role:"worker", model:"qwen-token-plan/deepseek-v4.1-flash-1017", task:<brief>, cwd:<worktree>, label:<KEY>})` (`:max` for a complex round);
    it counts toward the cap of `max_agents`. It fixes locally and drafts a reply; it does not push. Record
    its id as `round=<id>` on the item's run-state line.
 5. When it reports (and its id is still the item's `round=`; otherwise ignore it, step 3), run the

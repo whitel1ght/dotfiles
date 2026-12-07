@@ -69,6 +69,10 @@ an explicit informed retry using a model that is still in the current request's 
 report the failure. If that list is empty, launch nothing and ask the user to repair the
 session model pool. `~/.pi/agent/model-selection.md` is the policy source.
 
+A session playbook can pin the pair instead of choosing per piece: `/run-day` does
+(`qwen-token-plan/qwen4-max` orchestrating, `qwen-token-plan/deepseek-v4.1-flash-1017` children
+with `:max` for hard pieces). Follow the pin there.
+
 **Escalate** when a child fails the same piece twice: launch the appropriate agent with a
 stronger model from the current live list and include what went wrong in the brief,
 rather than repeating the same attempt a third time.
