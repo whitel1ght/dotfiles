@@ -12,6 +12,8 @@ subagent({ role: "worker", model: "<provider/id from the live list>",
 
 The `session-models` extension injects the live **selected ∩ available** list before every
 model request. Choose only from that list; `subagent` rejects a model that is not in it.
+A `:<thinking>` suffix (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) on a listed
+id sets the child's thinking level; the gate validates the base id and pi parses the suffix.
 Available means configured with credentials according to Pi, not health-tested. If no IDs
 are listed, do not launch; ask the user to repair the pool. There are no per-role default
 models: `model` is required.

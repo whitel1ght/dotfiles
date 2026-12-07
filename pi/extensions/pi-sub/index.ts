@@ -234,7 +234,7 @@ export default function piSub(pi: ExtensionAPI) {
     parameters: obj(
       {
         role: str("Subagent role, e.g. reviewer, researcher, planner, oracle, worker"),
-        model: str('Model id, "provider/model", from this session\'s live model list; pass it explicitly'),
+        model: str('Model id, "provider/model", from this session\'s live model list; pass it explicitly. Optional ":<thinking>" suffix (off…max) sets the child\'s thinking level'),
         task: str("Complete task instructions for the subagent"),
         cwd: str("Working directory (default: this session's cwd)"),
         skills: strArr("Skills to enable in the child: a name from ~/.pi/agent/skills, or a path"),
@@ -250,7 +250,9 @@ export default function piSub(pi: ExtensionAPI) {
       const session = ctx.sessionManager.getSessionId();
       const role = loadRole(p.role); // throws with the available roles
       const models = liveModels(ctx);
-      if (!models.includes(p.model)) {
+      // pi's --model parses a ":<thinking>" suffix; the gate checks the base id only.
+      const baseModel = p.model.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, "");
+      if (!models.includes(baseModel)) {
         throw new Error(
           `pi-sub: model "${p.model}" is not in this session's live model list (${models.join(", ") || "none available"})`,
         );

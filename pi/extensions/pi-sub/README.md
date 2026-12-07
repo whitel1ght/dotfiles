@@ -6,7 +6,9 @@ Tools (main session only; none are registered when `PI_SUBAGENT` is set):
 
 - `subagent({ role, model, task, cwd?, skills?, with?, label?, idle_minutes?, max_minutes? })`
   launches a child and returns its id at once. `role` is a file in `~/.pi/agent/agents/`
-  (`PI_SUB_AGENTS_DIR`); `model` must be in the live `<subagent_models>` list.
+  (`PI_SUB_AGENTS_DIR`); `model` must be in the live `<subagent_models>` list, optionally
+  with a `:<thinking>` suffix (`off`…`max`) that sets the child's thinking level — the gate
+  checks the base id, pi's `--model` parses the suffix.
 - `subagent_result({ id })`, `subagent_stop({ id })`.
 - `subagent_handoff()` marks this session's agents for the next session;
   `subagent_adopt({ from })` takes them over.

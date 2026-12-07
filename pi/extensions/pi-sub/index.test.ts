@@ -189,6 +189,28 @@ test("rejects an unlisted model without spawning", async (t) => {
   assert.equal(listAgents().length, 0);
 });
 
+test("rejects an unlisted base model even with a thinking suffix", async (t) => {
+  const root = sandbox(t);
+  const { pi, tools } = stubPi();
+  piSub(pi);
+  await assert.rejects(
+    exec(tools[0], { role: "worker", model: "q/n:max", task: "t" }, stubCtx(root)),
+    /model "q\/n:max" is not in this session's live model list/,
+  );
+  assert.equal(listAgents().length, 0);
+});
+
+test("accepts a thinking suffix on a listed model", async (t) => {
+  const root = sandbox(t);
+  const { pi, tools } = stubPi();
+  piSub(pi);
+  await exec(tools[0], { role: "worker", model: "p/m:max", task: "t" }, stubCtx(root));
+  const m = listAgents()[0];
+  assert.ok(m, "agent launched");
+  assert.equal(m.model, "p/m:max");
+  await waitForExit(m.id);
+});
+
 test("rejects an unknown role with the available list", async (t) => {
   const root = sandbox(t);
   const { pi, tools } = stubPi();

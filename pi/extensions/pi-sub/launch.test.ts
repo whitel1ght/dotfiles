@@ -133,6 +133,12 @@ test("model without a slash gets no --provider", () => {
   assert.equal(argv[argv.indexOf("--model") + 1], "local-model");
 });
 
+test("thinking suffix rides on --model", () => {
+  const argv = buildArgv({ role: reader, model: "p/m:max", task: "t", skills: [], extras: [], promptFile: "p" });
+  assert.equal(argv[argv.indexOf("--provider") + 1], "p");
+  assert.equal(argv[argv.indexOf("--model") + 1], "m:max");
+});
+
 test("task passes verbatim", () => {
   const cases = ['say "hi"\nnewline $(rm -rf /)', "-task", "plain task"];
   for (const task of cases) {
