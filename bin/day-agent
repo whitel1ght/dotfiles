@@ -113,14 +113,14 @@ case "$cmd" in
     ;;
   show)
     [ $# -le 1 ] || usage
-    [ -f "$FILE" ] || exit 1
+    [ -f "$FILE" ] || { echo "day-agent: no agent file for $DATE" >&2; exit 1; }
     if [ $# -eq 0 ]; then cat "$FILE"; exit 0; fi
     key=$(norm_key "$1")
     out=$(AK="$key" awk '
       /^## / { insec = ($0 == "## " ENVIRON["AK"]) }
       insec { print; found = 1 }
       END { exit !found }
-    ' "$FILE") || exit 1
+    ' "$FILE") || { echo "day-agent: no section for $key" >&2; exit 1; }
     printf '%s\n' "$out"
     ;;
   mrs)

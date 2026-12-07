@@ -112,6 +112,10 @@ assert_eq "5" "$(wc -l < "$AGENT" | tr -d ' ')" "bad URLs write nothing"
 echo "day-agent - show and mrs"
 reset
 run show >/dev/null; assert_eq "1" "$?" "show exits 1 when there is no file"
+assert_contains "$(errs)" "day-agent: no agent file for $DATE" "and says which date has no file"
+assert_eq "" "$(run show 2>/dev/null)" "and prints nothing on stdout"
+run show ecfx-1 >/dev/null; assert_eq "1" "$?" "show KEY exits 1 when there is no file"
+assert_contains "$(errs)" "day-agent: no agent file for $DATE" "and says which date has no file"
 fresh
 run note p3 note "hello"
 NOW=10:00 run note ecfx-1 done "ok"
@@ -128,6 +132,8 @@ assert_eq "## ecfx-1
 - 10:00 done: ok
 - mr: dashboard!1 https://x/1" "$(run show ECFX-1)" "show KEY prints the one section"
 run show ecfx-404 >/dev/null; assert_eq "1" "$?" "show of a missing section exits 1"
+assert_contains "$(errs)" "day-agent: no section for ecfx-404" "and says which section is missing"
+assert_eq "" "$(run show ecfx-404 2>/dev/null)" "and prints nothing on stdout"
 assert_eq "p3	backend!2	https://x/2
 ecfx-1	dashboard!1	https://x/1" "$(run mrs)" "mrs prints key, repo!iid and url separated by tabs"
 fresh
