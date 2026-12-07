@@ -122,15 +122,16 @@ anything you couldn't do.
 ## Wait
 
 Once every MR in the round is replied to, held or skipped, start the next wait with
-`bg_start` and end your turn:
+`bg_start` and end your turn. Use the wait mode in the command that started this session:
+with `--slots "..."`, use those exact times; otherwise use `--every <interval>`.
 
 ```bash
-~/.local/bin/mr-watch wait --every <interval>
+~/.local/bin/mr-watch wait --slots "18:00,19:00,20:00,21:00,22:00,23:00,02:00,05:00,08:00"
 ```
 
-It sleeps first, checks, and exits only when there's something new, so waiting costs
-nothing. Pi wakes you when it exits. Its output is the same summary as `check`: go
-to "Each round". Never have two waits running.
+It sleeps until the next slot (or the interval) first, checks, and exits only when
+there's something new, so waiting costs nothing. Pi wakes you when it exits. Its output
+is the same summary as `check`: go to "Each round". Never have two waits running.
 
 After each round, give me a status line of one or two lines per MR: what was fixed and
 pushed, what was posted or held, and the next check time. If the conversation is

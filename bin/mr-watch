@@ -2,9 +2,12 @@
 # Watch my open MRs for new human review notes; driven by /watch-mrs.
 #
 #   mr-watch check [--since ISO]   one pass; exit 0 new notes, 1 none, 2 GitLab down
-#   mr-watch wait [--every SECS]   sleep, check, repeat until something is new
-#                                  (default 3600s; sleeps first, so a round left
-#                                  unacked on purpose doesn't fire at once)
+#   mr-watch wait [--every SECS | --slots HH:MM,...]
+#                                  sleep, check, repeat until something is new
+#                                  (default 3600s; --slots sleeps to the next
+#                                  time of day in the list instead; sleeps first,
+#                                  so a round left unacked on purpose doesn't fire
+#                                  at once)
 #   mr-watch reply <round>         post the round's reply, then ack it
 #   mr-watch ack <round>           mark the round's notes handled, post nothing
 #   mr-watch held                  rounds with a reply written but not posted
@@ -54,6 +57,24 @@ glab_retry() {
   printf '%s\n' "$out"
 }
 iso() { date -u -r "$1" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -d "@$1" +%Y-%m-%dT%H:%M:%SZ; }
+slot_epoch() { # HH:MM -> epoch today
+  local t today
+  today=$(date +%Y-%m-%d)
+  t=$(date -j -f '%Y-%m-%d %H:%M' "$today $1" +%s 2>/dev/null) ||
+    t=$(date -d "$today $1" +%s 2>/dev/null) || return 1
+  echo "$t"
+}
+next_slot() { # HH:MM,... -> seconds until its next time of day
+  local now s t best=
+  now=$(date +%s)
+  for s in ${1//,/ }; do
+    t=$(slot_epoch "$s") || return 1
+    [ "$t" -gt "$now" ] || t=$((t + 86400))
+    if [ -z "$best" ] || [ "$t" -lt "$best" ]; then best=$t; fi
+  done
+  [ -n "$best" ] || return 1
+  echo $((best - now))
+}
 ignore_re() {
   local re="$BOT_RE" u
   for u in ${MR_WATCH_IGNORE:-}; do re="$re|^$u\$"; done
@@ -192,10 +213,21 @@ held() {
 case "${1:-}" in
   check) shift; check "$@" ;;
   wait)
-    shift; every=3600
-    [ "${1:-}" = --every ] && [ -n "${2:-}" ] && every="$2"
+    shift; every=3600 slots=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --every) [ -n "${2:-}" ] || { echo "mr-watch: --every needs seconds" >&2; exit 1; }; every="$2"; shift 2 ;;
+        --slots) [ -n "${2:-}" ] || { echo "mr-watch: --slots needs HH:MM,..." >&2; exit 1; }; slots="$2"; shift 2 ;;
+        *) echo "mr-watch: unknown wait option $1" >&2; exit 1 ;;
+      esac
+    done
     while :; do
-      sleep "$every"
+      if [ -n "$slots" ]; then
+        s=$(next_slot "$slots") || { echo "mr-watch: bad --slots $slots" >&2; exit 1; }
+        sleep "$s"
+      else
+        sleep "$every"
+      fi
       rc=0; check || rc=$?
       [ "$rc" -eq 0 ] && exit 0
       [ "$rc" -eq 2 ] && echo "mr-watch: GitLab unavailable at $(date +%H:%M), retrying" >&2

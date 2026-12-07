@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# laptop-watch: the review Mac answers MR reviews in the evening, from /end-day until 23:00.
+# laptop-watch: the review Mac answers MR reviews in the evening, from /end-day until the stop time.
 #
 # On the Mac:
-#   laptop-watch start [--until HH:MM] [--every SECS] [--rehearse]
+#   laptop-watch start [--until HH:MM] [--every SECS] [--next-day] [--slots HH:MM,...] [--rehearse]
 #       copy this script to the laptop, update it there (dotfiles main, repos-sync,
 #       team-plugins-sync), check it can work, then start /watch-mrs in pi inside the
 #       laptop's tmux session "laptop-watch" (qwen4-max; subagents on deepseek-v4.1-flash,
 #       qwen3.8-flash, qwen3.8-max). It stops itself at --until (default 23:00) once the
 #       round in flight is done, 45 minutes later at most. --every is the check
-#       interval (default 1800). --rehearse runs a harmless check-everything prompt
-#       instead of /watch-mrs, waits for its result and stops: it posts and pushes nothing.
+#       interval (default 1800); --slots "18:00,19:00,..." sleeps to the next of those
+#       times instead, so checks land on the clock. --next-day makes --until the next
+#       occurrence (09:00 started in the evening is tomorrow morning). --rehearse runs a
+#       harmless check-everything prompt instead of /watch-mrs, waits for its result and
+#       stops: it posts and pushes nothing.
 #   laptop-watch finish [--no-sync]
 #       end the watch now (waiting up to 10 minutes for the round in flight), print
 #       what it did (each round: replied, held, acked or not handled, with the reply's
@@ -55,7 +58,7 @@ GRACE_MIN="${LAPTOP_WATCH_GRACE_MIN:-45}"
 REMOTE_PATH='.local/state/laptop-watch/laptop-watch'
 
 die() { echo "laptop-watch: $*" >&2; exit 1; }
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,38p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 
 # ---------------------------------------------------------------- Mac side
 
@@ -110,7 +113,8 @@ mac_start() {
   local args=() rehearse=0
   while [ $# -gt 0 ]; do
     case "$1" in
-      --until|--every) [ -n "${2:-}" ] || usage; args+=("$1" "$2"); shift 2 ;;
+      --until|--every|--slots) [ -n "${2:-}" ] || usage; args+=("$1" "$2"); shift 2 ;;
+      --next-day) args+=("$1"); shift ;;
       --rehearse) args+=("$1"); rehearse=1; shift ;;
       *) usage ;;
     esac
@@ -256,11 +260,13 @@ EOF
 }
 
 laptop_start() {
-  local until=23:00 every=1800 rehearse=0
+  local until=23:00 every=1800 slots= next_day=0 rehearse=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --until) until="$2"; shift 2 ;;
       --every) every="$2"; shift 2 ;;
+      --slots) slots="$2"; shift 2 ;;
+      --next-day) next_day=1; shift ;;
       --rehearse) rehearse=1; shift ;;
       *) usage ;;
     esac
@@ -273,12 +279,13 @@ laptop_start() {
   fi
   local now end
   now=$(date +%s); end=$(epoch_at "$until") || die "bad --until $until"
+  [ "$next_day" = 0 ] || [ "$end" -gt "$now" ] || end=$((end + 86400))
   [ "$rehearse" = 1 ] || [ "$now" -lt "$end" ] || die "it is past $until; not started (pass --until HH:MM to run later)"
   laptop_update
   laptop_preflight
   printf '%s\n' "$skip" | sed '/^$/d' > "$MRW_STATE/skip"
   rm -f "$STATE/stop-request" "$STATE/stopped" "$STATE/rehearsal.txt"
-  date +%Y-%m-%dT%H:%M:%S > "$STATE/started"; echo "$until" > "$STATE/until"
+  date +%Y-%m-%dT%H:%M:%S > "$STATE/started"; echo "$until" > "$STATE/until"; echo "$end" > "$STATE/end"
   touch "$STATE/started"
   local prompt tpl=()
   if [ "$rehearse" = 1 ]; then
@@ -286,13 +293,14 @@ laptop_start() {
     tpl=(--prompt-template "$STATE/laptop-watch-rehearsal.md"); prompt="/laptop-watch-rehearsal"
   else
     prompt="/watch-mrs $every"
+    [ -z "$slots" ] || prompt="$prompt --slots $slots"
   fi
   unattended_text > "$STATE/unattended.md"
   local cmd
   cmd="pi --no-mcp --append-system-prompt $STATE/unattended.md --model $MAIN_MODEL --models $SUB_MODELS --session-dir $STATE/sessions --name laptop-watch-$(date +%F) ${tpl[*]} \"$prompt\""
   tmux new-session -d -s "$SESSION" -n pi -c "$HOME" "zsh -ic '$cmd'" || die "tmux could not start the session"
   [ "$rehearse" = 1 ] || tmux new-window -d -t "$SESSION" -n stopper "bash '$HOME/$REMOTE_PATH' laptop-stopper"
-  echo "started $([ "$rehearse" = 1 ] && echo rehearsal || echo "/watch-mrs every ${every}s") on ${MAIN_MODEL##*/} (subagents: $(echo "$SUB_MODELS" | sed 's/qwen-token-plan\///g; s/,/, /g'))$([ "$rehearse" = 1 ] || echo ", until $until")"
+  echo "started $([ "$rehearse" = 1 ] && echo rehearsal || { [ -z "$slots" ] && echo "/watch-mrs every ${every}s" || echo "/watch-mrs at $slots"; }) on ${MAIN_MODEL##*/} (subagents: $(echo "$SUB_MODELS" | sed 's/qwen-token-plan\///g; s/,/, /g'))$([ "$rehearse" = 1 ] || echo ", until $until")"
   [ -s "$MRW_STATE/skip" ] && echo "skip list: $(paste -sd ';' "$MRW_STATE/skip")"
   if [ "$rehearse" = 1 ]; then laptop_await_rehearsal; else laptop_await_first_check; fi
 }
@@ -333,7 +341,7 @@ laptop_await_rehearsal() {
 laptop_stopper() {
   lpath
   local end due
-  end=$(epoch_at "$(cat "$STATE/until")") || exit 1
+  end=$(cat "$STATE/end" 2>/dev/null) || end=$(epoch_at "$(cat "$STATE/until")") || exit 1
   while :; do
     due=$end
     [ -f "$STATE/stop-request" ] && due=$(mtime "$STATE/stop-request")

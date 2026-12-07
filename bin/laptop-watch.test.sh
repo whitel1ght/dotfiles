@@ -84,6 +84,10 @@ assert_contains "$(tail -1 "$SANDBOX/ssh.log")" 'm1|export PATH=' "on the LAN it
 assert_contains "$(tail -1 "$SANDBOX/ssh.log")" "laptop-start --until 22:30 --every 900" "passing --until and --every"
 
 : > "$SANDBOX/ssh.log"
+mac start --until 09:00 --next-day --slots 18:00,19:00 >/dev/null
+assert_contains "$(tail -1 "$SANDBOX/ssh.log")" "laptop-start --until 09:00 --next-day --slots 18:00,19:00" "passing --next-day and --slots"
+
+: > "$SANDBOX/ssh.log"
 mac start --rehearse >/dev/null
 assert_eq "" "$(cat "$SANDBOX/skip.sent")" "a rehearsal sends no skip list"
 
@@ -144,6 +148,11 @@ cp "$CMD" "$H/.local/state/laptop-watch.sh" 2>/dev/null || true
 
 lap() { ( HOME="$H" PATH="$STUBS:$PATH" LAPTOP_WATCH_DOTFILES="$SANDBOX/dot" \
   LAPTOP_WATCH_VERIFY_TRIES=2 LAPTOP_WATCH_VERIFY_SLEEP=0 LAPTOP_WATCH_STOPPER_SLEEP=0 "$CMD" "$@" ) 2>&1; }
+
+out=$(printf 'grp/api feat/ahead\n' | lap laptop-start --until 09:00 --next-day --every 3600 --slots "18:00,19:00")
+assert_contains "$out" "started /watch-mrs at 18:00,19:00 on qwen4-max" "it starts the watch at the slots"
+assert_contains "$(head -1 "$SANDBOX/tmux.log")" '"/watch-mrs 3600 --slots 18:00,19:00"' "with the slots passed to the wait"
+rm -f "$SANDBOX/tmux-up"; : > "$SANDBOX/tmux.log"
 
 out=$(printf 'grp/api feat/ahead\n' | lap laptop-start --until 23:59 --every 1800)
 assert_contains "$out" "update: dotfiles main at" "start pulls the main dotfiles"

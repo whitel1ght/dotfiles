@@ -291,20 +291,21 @@ run commits it, and tomorrow's /start-day reports what landed or why it failed.
 
 ## Start the laptop watch
 
-After the coach's land. The ThinkPad answers review notes on my MRs this evening, until 23:00,
-with no one watching and nothing sent to me. Start it:
+After the coach's land. The review Mac answers review notes on my MRs tonight, with no one
+watching and nothing sent to me. Start it:
 
 ```bash
-~/.local/bin/laptop-watch start
+~/.local/bin/laptop-watch start --every 3600 --until 09:00 --next-day \
+  --slots "18:00,19:00,20:00,21:00,22:00,23:00,02:00,05:00,08:00"
 ```
 
 It brings the laptop's code up to date, checks GitLab and the models, and starts `/watch-mrs`
-every 30 minutes in pi on the laptop. It refuses after 23:00 and when the laptop is unreachable; say
-so in one line and go on. Put its lines under a **Laptop watch** line in the closing message to me,
-never in the diary report. A `skipped tonight` line names an MR whose branch has unpushed or
-uncommitted work on this Mac: the laptop leaves it alone, and I can push it and run the start
-again. To end the watch early and bring its results here, I run `laptop-watch finish`;
-otherwise tomorrow's /start-day does it.
+at those times: hourly from 18:00, then 02:00, 05:00 and 08:00, stopping at 09:00. It refuses
+when the laptop is unreachable; say so in one line and go on. Put its lines under a **Laptop
+watch** line in the closing message to me, never in the diary report. A `skipped tonight` line
+names an MR whose branch has unpushed or uncommitted work on this Mac: the laptop leaves it
+alone, and I can push it and run the start again. To end the watch early and bring its
+results here, I run `laptop-watch finish`; otherwise tomorrow's /start-day does it.
 
 ## Offer reviews
 

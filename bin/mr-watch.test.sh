@@ -226,6 +226,34 @@ rm -f "$FIX/sleeps"
 assert_eq 3 "$(cat "$FIX/sleeps")" "wait slept three times, so polled twice"
 assert_eq 1 "$(wc -l < "$FIX/friction.log" | tr -d ' ')" "wait records one friction line over two down polls"
 [ -e "$FRICTION_DIR/gitlab-down" ]; assert_eq 0 "$?" "wait keeps the outage marker between down polls"
+
+echo "mr-watch — wait can land on wall-clock slots"
+mkdir -p "$SANDBOX/slotstubs"
+REAL_DATE=$(command -v date)
+NOW_S=$(date -j -f '%Y-%m-%d %H:%M' '2026-12-07 22:30' +%s 2>/dev/null || date -d '2026-12-07 22:30' +%s)
+SLOT_S=$(date -j -f '%Y-%m-%d %H:%M' '2026-12-07 23:00' +%s 2>/dev/null || date -d '2026-12-07 23:00' +%s)
+cat > "$SANDBOX/slotstubs/date" <<STUB
+#!/bin/bash
+case "\$*" in
+  "+%s") echo "$NOW_S" ;;
+  "+%Y-%m-%d") echo 2026-12-07 ;;
+  "-j -f %Y-%m-%d %H:%M 2026-12-07 23:00 +%s") echo "$SLOT_S" ;;
+  "-d 2026-12-07 23:00 +%s") echo "$SLOT_S" ;;
+  *) exec "$REAL_DATE" "\$@" ;;
+esac
+STUB
+cat > "$SANDBOX/slotstubs/sleep" <<'STUB'
+#!/bin/bash
+echo "$1" > "$FIX/slept"; kill -TERM "$PPID"; exit 0
+STUB
+chmod +x "$SANDBOX/slotstubs/date" "$SANDBOX/slotstubs/sleep"
+rm -f "$FIX/slept"
+STATE="$SANDBOX/state-slots"
+{ PATH="$SANDBOX/slotstubs:$PATH" run wait --slots 23:00,05:00 >/dev/null; } 2>/dev/null
+assert_eq 1800 "$(cat "$FIX/slept")" "wait --slots sleeps to the next slot"
+out=$(PATH="$SANDBOX/slotstubs:$PATH" run wait --slots 99:99 2>&1); rc=$?
+assert_eq 1 "$rc" "a bad slot refuses"
+assert_contains "$out" "bad --slots 99:99" "and says which"
 echo "mr-watch — one dropped call is retried, not an outage"
 OLD_STATE_FLAKY="$STATE"
 for what in "api user" "merge_requests?scope" "merge_requests/10/approvals" "merge_requests/10/discussions"; do
