@@ -159,6 +159,12 @@ if [ -f "$DOTFILES_DIR/bin/plink" ]; then
     DOTFILES_DIR="$DOTFILES_DIR" bash "$DOTFILES_DIR/bin/plink"
 fi
 
+# pi-lens config (hides its diagnostics widget; the model still gets the findings).
+# ~/.pi-lens also holds its logs and caches, so only this file is linked.
+if [ -f "$DOTFILES_DIR/pi-lens/config.json" ]; then
+    create_symlink "$DOTFILES_DIR/pi-lens/config.json" "$HOME/.pi-lens/config.json"
+fi
+
 # Superfile configuration
 # Config and runtime state (logs, pinned.json, bundled themes) share one
 # directory, so link the two config files rather than the directory itself.
