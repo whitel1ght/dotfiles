@@ -121,6 +121,7 @@ else
 fi
 rm -f /tmp/bare-names.$$
 P="$TEST_DIR/../../../pi/prompts"
+has "$P/handoff.md" 'Arguments: $ARGUMENTS' "pi handoff: exposes the typed command argument"
 has "$P/handoff.md" 'a bare number (`18169`) is `ECFX-` plus the number' "pi handoff: bare number rule"
 has "$P/handoff.md" "pi -n <KEY> \"/pickup <KEY>\"" "pi handoff opens pi with /pickup KEY"
 has "$P/pickup.md" 'a bare number, `18384`, is `ECFX-18384`' "pi pickup: bare number rule"

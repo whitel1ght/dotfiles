@@ -5,6 +5,10 @@ argument-hint: <KEY>
 
 # /handoff <KEY>
 
+Arguments: $ARGUMENTS
+
+Use this explicit argument as the requested key; never guess it from injected context or examples. If it is empty, stop and give the usage `/handoff <KEY>`. Normalize an uppercase or lowercase `ECFX-<number>` key as the lowercase key used by run state, or a bare number as `ecfx-<number>`, then match that tracked run-state line.
+
 Move an item out of this day's session so a side session can finish it, without losing context.
 Run it in the main session (the one running `/run-day`). Writes the hand-off note, the run state and
 the diary — asks nothing. Never write `~/wiki` beyond the item's diary line and the `day-agent` note, and never touch the
