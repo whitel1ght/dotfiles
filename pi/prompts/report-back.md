@@ -54,8 +54,9 @@ FILE="$(~/.local/bin/day-note --kind <kind> --project <project> --repo <repo> --
    worth keeping goes into the summary. If `day-note` fails, show its message and stop.
    `$FILE` is the path `day-note` printed — never go looking for the newest file in the inbox.
 
-6. There is no session messaging in pi: the inbox file **is** the record, and `/run-day` reads it on
-   its next inbox pass. Do not try to notify the day session.
+6. There is no session messaging in pi: the inbox file **is** the record. The day session reads it on its own
+   within 30 s (its pi watcher, or the Claude mod's inbox listing), so do not try to notify it and never
+   say it is not running: this session cannot see which harness drives the day.
 
 Finish with one line: the kind, the key, the file name (`basename "$FILE"`) — and for `handback`, that the day session
 will re-queue the item.
