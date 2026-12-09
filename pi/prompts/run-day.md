@@ -161,7 +161,8 @@ planned pause in the day:
 - `wait` = blocked on others.
 
 Every open item from triage gets a run-state line, `me` and `wait` included, a line with no ticket
-key keyed by its `<!-- pN -->`.
+key keyed by its `<!-- pN -->`, and the lines are written in the diary plan's order, top to bottom:
+the run state's line order **is** the dispatch queue (step 2).
 
 Record the priorities the user named (in the opening message or later) as the run state's
 `priority:` header (step 2): their keys, comma-separated. While any of them is open, the priority
@@ -197,8 +198,22 @@ updates the line.
 At most `max_agents` agents at once, ticket, review, review-round and fix agents included (pi's
 background dock shows them; `max_agents` is the run state's header and every dispatch path reads
 it). While the priority lock holds (step 11), dispatch only work on the priority items.
-Take the `auto` items in plan order; skip any whose run state says
-`owner=external:<KEY>`. Queue the rest in plan order and start the next as one finishes.
+
+**One queue, ordered by the plan.** Walk the plan block from its first item to its last — `Merge`,
+`First`, `Today`, `If time`, whatever sections it has — and dispatch each open item where it stands,
+by its class: `auto` below, `review` at its own place, `steps` and `me` skipped here. A section
+boundary means nothing to the queue: an `If time` review never overtakes a `Today` auto item, and a
+`review` line does not form a lane of its own. Skip any item whose run state says
+`owner=external:<KEY>`; start the next as one finishes.
+
+**The plan can change at any moment.** Re-read the plan block before every dispatch decision and on
+every wake, not just at triage: the user edits, adds, reorders and ticks lines all day. A line added
+or moved above running work goes next; a line moved down waits its turn; nothing already running is
+stopped or restarted. When a change reorders the queue, write the new order into the run state
+(lines in plan order, step 1) and say in one line what moved. A plan line with no run-state line
+also arrives as a plan wake (section 10); a reorder sends no wake of its own, so the re-read is what
+catches it.
+
 For each `auto` item:
 
 1. `wt add <repo> <KEY> <branch>` with the branch from `glab mr view` when the item already has an
@@ -237,7 +252,7 @@ For each `auto` item:
 7. End the turn. A `[pi-sub]` wake-up starts the next one when the agent finishes, fails, is
    stopped, or goes quiet for 10 minutes — never wait, sleep or poll for it.
 
-Review items, in plan order under the same cap of `max_agents`: first `review-gate <project path> <iid>`; exit 1
+A review item, at its own place in that plan order and under the same cap of `max_agents`: first `review-gate <project path> <iid>`; exit 1
 (already approved by us, D-011): re-class the item `me` with `already approved`, dispatch nothing; exit 3
 (unknown): leave it queued. Exit 0: read `source_branch`, `sha`, `title` and
 `author.username` from `glab api "projects/<urlencoded path>/merge_requests/<iid>"`;
