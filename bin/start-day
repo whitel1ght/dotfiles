@@ -39,9 +39,9 @@
 #   team plugins  `team-plugins-sync` ($START_DAY_TEAM_PLUGINS_SYNC overrides
 #                 it), right after repos-sync in the same background job:
 #                 team Claude plugins updated to the clone, pi's skills by plink
-#   laptop watch  `laptop-watch finish --no-sync` then `laptop-watch unseen`
-#                 ($START_DAY_LAPTOP_WATCH overrides it), before repos-sync starts:
-#                 what the ThinkPad's evening /watch-mrs replied, held or skipped
+#   laptop watch  `laptop-watch status` ($START_DAY_LAPTOP_WATCH overrides it):
+#                 what the ThinkPad's evening /watch-mrs replied, held or skipped.
+#                 Read-only and fast; a watch that ran ends itself at its --until time
 # Slack and the calendar come through claude.ai connectors, which the command
 # reads itself; there's no script access to either.
 set -euo pipefail
@@ -63,13 +63,13 @@ JQ_UTC='def utc: if test("Z$") or test("\\+00:?00$") then sub("\\.[0-9]+"; "") |
 epoch_of() { date -j -u -f %Y-%m-%dT%H:%M:%SZ "$1" +%s 2>/dev/null || date -u -d "$1" +%s; }
 section() { printf '\n## %s\n\n' "$1"; }
 
-# Before repos-sync: finishing waits for a round still in flight, and repos-sync must see
-# what that round pushed.
+# Read-only: status answers over ssh in under a second and lists the last watch's rounds,
+# or says no watch has run. A watch that ran ends itself at its --until time, so nothing
+# here may wait for it (finish stops the watch and can block ten minutes on a round).
 collect_laptop_watch() {
   local lw="${START_DAY_LAPTOP_WATCH:-$HERE/laptop-watch}"
   section "Laptop watch (last evening)"
-  "$lw" finish --no-sync >/dev/null 2>&1 || echo "laptop-watch finish failed (laptop away?); reports saved earlier follow"
-  "$lw" unseen 2>&1 || echo "laptop-watch unseen failed"
+  "$lw" status 2>&1 || echo "laptop not reachable; no watch status"
 }
 
 collect_carryover() {

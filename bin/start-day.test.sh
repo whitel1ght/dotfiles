@@ -31,8 +31,8 @@ export START_DAY_REPOS_SYNC="$STUBS/repos-sync"
 printf '#!/bin/bash\necho "- backend: 1.0.5 → 1.0.7"\necho "team plugins: 1 updated, 0 failed; pi skills regenerated; new sessions load them"\n' >"$STUBS/team-plugins-sync"
 chmod +x "$STUBS/team-plugins-sync"
 export START_DAY_TEAM_PLUGINS_SYNC="$STUBS/team-plugins-sync"
-# Nor the real laptop-watch: it would ssh to the ThinkPad and stop its watch.
-printf '#!/bin/bash\necho "$*" >>"%s/laptop-watch.log"\n[ "$1" = unseen ] || exit "${LAPTOP_FAIL:-0}"\necho "Laptop watch 2026-09-24T16:05:00–2026-09-24T23:01:00"\necho "- grp/api!3 replied (round r)"\n' "$SANDBOX" >"$STUBS/laptop-watch"
+# Nor the real laptop-watch: it would ssh to the ThinkPad and report its watch.
+printf '#!/bin/bash\necho "$*" >>"%s/laptop-watch.log"\n[ -z "${LAPTOP_FAIL:-}" ] || { echo "the laptop did not answer over thinkpad"; exit 1; }\necho "not running; last watch 2026-09-24T16:05:00–2026-09-24T23:01:00"\necho "- grp/api!3 replied (round r)"\n' "$SANDBOX" >"$STUBS/laptop-watch"
 chmod +x "$STUBS/laptop-watch"
 export START_DAY_LAPTOP_WATCH="$STUBS/laptop-watch"
 # A dummy, older diary entry: collect_carryover pipes ls through grep, and an
@@ -357,13 +357,12 @@ assert_contains "$out" "## Team plugins" "and both sections still print"
 echo "start-day — laptop watch"
 rm -f "$SANDBOX/laptop-watch.log"
 out=$(run collect --since 2026-09-20T00:00:00Z)
-assert_eq "finish --no-sync
-unseen" "$(cat "$SANDBOX/laptop-watch.log")" "it finishes the laptop watch without its own repos-sync, then prints the unseen reports"
+assert_eq "status" "$(cat "$SANDBOX/laptop-watch.log")" "it reads the watch status; it never finishes or stops the watch"
 assert_contains "$out" "## Laptop watch (last evening)
 " "under its own section"
 assert_contains "$out" "- grp/api!3 replied (round r)" "with the report"
 out=$(LAPTOP_FAIL=1 run collect --since 2026-09-20T00:00:00Z)
-assert_contains "$out" "laptop-watch finish failed (laptop away?); reports saved earlier follow" "an unreachable laptop is a note, not a stop"
+assert_contains "$out" "laptop not reachable; no watch status" "an unreachable laptop is a note, not a stop"
 assert_contains "$out" "## Jira" "and the digest goes on"
 
 todos() { awk '/^## GitLab to-dos/{f=1;next} /^## /{if(f)exit} f' <<<"$1" | sed '/./,$!d'; }
