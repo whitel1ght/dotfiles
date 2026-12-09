@@ -52,7 +52,7 @@ with `searchTools` / `describeNamespace("mcp__slack")` and use only those, all r
 The server can also send messages, react and edit canvases; never call those. Find my
 user ID from what the server's tool descriptions or profile tools tell you. Turn the
 window start into Unix seconds for `after` (`date -j -u -f %Y-%m-%dT%H:%M:%SZ <since> +%s`).
-Two searches:
+Three searches:
 
 1. DMs and group DMs (1:1 chats and the small group chats I am in). One search with
    query `-in:<@USDTCL35J> -from:<@USDTCL35J> -in:<@U073BCYADGU> -from:<@U073BCYADGU>`,
@@ -69,8 +69,12 @@ Two searches:
    in it. If the search fails, list my DMs and group DMs (types `im,mpim`) and read each
    human one's history from the window start; say in the closing message that the
    search failed.
-2. Mentions in channels: keyword `<@MY_USER_ID>`, `after` the same, sorted by timestamp,
-   following the cursor the same way. Skip results already seen in search 1.
+2. Mentions of me in the two channels I read all of, one search each: keyword
+   `<@MY_USER_ID>` with `in:development-internal` (`C0694PT83J6`), then the same with
+   `in:omni-engineers` (`C06BX59HFQU`), `after` the same, sorted by timestamp, following
+   the cursor the same way, the same detailed format. Search no other channel: scanning
+   every channel returned thousands of lines and cost a retry on 2026-12-09. Skip
+   results already seen in search 1.
 
 For each person's request, open the thread when the search result is cut short. Note
 who, what they need, and whether I already replied. Never post, react,
