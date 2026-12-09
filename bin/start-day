@@ -142,8 +142,8 @@ collect_my_mrs() {
         ([.[] | select(.author.username == $me and (.system | not)) | .created_at] | max // "") as $mine
         | map(select(.created_at > $since and .author.username != $me))
         | (map(select(.system and (.body | test("approved this merge request")))) | map("    approved by @\(.author.username)")[]),
-          (map(select(.system | not)) | reverse | .[]
-            | "    @\(.author.username) (\(if .created_at > $mine then "awaiting my reply" else "I replied since" end)\(if .resolvable and (.resolved | not) then ", unresolved thread" else "" end)): \(.body | gsub("\\s+"; " ") | .[0:220])")' <<<"$notes"
+          (map(select(.system | not)) | reverse | .[] as $n
+            | "    @\($n.author.username) (\(if $n.created_at > $mine then "awaiting my reply" else "I replied since" end)\(if $n.resolvable and ($n.resolved | not) then ", unresolved thread" else "" end)): \($n.body | gsub("\\s+"; " ") | .[0:(if $n.created_at > $mine then 900 else 220 end)])")' <<<"$notes"
     done
   echo
   echo "Merged since then:"
@@ -520,12 +520,30 @@ case "${1:-}" in
     mkdir -p "$STATE_DIR"; iso "$now" > "$STATE_DIR/pending"
     printf '# Since %s (%s local)\n' "$SINCE" "$(date -r "$(epoch_of "$SINCE")" '+%a %H:%M' 2>/dev/null || echo ?)"
     collect_laptop_watch
-    repos_out="$(mktemp)"; plugins_out="$(mktemp)"
+    repos_out="$(mktemp)"; plugins_out="$(mktemp)"; clean_out="$(mktemp)"
+    # Pruning worktrees only touches worktree dirs, so it runs alongside the rest:
+    # in front it costs ~90s nobody can use.
+    ( "${START_DAY_CLEAN_WORKTREES:-$HERE/clean-worktrees}" >"$clean_out" 2>&1 ) </dev/null & clean_pid=$!
     # team plugins after repos-sync, so they update from the clone it just fast-forwarded
     ( "${START_DAY_REPOS_SYNC:-$HERE/repos-sync}" >"$repos_out" 2>&1
       "${START_DAY_TEAM_PLUGINS_SYNC:-$HERE/team-plugins-sync}" >"$plugins_out" 2>&1 ) </dev/null & repos_pid=$!
-    collect_carryover; collect_still_open; collect_my_mrs; collect_my_drafts; collect_ready_to_merge; collect_review_queue; collect_gitlab_todos; collect_jira; collect_jira_mentions; collect_qa_candidates
-    wait "$repos_pid" || true
+    # These three set globals and stay in the parent and in order: my_mrs holds the
+    # MR list and username the drafts, ready-to-merge and todos sections read.
+    seq_out="$(mktemp -d)"
+    collect_carryover >"$seq_out/01" 2>&1
+    collect_still_open >"$seq_out/02" 2>&1
+    collect_my_mrs >"$seq_out/03" 2>&1
+    # Three lanes in output order: todos reads the triage review_queue writes, and
+    # both mentions and QA read the credentials and accountId Jira sets.
+    ( collect_my_drafts >"$seq_out/04" 2>&1; collect_ready_to_merge >"$seq_out/05" 2>&1 ) </dev/null &
+    ( collect_review_queue >"$seq_out/06" 2>&1; collect_gitlab_todos >"$seq_out/07" 2>&1 ) </dev/null &
+    ( collect_jira >"$seq_out/08" 2>&1; collect_jira_mentions >"$seq_out/09" 2>&1
+      collect_qa_candidates >"$seq_out/10" 2>&1 ) </dev/null &
+    wait || true
+    cat "$seq_out"/*; rm -rf "$seq_out"
+    section "Worktrees (pruned)"
+    if [ -s "$clean_out" ]; then cat "$clean_out"; else echo "(clean-worktrees printed nothing)"; fi
+    rm -f "$clean_out"
     section "Repos (fetched from GitLab)"
     if [ -s "$repos_out" ]; then cat "$repos_out"; else echo "(repos-sync printed nothing)"; fi
     section "Team plugins"

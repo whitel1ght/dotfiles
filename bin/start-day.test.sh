@@ -35,6 +35,10 @@ export START_DAY_TEAM_PLUGINS_SYNC="$STUBS/team-plugins-sync"
 printf '#!/bin/bash\necho "$*" >>"%s/laptop-watch.log"\n[ -z "${LAPTOP_FAIL:-}" ] || { echo "the laptop did not answer over thinkpad"; exit 1; }\necho "not running; last watch 2026-09-24T16:05:00–2026-09-24T23:01:00"\necho "- grp/api!3 replied (round r)"\n' "$SANDBOX" >"$STUBS/laptop-watch"
 chmod +x "$STUBS/laptop-watch"
 export START_DAY_LAPTOP_WATCH="$STUBS/laptop-watch"
+# Nor the real clean-worktrees: it would delete worktrees in ~/projects.
+printf '#!/bin/bash\necho "$*" >>"%s/clean-worktrees.log"\necho "2 worktrees removed, 1 kept (uncommitted changes), 0 failed"\n' "$SANDBOX" >"$STUBS/clean-worktrees"
+chmod +x "$STUBS/clean-worktrees"
+export START_DAY_CLEAN_WORKTREES="$STUBS/clean-worktrees"
 # A dummy, older diary entry: collect_carryover pipes ls through grep, and an
 # empty DIARY_DIR (grep matches nothing) trips set -o pipefail and aborts the
 # whole run. Real usage never hits this since ~/wiki/diary is never empty.
@@ -49,6 +53,9 @@ case "$*" in
     "api user") echo '{"username":"me"}' ;;
     *todos*) cat "$FIX/todos.json" 2>/dev/null || echo '[]' ;;
     *merge_requests\?scope=created_by_me\&state=opened*) cat "$FIX/mrs.json" 2>/dev/null || echo '[]' ;;
+    *merge_requests/*/notes*)
+        id=$(echo "$*" | sed -E 's#.*merge_requests/([0-9]+)/notes.*#\1#')
+        cat "$FIX/notes-$id.json" 2>/dev/null || echo '[]' ;;
     *merge_requests/*/approvals)
         echo "$*" >> "$FIX/approvals.log"
         [ -n "${APPROVALS_FAIL:-}" ] && exit 1
@@ -645,6 +652,27 @@ err=$(printf '%s\n' '**First**' '- [/] ecfx-302 answer Bob' '**Today**' '- [-] e
 assert_lacks "$err" "still open" "a plan with every open item says nothing"
 assert_lacks "$(DIARY_DIR="$DIARY" "$TEST_DIR/plan-open" list)" "ecfx-300" "the user's [-] dismisses it"
 rm -rf "$DIARY/.agent" "$DIARY/$two.md" "$DIARY/$one.md" "$DIARY/$today.md"
+
+echo "start-day — worktrees: collect prunes them itself"
+reset
+out=$(run collect --since 2026-09-20T00:00:00Z)
+assert_contains "$out" "## Worktrees (pruned)" "collect has its own worktrees section"
+assert_contains "$out" "2 worktrees removed" "clean-worktrees' line is in it"
+
+if [ -s "$SANDBOX/clean-worktrees.log" ]; then PASS=$((PASS + 1)); else
+  FAIL=$((FAIL + 1)); echo "  FAIL: collect never ran clean-worktrees"; fi
+
+echo "start-day — review notes: a note owed a reply keeps its body"
+reset
+long=$(printf 'x%.0s' $(seq 1 300))
+cat > "$FIX/mrs.json" <<EOF
+[{"project_id":12,"iid":7,"references":{"full":"grp/app!7"},"title":"fix thing","source_branch":"ecfx-1","target_branch":"main","draft":false,"web_url":"https://x/7","updated_at":"2026-09-25T00:00:00Z"}]
+EOF
+echo '{"detailed_merge_status":"mergeable"}' > "$FIX/detail-7.json"
+printf '%s' "[{\"author\":{\"username\":\"levi\"},\"created_at\":\"2026-09-26T00:00:00Z\",\"system\":false,\"resolvable\":false,\"resolved\":false,\"body\":\"$long TAILMARK\"}]" > "$FIX/notes-7.json"
+out=$(run collect --since 2026-09-20T00:00:00Z)
+assert_contains "$out" "awaiting my reply" "the note is marked as owed"
+assert_contains "$out" "TAILMARK" "a note owed a reply keeps more than 220 characters"
 
 echo
 echo "passed: $PASS  failed: $FAIL"

@@ -7,17 +7,19 @@ Build my plan for today. Everything here only reads, except the two housekeeping
 saving the plan into my diary, and the coach step's own commands. Never send, reply to, react to or mark anything in
 Slack, GitLab, Jira or the calendar.
 
+Work the turn in one pass. Never run a compression or summarization step in the middle of it:
+a generated summary cost a minute on 2026-12-09 and told the plan nothing the digest had not.
+
 ## 1. Housekeeping
 
-Run these one after the other. Each applies its own safety rules; just report what it
-did in one line.
+Each script applies its own safety rules; just report what it did in one line.
 
 ```bash
 ~/.local/bin/sync-tickets
-~/.local/bin/clean-worktrees
 ```
 
-Run sync-tickets first, so the Jira statuses gathered next are already true.
+Run it first, so the Jira statuses gathered next are already true. Worktrees are pruned
+inside `collect`, alongside the rest.
 
 ## 2. Gather
 
@@ -37,7 +39,8 @@ claude-components QA skills), `## Laptop watch (last evening)` (what the ThinkPa
 evening `/watch-mrs` did, one line per round: `replied` needs nothing; a `HELD` or
 `SKIPPED` round's notes are still unanswered and also show under my open MRs, so plan
 them there, once, with "left by the laptop watch"; one line in the closing message says
-how many rounds it replied to), and last `## Repos`:
+how many rounds it replied to), `## Worktrees (pruned)` (what `clean-worktrees` removed,
+kept or failed: one line in the closing message), and last `## Repos`:
 `repos-sync` has fetched every GitLab repo in `~/projects` and fast-forwarded its default
 branch where that was safe, then `## Team plugins`: `team-plugins-sync` has updated the
 team's Claude plugins to that clone and regenerated pi's team skills (`plink`). Repos are
@@ -69,12 +72,13 @@ Three searches:
    in it. If the search fails, list my DMs and group DMs (types `im,mpim`) and read each
    human one's history from the window start; say in the closing message that the
    search failed.
-2. Mentions of me in the two channels I read all of, one search each: keyword
-   `<@MY_USER_ID>` with `in:development-internal` (`C0694PT83J6`), then the same with
-   `in:omni-engineers` (`C06BX59HFQU`), `after` the same, sorted by timestamp, following
-   the cursor the same way, the same detailed format. Search no other channel: scanning
-   every channel returned thousands of lines and cost a retry on 2026-12-09. Skip
-   results already seen in search 1.
+2. Every mention of me, in any channel I can see: keyword `<@MY_USER_ID>`, `after` the
+   same, sorted by timestamp, following the cursor the same way, the same detailed
+   format. Skip results already seen in search 1. This one is large: keep the result in
+   the script and print only what the plan needs, never the raw pages.
+3. The two channels I read in full, one history read each: `#development-internal`
+   (`C0694PT83J6`) and `#omni-engineers` (`C06BX59HFQU`), `oldest` the window start in
+   Unix seconds, paged to the end. Skip messages already seen in 1 or 2.
 
 For each person's request, open the thread when the search result is cut short. Note
 who, what they need, and whether I already replied. Never post, react,
