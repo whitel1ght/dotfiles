@@ -55,13 +55,16 @@ Currently it contains:
 Use `/scoped-models` to change the live session pool; edit `enabledModels` for the
 persistent selection.
 
-### OpenCode Go (removed)
+### OpenCode Go
 
-The `opencode-go` override is gone from `models.json` (2026-11-06). Its `apiKey` ran
-`bin/opencode-console-auth`, so an expired Console token, or no `opencode` at all, made
-every model refresh warn `Could not refresh opencode-go`. To bring it back, restore the
-block from git history, sign in with `opencode auth login opencode`, and avoid a stale
-`opencode-go` key in Pi's `auth.json`. The helper and its `~/.local/bin` link are still here.
+The `opencode-go` override is back in `models.json` (restored 2026-12-08): its `apiKey` runs
+`bin/opencode-console-auth`, which reads the Console token that `opencode` refreshes. An expired
+Console token, or no `opencode` at all, makes every model refresh warn `Could not refresh
+opencode-go`; to bring it back then, restore the block from git history and sign in with
+`opencode auth login opencode`, and avoid a stale `opencode-go` key in Pi's `auth.json`. The helper
+and its `~/.local/bin` link are still here. With the token valid, `pi auth check --provider
+opencode-go` is `ready`, and a live run through the provider reached the Go API — refused only
+because the OpenCode Go subscription has ended (renew at the console come-back URL).
 
 ### Local models and secrets
 
@@ -176,7 +179,8 @@ Local components:
 
 `settings.json` also declares packages for web search/access, todo lists,
 questions, browser artifacts, context display, memory, background tasks,
-Superpowers skills, Ponytail, pi-lens, and Billion Context. npm declarations are
+Superpowers skills, Ponytail, pi-lens, Billion Context, and `opencode-pi` (the
+OpenCode CLI's free models, no OpenCode login). npm declarations are
 unversioned. `pi list` shows configured packages; `pi config` controls discovered
 resources.
 
