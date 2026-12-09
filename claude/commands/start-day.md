@@ -102,6 +102,15 @@ those. List today's events with start time and title, merged in time order. Skip
 I declined and all-day events that aren't meetings. If one needs a sign-in, name it as
 not connected at the end, and carry on with the other.
 
+**MR notes.** When `## My open MRs` shows notes still owed a reply, start one read-only
+subagent per such MR in the background (the Agent tool, general-purpose, run in the
+background, one per MR, one line per note back: who wrote it, whether it asks something of
+me, and what). Then end your turn with one line saying the notes are running, and write
+the plan in the turn their results wake; do not run `collect` again there. Never write the
+plan first and revise it around the results later: on 2026-12-09 the three agents finished
+at 09:27:41 and were read at 09:32:23, and the plan was rewritten anyway. With no note
+owed, skip this and carry on in this turn.
+
 ## 3. Write the plan
 
 First run `~/.local/bin/day-agent init`. It creates today's agent file, the hidden place for

@@ -99,6 +99,16 @@ aren't meetings. If a calendar has no such tool or one needs a sign-in, write "O
 not connected" or "Google Calendar not connected" at the end of the plan, and carry on
 with the other.
 
+**MR notes.** When `## My open MRs` shows notes still owed a reply, start one read-only
+`researcher` subagent per such MR in the background (`subagent({ role: "researcher", model:
+<a model from the live <subagent_models> list that can read a diff>, label:
+"notes-<repo>-<iid>", max_minutes: 15, task: <that MR's notes and diff, one line per note:
+who wrote it, whether it asks something of me, and what> })`). Then end the turn with one
+line saying the notes are running, and write the plan in the turn their results wake; do
+not run `collect` again there. Never write the plan first and revise it around the results
+later: on 2026-12-09 the three agents finished at 09:27:41 and were read at 09:32:23, and
+the plan was rewritten anyway. With no note owed, skip this and carry on in this turn.
+
 ## 3. Write the plan
 
 First run `~/.local/bin/day-agent init`. It creates today's agent file, the hidden place for
