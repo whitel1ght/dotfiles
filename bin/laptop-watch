@@ -5,8 +5,8 @@
 #   laptop-watch start [--until HH:MM] [--every SECS] [--next-day] [--slots HH:MM,...] [--rehearse]
 #       copy this script to the laptop, update it there (dotfiles main, repos-sync,
 #       team-plugins-sync), check it can work, then start /watch-mrs in pi inside the
-#       laptop's tmux session "laptop-watch" (qwen4-max; subagents on deepseek-v4.1-flash,
-#       qwen3.8-flash, qwen3.8-max). It stops itself at --until (default 23:00) once the
+#       laptop's tmux session "laptop-watch" (qwen3.8-max; subagents on qwen3.8-flash,
+#       both on Qwen's night discount). It stops itself at --until (default 23:00) once the
 #       round in flight is done, 45 minutes later at most. --every is the check
 #       interval (default 1800); --slots "18:00,19:00,..." sleeps to the next of those
 #       times instead, so checks land on the clock. --next-day makes --until the next
@@ -52,8 +52,8 @@ MRW_STATE="${MR_WATCH_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/mr-watch}"
 PROJECTS_DIR="${PROJECTS_DIR:-$HOME/projects}"
 DOTFILES="${LAPTOP_WATCH_DOTFILES:-$HOME/projects/dotfiles}"
 SESSION=laptop-watch
-MAIN_MODEL=qwen-token-plan/qwen4-max
-SUB_MODELS=qwen-token-plan/deepseek-v4.1-flash,qwen-token-plan/qwen3.8-flash,qwen-token-plan/qwen3.8-max
+MAIN_MODEL=qwen-token-plan/qwen3.8-max
+SUB_MODELS=qwen-token-plan/qwen3.8-flash
 GRACE_MIN="${LAPTOP_WATCH_GRACE_MIN:-45}"
 REMOTE_PATH='.local/state/laptop-watch/laptop-watch'
 

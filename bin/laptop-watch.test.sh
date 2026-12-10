@@ -140,7 +140,7 @@ esac"
 stub pgrep "[ -e '$SANDBOX/waiting' ]"
 stub pkill "rm -f '$SANDBOX/waiting'"
 stub glab "[ ! -e '$SANDBOX/glab-down' ]"
-stub zsh "printf 'qwen-token-plan  qwen4-max  1M\nqwen-token-plan  qwen3.8-max  1M\nqwen-token-plan  qwen3.8-flash  1M\nqwen-token-plan  deepseek-v4.1-flash  1M\n'"
+stub zsh "printf 'qwen-token-plan  qwen4-max  1M\nqwen-token-plan  qwen3.8-max  1M\nqwen-token-plan  qwen3.8-flash  1M\n'"
 stub repos-sync "echo synced"
 stub team-plugins-sync "echo plugins"
 stub mr-watch "echo held-list"
@@ -150,7 +150,7 @@ lap() { ( HOME="$H" PATH="$STUBS:$PATH" LAPTOP_WATCH_DOTFILES="$SANDBOX/dot" \
   LAPTOP_WATCH_VERIFY_TRIES=2 LAPTOP_WATCH_VERIFY_SLEEP=0 LAPTOP_WATCH_STOPPER_SLEEP=0 "$CMD" "$@" ) 2>&1; }
 
 out=$(printf 'grp/api feat/ahead\n' | lap laptop-start --until 09:00 --next-day --every 3600 --slots "18:00,19:00")
-assert_contains "$out" "started /watch-mrs at 18:00,19:00 on qwen4-max" "it starts the watch at the slots"
+assert_contains "$out" "started /watch-mrs at 18:00,19:00 on qwen3.8-max" "it starts the watch at the slots"
 assert_contains "$(head -1 "$SANDBOX/tmux.log")" '"/watch-mrs 3600 --slots 18:00,19:00"' "with the slots passed to the wait"
 rm -f "$SANDBOX/tmux-up"; : > "$SANDBOX/tmux.log"
 
@@ -159,8 +159,8 @@ assert_contains "$out" "update: dotfiles main at" "start pulls the main dotfiles
 assert_eq "two" "$(git -C "$SANDBOX/dot" log -1 --format=%s)" "even when the branch had no upstream set"
 assert_contains "$out" "update: repos-sync ok" "it runs repos-sync"
 assert_contains "$out" "update: team plugins ok" "and team-plugins-sync"
-assert_contains "$out" "started /watch-mrs every 1800s on qwen4-max (subagents: deepseek-v4.1-flash, qwen3.8-flash, qwen3.8-max), until 23:59" "it starts the watch"
-assert_contains "$(head -1 "$SANDBOX/tmux.log")" "--model qwen-token-plan/qwen4-max --models qwen-token-plan/deepseek-v4.1-flash,qwen-token-plan/qwen3.8-flash,qwen-token-plan/qwen3.8-max" "pi gets the main model and the subagent scope"
+assert_contains "$out" "started /watch-mrs every 1800s on qwen3.8-max (subagents: qwen3.8-flash), until 23:59" "it starts the watch"
+assert_contains "$(head -1 "$SANDBOX/tmux.log")" "--model qwen-token-plan/qwen3.8-max --models qwen-token-plan/qwen3.8-flash" "pi gets the main model and the subagent scope"
 assert_contains "$(head -1 "$SANDBOX/tmux.log")" '"/watch-mrs 1800"' "with the watch prompt and interval"
 assert_contains "$(head -1 "$SANDBOX/tmux.log")" "pi --no-mcp --append-system-prompt $ST/unattended.md" "unattended: no MCP (no deck, no Slack) and the skip-what-needs-the-user instruction"
 assert_contains "$(cat "$ST/unattended.md")" "is skipped: no reply, no ack, no card" "the instruction says to skip, not ask"

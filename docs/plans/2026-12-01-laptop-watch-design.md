@@ -14,6 +14,10 @@ Now `/end-day` starts it, the laptop updates itself first, and the evening's res
 **Models.** The watch runs on `qwen4-max`. Subagents use `deepseek-v4.1-flash`, `qwen3.8-flash`
 or `qwen3.8-max`.
 
+*Update 2026-12-10:* the watch moved to `qwen3.8-max` with `qwen3.8-flash` subagents, and its
+slots to 17:00–02:00 with the stop at 03:00, so every round lands in Qwen's night discount
+window (22:00–08:00 UTC+8 = 17:00–03:00 here).
+
 **Anti-goals:**
 - two machines answering the same note;
 - a laptop push that leaves the Mac's own unpushed work diverged;

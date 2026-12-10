@@ -72,7 +72,8 @@ directory and the **worktree**. Handle every MR in the summary, in parallel.
    round has a `response.md`. If a fixer failed a finding (tests red, stuck), launch a fresh
    `worker` once in the same worktree with the same model; its brief names the earlier
    result file and the specific problem. If it fails again, retry once with a stronger model
-   from the current live list. Still failing: that finding becomes Deferred with the reason.
+   when the current block has one; a block of a single model goes straight to Deferred.
+   Still failing: that finding becomes Deferred with the reason.
 4. **Push**: `git -C <wt> push`. Never force. If the push is rejected, stop on this MR:
    ack the round, hold its reply and tell me.
 5. **Reply.** Post the reply of every round that had a fixer with `~/.local/bin/mr-watch reply <round>`,
@@ -126,7 +127,7 @@ Once every MR in the round is replied to, held or skipped, start the next wait w
 with `--slots "..."`, use those exact times; otherwise use `--every <interval>`.
 
 ```bash
-~/.local/bin/mr-watch wait --slots "18:00,19:00,20:00,21:00,22:00,23:00,02:00,05:00,08:00"
+~/.local/bin/mr-watch wait --slots "17:00,18:00,19:00,20:00,21:00,22:00,23:00,00:00,01:00,02:00"
 ```
 
 That block is for a session started with `--slots`; without it, use `~/.local/bin/mr-watch wait --every <interval>`.
