@@ -181,6 +181,15 @@ with the reason in a few words ("merge backend!7143 ahead, for the dev01 check")
 that still has review notes to answer goes in First instead, with the merge as its last
 step ("reply to Bob on backend!870, then merge it") only when the rest of its MRs are ready.
 
+Check the current local weekday before writing Merge items. Tuesday and Thursday are
+release days: merge only when the complete feature is clearly a small, easy-to-test bugfix
+and all existing feature-readiness rules pass. Hold unclear or ineligible candidates; keep
+their open ticket on the plan or carried forward, never drop it. Merge ahead: never bypasses the release-day rule; it bypasses only whole-feature readiness. The only planning exception
+is an explicitly urgent item the user directly identifies and asks to include in today’s
+merge plan. Generic plan approval, priority labels, Jira priority, or agent inference do not
+qualify. This planning exception is not authorization: preserve separate user approval before
+a GitLab UI merge. Other weekdays are unchanged.
+
 Before writing, check that every one of these made it in or was dropped on purpose: each
 review note on my MRs that needs a reply, each review_now or re_review MR, each newly
 assigned ticket, each still-open item, each Slack request (every DM and group DM
