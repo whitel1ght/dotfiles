@@ -274,6 +274,20 @@ for f in "$F" "$P"; do
   lacks "$f" "Jira waits on a Resolution Summary" "$side: a Bug is no longer left waiting for end-day"
 done
 
+echo "== Tuesday/Thursday merge eligibility =="
+for doc in "$F" "$P"; do
+  n=$(basename "$(dirname "$doc")")
+  has "$doc" "On Tuesday or Thursday, recommend/offers to merge only if" "$n: weekday recommendation requires eligibility"
+  has "$doc" "small," "$n: eligible fix is small"
+  has "$doc" "easy-to-test bugfix" "$n: eligible fix is easy to test"
+  has "$doc" "user-added plan line, generic approval, priority label, Jira priority, or agent inference does not" "$n: incidental signals do not qualify"
+  has "$doc" "direct, explicit user request to include a named urgent item in today's merge plan" "$n: urgent exception requires direct named request"
+  has "$doc" "bypasses only whole-feature readiness, never this weekday restriction" "$n: Merge ahead cannot bypass weekdays"
+  has "$doc" "already-merged event is bookkeeping for a merge the user already" "$n: merged event stays bookkeeping"
+  has "$doc" "keep its plan item open" "$n: ineligible candidate remains open"
+  has "$doc" "separate user" "$n: planning exception is not merge authorization"
+done
+
 echo "== priority lock: named priorities come first (2026-12-03) =="
 for doc in "$F" "$P"; do
   n=$(basename "$(dirname "$doc")")

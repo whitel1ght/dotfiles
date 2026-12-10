@@ -83,7 +83,18 @@ the user edits the diary too. `day-plan` opens today's diary in a tmux popup whe
   turning `me`) only when every open MR of the user's on that ticket, and every MR they depend
   on, is mergeable (approved, green, no conflict, not a draft). Until then the item names what
   the rest waits on. The one exception is an MR whose description has a `Merge ahead: <why>`
-  line (a preparation step, a check on dev01): it is offered alone, with the reason.
+  line (a preparation step, a check on dev01): it bypasses whole-feature readiness only, not the weekday
+  rule, and is offered alone only on an otherwise permitted merge day.
+- **Tuesday/Thursday merge guard — applies in triage, decisions, open children, and Keep busy.**
+  On Tuesday or Thursday, recommend/offers to merge only if the complete feature is clearly a small,
+  easy-to-test bugfix and every existing readiness rule passes. Hold an unclear or ineligible
+  candidate, keep its plan item open, and state what remains unclear or ineligible. A `Merge ahead:`
+  line bypasses only whole-feature readiness, never this weekday restriction. The only planning
+  exception is a direct, explicit user request to include a named urgent item in today's merge plan.
+  A user-added plan line, generic approval, priority label, Jira priority, or agent inference does not
+  qualify. This planning exception does not authorize a GitLab UI merge: retain the separate user
+  approval before any merge. An already-merged event is bookkeeping for a merge the user already
+  performed; do not apply this guard retroactively or change its bookkeeping.
 - When the user says they want to work a tracked item themselves ("I'll take it", "hand off 18384"),
   run the `/handoff` template yourself (read `~/.pi/agent/prompts/handoff.md` and follow it with the
   item's key) instead of asking them to type it.
