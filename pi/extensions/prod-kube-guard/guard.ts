@@ -3,7 +3,8 @@
 // Scope: inspect the command string that an ordinary Pi model reaches through the
 // `bash` or `bg_start` tool and refuse a *recognized direct* invocation of:
 //   - kubectl for prod01, for a default/ambiguous context, or for any context that is
-//     not on the small explicit development allowlist (and any kubectl exec),
+//     not on the small explicit development allowlist (and every kubectl exec except the
+//     one fixed prod01 ecfx-admin python-stdin shape defined below),
 //   - the prod-kube-preflight helper,
 //   - duplo / duploctl,
 //   - `decide`/`decisions` queue mutations while a production approval card is pending.
@@ -14,6 +15,12 @@
 // command names, other harnesses, MCP tools and the user's own `!` shell are outside
 // this module. The goal is to stop accidental recognized invocations, not to contain a
 // determined process.
+//
+// The one permitted production exec runs `env PYTHONPATH=/app python -` in an ecfx-admin
+// pod with a file on stdin. The guard cannot read that file: once the shape is permitted,
+// the pod runs whatever python it is handed, with the pod's own credentials, and this
+// lexical check cannot tell a read from a write. The read-only assertion lives in the
+// script, not here.
 //
 // Returned refusals are fixed sentences. They never include the command string, an
 // argument value, a context name, a path, or anything that could carry a credential.
@@ -47,6 +54,22 @@ export const ALLOWED_KUBECTL_CONTEXTS: readonly string[] = Object.freeze(["dev01
 /** The ordinary Pi model tool surfaces that expose a shell command string. */
 export const GUARDED_TOOL_NAMES: readonly string[] = Object.freeze(["bash", "bg_start"]);
 
+/**
+ * The one production exec shape permitted from a model shell:
+ *
+ *   kubectl --context prod01 -n duploservices-prod01 exec -i <ecfx-admin…> --
+ *     env PYTHONPATH=/app python - < script.py
+ *
+ * The trailing file redirect is required. The guard cannot inspect the script, so this
+ * permits arbitrary python in that pod with the pod's own credentials.
+ */
+export const PERMITTED_PROD_EXEC = Object.freeze({
+  context: "prod01",
+  namespace: "duploservices-prod01",
+  podPrefix: "ecfx-admin",
+  argv: Object.freeze(["env", "PYTHONPATH=/app", "python", "-"]),
+});
+
 const ALLOWED_CONTEXTS = new Set(ALLOWED_KUBECTL_CONTEXTS);
 const GUARDED_TOOLS = new Set(GUARDED_TOOL_NAMES);
 
@@ -58,7 +81,7 @@ const MESSAGES: Readonly<Record<RefusalCode, string>> = Object.freeze({
   "kubectl-override":
     "Blocked: kubectl with a kubeconfig or credential override is not allowed from a model shell.",
   "kubectl-exec":
-    "Blocked: kubectl exec is not allowed from a model shell on any context.",
+    "Blocked: kubectl exec is not allowed from a model shell except the one fixed prod01 ecfx-admin python-stdin read. That permitted shape runs whatever python it is handed, with the pod's own credentials, and this lexical guard cannot tell a read from a write.",
   preflight:
     "Blocked: the production preflight helper is run only by the extension's approved path, not from a model shell.",
   duplo: "Blocked: duploctl/duplo is not available from a model shell in this session.",
@@ -225,7 +248,9 @@ function checkKubectl(tokens: readonly string[], commandIndex: number): Refusal 
 
   if (isLocalOnlyKubectl(args)) return null;
 
-  if (info.subcommand === "exec") return refusal("kubectl-exec");
+  if (info.subcommand === "exec") {
+    return isPermittedProdExec(args) ? null : refusal("kubectl-exec");
+  }
 
   if (info.malformedContext || info.contexts.length !== 1) {
     return refusal("kubectl-context");
@@ -237,6 +262,87 @@ function checkKubectl(tokens: readonly string[], commandIndex: number): Refusal 
   }
 
   return null;
+}
+
+function isPermittedProdExec(args: readonly string[]): boolean {
+  const context = matchLongValueFlag(args, 0, "--context");
+  if (context === null || context.value !== PERMITTED_PROD_EXEC.context) return false;
+
+  const namespace = matchNamespaceFlag(args, context.next);
+  if (namespace === null || namespace.value !== PERMITTED_PROD_EXEC.namespace) return false;
+
+  let i = namespace.next;
+  if (args[i] !== "exec") return false;
+  i += 1;
+
+  if (args[i] !== "-i") return false;
+  i += 1;
+
+  const pod = args[i];
+  if (pod === undefined || !pod.startsWith(PERMITTED_PROD_EXEC.podPrefix)) return false;
+  i += 1;
+
+  if (args[i] !== "--") return false;
+  i += 1;
+
+  for (const expected of PERMITTED_PROD_EXEC.argv) {
+    if (args[i] !== expected) return false;
+    i += 1;
+  }
+
+  return isSingleStdinRedirect(args, i);
+}
+
+type FlagValue = { readonly value: string; readonly next: number };
+
+function matchLongValueFlag(
+  args: readonly string[],
+  index: number,
+  name: string,
+): FlagValue | null {
+  const token = args[index];
+  if (token === name) {
+    const value = args[index + 1];
+    return value === undefined ? null : { value, next: index + 2 };
+  }
+  if (token.startsWith(`${name}=`)) {
+    const value = token.slice(name.length + 1);
+    return value === "" ? null : { value, next: index + 1 };
+  }
+  return null;
+}
+
+function matchNamespaceFlag(args: readonly string[], index: number): FlagValue | null {
+  if (args[index] === "-n") {
+    const value = args[index + 1];
+    return value === undefined ? null : { value, next: index + 2 };
+  }
+  return matchLongValueFlag(args, index, "--namespace");
+}
+
+/** Exactly one `< file` / `<file` redirect, with nothing after it. */
+function isSingleStdinRedirect(args: readonly string[], index: number): boolean {
+  const token = args[index];
+  if (token === undefined) return false;
+
+  let path: string | undefined;
+  let next: number;
+  if (token === "<") {
+    path = args[index + 1];
+    next = index + 2;
+  } else if (
+    token.startsWith("<") &&
+    !token.startsWith("<<") &&
+    !token.startsWith("<&") &&
+    !token.startsWith("<>")
+  ) {
+    path = token.slice(1);
+    next = index + 1;
+  } else {
+    return false;
+  }
+
+  return path !== undefined && path !== "" && next === args.length;
 }
 
 type KubectlInfo = {

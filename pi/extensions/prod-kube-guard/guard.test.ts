@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   ALLOWED_KUBECTL_CONTEXTS,
   GUARDED_TOOL_NAMES,
+  PERMITTED_PROD_EXEC,
   blockReason,
   checkCommand,
   type GuardOptions,
@@ -25,6 +26,12 @@ function assertAllowed(command: string, options?: GuardOptions): void {
 test("the public surface is narrow and explicit", () => {
   assert.deepEqual([...ALLOWED_KUBECTL_CONTEXTS], ["dev01"]);
   assert.deepEqual([...GUARDED_TOOL_NAMES], ["bash", "bg_start"]);
+  assert.deepEqual(PERMITTED_PROD_EXEC, {
+    context: "prod01",
+    namespace: "duploservices-prod01",
+    podPrefix: "ecfx-admin",
+    argv: ["env", "PYTHONPATH=/app", "python", "-"],
+  });
 });
 
 test("innocuous commands pass unchanged", () => {
@@ -58,6 +65,83 @@ test("explicit dev01 non-exec kubectl is the only permitted cluster read", () =>
   assertAllowed("kubectl --context dev01 get pods -o wide");
   assertAllowed("/opt/homebrew/bin/kubectl --context dev01 get pods");
   assertAllowed("nohup kubectl --context dev01 get pods");
+});
+
+test("the one permitted production exec runs python on stdin from a file", () => {
+  const prefix = "kubectl --context prod01 -n duploservices-prod01 exec -i";
+  const tail = "-- env PYTHONPATH=/app python -";
+
+  for (const command of [
+    `${prefix} ecfx-admin-0 ${tail} < ./read.py`,
+    `${prefix} ecfx-admin-0 ${tail} <./read.py`,
+    `${prefix} ecfx-admin-0 ${tail} < '/tmp/read only.py'`,
+    `kubectl --context=prod01 -n duploservices-prod01 exec -i ecfx-admin-0 ${tail} < ./read.py`,
+    `kubectl --context prod01 --namespace duploservices-prod01 exec -i ecfx-admin-0 ${tail} < ./read.py`,
+    `kubectl --context prod01 --namespace=duploservices-prod01 exec -i ecfx-admin-0 ${tail} < ./read.py`,
+    `/opt/homebrew/bin/kubectl --context prod01 -n duploservices-prod01 exec -i ecfx-admin-0 ${tail} < ./read.py`,
+    `nohup kubectl --context prod01 -n duploservices-prod01 exec -i ecfx-admin-0 ${tail} < ./read.py`,
+    `kubectl --context prod01 -n duploservices-prod01 exec -i ecfx-admin ${tail} < ./read.py`,
+  ]) {
+    assertAllowed(command);
+  }
+});
+
+test("every other exec shape stays refused", () => {
+  const goodPrefix = "kubectl --context prod01 -n duploservices-prod01 exec -i";
+  const goodTail = "-- env PYTHONPATH=/app python -";
+
+  const refused: readonly (readonly [string, RefusalCode])[] = [
+    // context: other, absent, or ambiguous
+    [`kubectl --context dev01 -n duploservices-prod01 exec -i ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    [`kubectl --context staging01 -n duploservices-prod01 exec -i ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    [`kubectl -n duploservices-prod01 exec -i ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    [`kubectl --context prod01 --context prod01 -n duploservices-prod01 exec -i ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    // namespace: other, absent, or ambiguous
+    [`kubectl --context prod01 -n duploservices-dev01 exec -i ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    [`kubectl --context prod01 exec -i ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    [`kubectl --context prod01 -n duploservices-prod01 -n duploservices-prod01 exec -i ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    // pod: not an ecfx-admin pod
+    [`${goodPrefix} ecfx-backend-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    [`${goodPrefix} admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    // exec flags: no -i, interactive tty, container selection
+    [`kubectl --context prod01 -n duploservices-prod01 exec ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    [`kubectl --context prod01 -n duploservices-prod01 exec -it ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    [`kubectl --context prod01 -n duploservices-prod01 exec -t ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    [`kubectl --context prod01 -n duploservices-prod01 exec -i -c app ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    // stdin: no redirect, heredoc, or an extra redirect
+    [`${goodPrefix} ecfx-admin-0 ${goodTail}`, "kubectl-exec"],
+    [`${goodPrefix} ecfx-admin-0 ${goodTail} <<'EOF'`, "kubectl-exec"],
+    [`${goodPrefix} ecfx-admin-0 ${goodTail} < ./a.py > ./b.txt`, "kubectl-exec"],
+    [`${goodPrefix} ecfx-admin-0 ${goodTail} < ./a.py < ./b.py`, "kubectl-exec"],
+    // command: not the exact env PYTHONPATH=/app python -
+    [`${goodPrefix} ecfx-admin-0 -- env PYTHONPATH=/app python -c 'print(1)' < ./read.py`, "kubectl-exec"],
+    [`${goodPrefix} ecfx-admin-0 -- env PYTHONPATH=/app python - extra < ./read.py`, "kubectl-exec"],
+    [`${goodPrefix} ecfx-admin-0 -- env PYTHONPATH=/app python3 - < ./read.py`, "kubectl-exec"],
+    [`${goodPrefix} ecfx-admin-0 -- env FOO=1 PYTHONPATH=/app python - < ./read.py`, "kubectl-exec"],
+    [`${goodPrefix} ecfx-admin-0 -- PYTHONPATH=/app python - < ./read.py`, "kubectl-exec"],
+    [`${goodPrefix} ecfx-admin-0 -- bash - < ./read.py`, "kubectl-exec"],
+    [`kubectl --context prod01 -n duploservices-prod01 exec -i ecfx-admin-0 env PYTHONPATH=/app python - < ./read.py`, "kubectl-exec"],
+    [`kubectl --context prod01 -n duploservices-prod01 -- exec -i ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-exec"],
+    // still refused everywhere else
+    [`KUBECONFIG=/tmp/dev-config ${goodPrefix} ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-override"],
+    [`kubectl --kubeconfig /tmp/dev-config --context prod01 -n duploservices-prod01 exec -i ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-override"],
+    [`kubectl -s https://example.invalid --context prod01 -n duploservices-prod01 exec -i ecfx-admin-0 ${goodTail} < ./read.py`, "kubectl-override"],
+    [`${goodPrefix} ecfx-admin-0 -- env PYTHONPATH=/app python - < ./read.py; duploctl jit k8s`, "duplo"],
+    [`${goodPrefix} ecfx-admin-0 -- env PYTHONPATH=/app python - < ./read.py; prod-kube-preflight check prod01`, "preflight"],
+  ];
+
+  for (const [command, expected] of refused) assertBlocked(command, expected);
+});
+
+test("an exec refusal names the risk without echoing the pod or path", () => {
+  const refusal = checkCommand(
+    "kubectl --context prod01 -n duploservices-prod01 exec -i ecfx-backend-9 -- env PYTHONPATH=/app python - < /tmp/secret.py",
+  );
+  assert.ok(refusal);
+  assert.match(refusal.message, /runs whatever python it is handed/);
+  assert.match(refusal.message, /cannot tell a read from a write/);
+  assert.equal(refusal.message.includes("ecfx-backend-9"), false);
+  assert.equal(refusal.message.includes("/tmp/secret.py"), false);
 });
 
 test("prod01, default/ambiguous and unknown contexts are refused", () => {
@@ -209,8 +293,8 @@ test("returned messages are static and never echo commands, values or paths", ()
       forbidden: ["prod01", "get pods", "kubectl --context"],
     },
     {
-      command: "kubectl --context dev01 exec -it pod -- sh",
-      forbidden: ["dev01", "-it", "pod", "kubectl --context"],
+      command: "kubectl --context dev01 exec -it web-1 -- sh",
+      forbidden: ["dev01", "-it", "web-1", "kubectl --context"],
     },
     {
       command: "kubectl --kubeconfig /tmp/dev-config --context dev01 get pods",

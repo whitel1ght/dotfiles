@@ -239,6 +239,13 @@ test("the owner guard blocks known production shell forms and allows the fixed t
   }
   assert.equal(blocked("bash", { command: "git status --short" }), undefined);
   assert.equal(blocked("bash", { command: "kubectl --context dev01 get pods" }), undefined);
+  assert.equal(
+    blocked("bash", {
+      command:
+        "kubectl --context prod01 -n duploservices-prod01 exec -i ecfx-admin-0 -- env PYTHONPATH=/app python - < ./read.py",
+    }),
+    undefined,
+  );
   assert.equal(blocked(PROD_TOOL_NAME, { resource: "pods" }), undefined);
   assert.equal(decision(blocked(PROD_TOOL_NAME, { resource: "pods" }, "json"))?.block, true);
   } finally {
@@ -371,6 +378,13 @@ test("the child guard registers no tool and blocks known forms, decide mutations
     assert.equal(call("bash", { command })?.block, true, command);
   }
   assert.equal(call("bash", { command: "git status --short" }), undefined);
+  assert.equal(
+    call("bash", {
+      command:
+        "kubectl --context prod01 -n duploservices-prod01 exec -i ecfx-admin-0 -- env PYTHONPATH=/app python - < ./read.py",
+    }),
+    undefined,
+  );
 });
 
 async function waitFor(ok: () => boolean, ms = 2000): Promise<void> {
