@@ -272,6 +272,65 @@ assert_eq "service_down" "$(f "$(grp 'pi:service_down:our servers are currently 
 assert_eq "correction|low" "$(f "$(grp 'pi:correction:why did you edit that file again?')" '[.kind,.confidence]|join("|")')" "correction heuristic on pi prompts"
 assert_eq "0" "$(jq '[.groups[]|select(.sig|test("stop, wrong|new important rule"))]|length' <<<"$OUT")" "yesterday's pi prompt and a mid-text match are left out"
 
+echo "friction-mine — pi Bash diagnostics"
+mkdir -p "$SANDBOX/pi-errors/p"
+{ echo '{"type":"session","cwd":"/w/ECFX-99"}'
+  pm 2026-10-15T10:00:00Z '{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"bash","arguments":{"command":"echo private-command"}},{"type":"toolCall","id":"b","name":"bash","arguments":{"command":"other"}},{"type":"toolCall","id":"c","name":"bash","arguments":{"command":"third"}},{"type":"toolCall","id":"d","name":"read","arguments":{"path":"file"}}]}'
+  pm 2026-10-15T10:00:01Z '{"role":"toolResult","toolCallId":"a","isError":true,"content":[{"type":"text","text":"file-one\nfile-two\nfatal: permission denied token=sample-secret\n\nCommand exited with code 2"}]}'
+  pm 2026-10-15T10:00:02Z '{"role":"toolResult","toolCallId":"b","isError":true,"content":[{"type":"text","text":"listing\nerror: No such file or directory /private/sample-secret\nCommand exited with code 2"}]}'
+  pm 2026-10-15T10:00:03Z '{"role":"toolResult","toolCallId":"c","isError":true,"content":[{"type":"text","text":"listing\nCommand exited with code 2"}]}'
+  pm 2026-10-15T10:00:04Z '{"role":"toolResult","toolCallId":"d","isError":true,"content":[{"type":"text","text":"read failure\nmore"}]}'
+  pm 2026-10-15T10:00:05Z '{"role":"toolResult","toolCallId":"a","isError":false,"content":[{"type":"text","text":"fatal: permission denied"}]}'
+  pm 2026-10-15T10:00:06Z '{"role":"toolResult","toolCallId":"b","isError":true,"content":[{"type":"text","text":"stdout\nerror: permission denied password=sample-secret\nExit code 9"}]}'
+  pm 2026-10-15T10:00:07Z '{"role":"toolResult","toolCallId":"c","isError":true,"content":[{"type":"text","text":"error: unknown sample-secret"}]}'
+} >"$SANDBOX/pi-errors/p/test.jsonl"
+OUTE=$(PI_SESSIONS_DIR="$SANDBOX/pi-errors" FRICTION_DIR="$SANDBOX/none" RUN_DAY_DIR="$SANDBOX/none" DIARY_DIR="$SANDBOX/none" PI_SUB_STATE_DIR="$SANDBOX/none" CLAUDE_PROJECTS_DIR="$SANDBOX/none" "$SCRIPT" --ledger "$LEDGER" --date "$D" 2>"$SANDBOX/stderr")
+assert_eq "1" "$(jq '[.groups[]|select(.samples[0]=="bash: permission denied (exit code 2)" and .count==2 and (.evidence[0]|endswith(":3")))]|length' <<<"$OUTE")" "diagnostic after stdout retains exit and evidence"
+assert_eq "1" "$(jq '[.groups[]|select(.samples[0]=="bash: no such file or directory (exit code 2)")]|length' <<<"$OUTE")" "different failures with same exit remain separate"
+assert_eq "1" "$(jq '[.groups[]|select(.samples[0]=="bash: command failed (exit code 2)")]|length' <<<"$OUTE")" "listing with exit only uses conservative fallback"
+assert_eq "1" "$(jq '[.groups[]|select(.samples[0]=="read: read failure")]|length' <<<"$OUTE")" "non-Bash unchanged"
+assert_eq "false" "$(jq '[.groups[]|.samples[],.sig]|join(" ")|test("sample-secret|private-command|file-one|listing")' <<<"$OUTE")" "diagnostics exclude secrets commands and listing"
+assert_eq "1" "$(jq '[.groups[]|select(.samples|index("bash: command failed"))]|length' <<<"$OUTE")" "unknown error without exit uses conservative fallback"
+assert_eq "5" "$(jq '[.groups[]|select(.kind=="tool_error")]|length' <<<"$OUTE")" "success is not recorded and same diagnostic groups across exit codes"
+assert_eq "true" "$(jq '[.groups[].samples[]|length <= 200]|all' <<<"$OUTE")" "samples are bounded"
+
+echo "friction-mine — pi Bash grouping and privacy"
+berr() {
+  jq -cn --arg cmd "$1" --arg msg "$2" '
+    ({role:"assistant",content:[{type:"toolCall",id:"call",name:"bash",arguments:{command:$cmd}}]},
+     {role:"toolResult",toolCallId:"call",isError:true,content:[{type:"text",text:$msg}]})
+    | {type:"message",timestamp:"2026-10-15T10:01:00Z",message:.}'
+}
+{
+  berr 'git status' $'docs: timeout options\npermission denied examples\nCommand exited with code 1'
+  berr 'rg private-command' $'timeout: 30\nCommand exited with code 1'
+  berr 'rg other' $'Command exited with code 2'
+  for cmd in 'git status | rg x' 'git status && other' 'git status; other' 'git $(other)' '/private-command' ; do
+    berr "$cmd" 'Exit code 1'
+  done
+  berr other $'Command timed out after 30 seconds'
+  berr other2 $'Blocked: sample-secret'
+  berr other3 $'Traceback (most recent call last):\n  sample-secret\nValueError: sample-secret\nExit code 1'
+  berr other4 $'jq: error (at <stdin>:1): Cannot index string with string "sample-secret"\nExit code 5'
+  berr other5 $'/bin/bash: line 1: unexpected EOF while looking for matching quote\nExit code 2'
+  berr other6 $'123456789012345 failing\nExit code 123456789012345'
+  berr other7 $'zsh:1: command not found: sample-secret\nExit code 127'
+  berr other8 $'ls: sample-secret: Not a directory\nExit code 1'
+  berr other9 $'curl: (7) Failed to connect to sample-secret: Connection refused\nExit code 7'
+  berr other10 $'error: syntax error near sample-secret\nnotes: timeout\n0 failing\nExit code 2'
+  for i in 1 2 3; do berr 'git private-command' 'Exit code 3'; done
+} >"$SANDBOX/pi-errors/p/test.jsonl"
+OUTE=$(PI="$SANDBOX/pi-errors" mine --date "$D" | jq '[.groups[]|select(.source=="pi")]')
+assert_eq '2' "$(jq '[.[]|select(.sig=="pi:tool_error:bash: rg failed (exit code <n>)")|.samples[]]|length' <<<"$OUTE")" 'family separates generic failures but normalization keeps both codes as samples'
+assert_eq '4' "$(jq '.[]|select(.sig=="pi:tool_error:bash: git failed (exit code <n>)")|.count' <<<"$OUTE")" 'stdout mentions are not diagnostics'
+assert_eq '5' "$(jq '.[]|select(.sig=="pi:tool_error:bash: command failed (exit code <n>)")|.count' <<<"$OUTE")" 'no tool attribution for compound or unknown commands'
+assert_eq '1' "$(jq '[.[]|select(.samples==["bash: command failed"])]|length' <<<"$OUTE")" 'oversized numeric patterns do not become evidence'
+for diag in 'timed out' blocked 'python traceback' 'jq index error' 'unexpected eof' 'command not found' 'not a directory' 'connection refused' 'syntax error'; do
+  assert_eq '1' "$(jq --arg d "bash: $diag" '[.[]|select(.kind=="tool_error" and (.samples[0]|split(" (exit")[0]==$d))]|length' <<<"$OUTE")" "safe diagnostic: $diag"
+done
+assert_eq '1' "$(jq '[.[]|select(.kind=="retry")]|length' <<<"$OUTE")" 'retries still counted by command'
+assert_eq false "$(jq 'tostring|test("private-command|sample-secret|123456")' <<<"$OUTE")" 'no command, secret or oversized numeric capture in errors or retries'
+
 echo "friction-mine — ledger"
 g=$(grp "changes-since:auth:outlook not connected")
 assert_eq "F-001|proposed" "$(f "$g" '[.known,.ledger_status]|join("|")')" "ledger signature match sets known and ledger_status"
