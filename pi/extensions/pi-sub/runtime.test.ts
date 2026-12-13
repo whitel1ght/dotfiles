@@ -128,6 +128,7 @@ test("historical agents require one snapshot per sweep and recovery", async () =
     const watcher = new Watcher("sess-a", () => {}, () => {}, { ps: () => "" });
     const start = performance.now();
     await (watcher as any).sweep();
+    for (let i = 0; i < 1000; i++) assert.equal(watcher.activeChildren, 0);
     const sweepMs = performance.now() - start;
     const sweepScans = scans;
     rmSync(join(stateDir(), "history-119", "delivered"));
@@ -141,6 +142,27 @@ test("historical agents require one snapshot per sweep and recovery", async () =
   } finally {
     fs.readdirSync = original;
     syncBuiltinESMExports();
+    cleanup(root);
+  }
+});
+
+test("activeChildren is unknown until swept, counts only owned running agents and resets on scan failure", async () => {
+  const root = sandbox();
+  try {
+    const m = meta({ pid: process.pid, started_at: new Date().toISOString() });
+    writeMeta(m);
+    writeMeta(meta({ id: "foreign", owner_session: "other" }));
+    const watcher = new Watcher("sess-a", () => {}, () => {}, { ps: () => `PI_SUB_ID=${m.id}` });
+    assert.equal(watcher.activeChildren, null);
+    await (watcher as any).sweep();
+    assert.equal(watcher.activeChildren, 1);
+    writeExit(m.id, { code: 0, signal: null, ended_at: m.started_at, how: "done" });
+    await (watcher as any).sweep();
+    assert.equal(watcher.activeChildren, 0);
+    process.env.PI_SUB_STATE_DIR = join(stateDir(), m.id, "exit.json");
+    await (watcher as any).sweep();
+    assert.equal(watcher.activeChildren, null);
+  } finally {
     cleanup(root);
   }
 });

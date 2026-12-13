@@ -254,6 +254,7 @@ export class Watcher {
   private readonly onError: (e: unknown) => void;
   private started = false;
   private sweeping = false;
+  activeChildren: number | null = null;
   private lastSweepAt?: number;
   private interval?: ReturnType<typeof setInterval>;
   private fw?: ReturnType<typeof watch>;
@@ -368,6 +369,7 @@ export class Watcher {
   private async sweep(): Promise<void> {
     if (this.sweeping) return;
     this.sweeping = true;
+    this.activeChildren = null;
     try {
       let changed = false;
       const now = this.now();
@@ -397,10 +399,15 @@ export class Watcher {
           this.report(e);
         }
       });
+      const active = new Set<string>();
+      let running = 0;
       // Anything new (events, exits, deliveries, idle flags) notifies the UI.
       for (const m of mine) {
         if (isDelivered(m.id)) continue;
-        const sig = `${lastEventAt(m)}|${readExit(m.id)?.how ?? "run"}`;
+        active.add(m.id);
+        const exit = readExit(m.id);
+        if (exit === undefined) running++;
+        const sig = `${lastEventAt(m)}|${exit?.how ?? "run"}`;
         if (this.seen.get(m.id) !== sig) {
           this.seen.set(m.id, sig);
           changed = true;
@@ -408,10 +415,10 @@ export class Watcher {
       }
       // Prune the per-agent bookkeeping for agents that are delivered or no
       // longer listed: these maps must not grow for the life of the session.
-      const active = new Set(mine.filter((m) => !isDelivered(m.id)).map((m) => m.id));
       for (const map of [this.flagged, this.seen, this.psCache]) {
         for (const id of map.keys()) if (!active.has(id)) map.delete(id);
       }
+      this.activeChildren = running;
       if (changed) this.onChange(mine);
     } catch (e) {
       this.report(e); // watching must survive anything a single sweep hits

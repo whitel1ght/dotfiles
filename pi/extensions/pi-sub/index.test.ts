@@ -591,6 +591,64 @@ test("session_start delivers pending runs and lists orphans", async (t) => {
   }
 });
 
+test("owner sampler: private local days, bounded retention, transient lag and session cleanup", async (t) => {
+  const root = sandbox(t);
+  const home = process.env.HOME;
+  process.env.HOME = root;
+  t.after(() => { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; });
+  const dir = join(root, ".local/state/pi-perf");
+  mkdirSync(dir, { recursive: true, mode: 0o755 });
+  for (const name of ["2026-03-01", "2026-03-02", "2026-02-30", "notes", "2026-03-16"]) {
+    writeFileSync(join(dir, `${name}.jsonl`), "", { mode: 0o644 });
+  }
+  fs.symlinkSync("notes.jsonl", join(dir, "2025-01-01.jsonl"));
+  let now = new Date(2026, 2, 16, 23, 59, 50).getTime();
+  t.mock.method(Date, "now", () => now);
+  const intervals = t.mock.method(globalThis, "setInterval");
+  const cleared = t.mock.method(globalThis, "clearInterval");
+  const memory = t.mock.method(process, "memoryUsage", () => ({ rss: 123, heapUsed: 42, other: "excluded" }));
+  const { pi, handlers } = stubPi();
+  piSub(pi);
+  const samples = () => intervals.mock.calls.filter(c => c.arguments[1] === 30_000);
+  assert.equal(samples().length, 0);
+  try {
+    handlers.session_start({}, stubCtx(root));
+    assert.equal(samples().length, 1);
+    const first = samples()[0];
+    assert.equal(first.result.hasRef(), false);
+    await new Promise(r => setTimeout(r, 150));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 180);
+    await new Promise(r => setTimeout(r, 120));
+    assert.equal(memory.mock.callCount(), 0);
+    await first.arguments[0]();
+    const file = join(dir, "2026-03-16.jsonl");
+    const row = JSON.parse(readFileSync(file, "utf8"));
+    assert.ok(row.lagMs >= 75, `missed transient stall: ${row.lagMs}`);
+    assert.deepEqual(row, { v: 1, ts: now, session: "sess-main", rss: 123, heapUsed: 42, lagMs: row.lagMs, activeChildren: 0 });
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ["2025-01-01.jsonl", "2026-02-30.jsonl", "2026-03-02.jsonl", "2026-03-16.jsonl", "notes.jsonl"]);
+    handlers.session_start({ reason: "resume" }, stubCtx(root, { sessionManager: { getSessionId: () => "second" } }));
+    assert.ok(cleared.mock.calls.some(c => c.arguments[0] === first.result));
+    now += 30_000;
+    const second = samples()[1];
+    await second.arguments[0]();
+    const next = JSON.parse(readFileSync(join(dir, "2026-03-17.jsonl"), "utf8"));
+    assert.equal(next.session, "second");
+    assert.equal(next.lagMs, null);
+    assert.equal(existsSync(join(dir, "2026-03-02.jsonl")), false);
+    assert.equal(memory.mock.callCount(), 2);
+    now += 86_400_000;
+    fs.symlinkSync("notes.jsonl", join(dir, "2026-03-18.jsonl"));
+    await second.arguments[0]();
+    assert.equal(readFileSync(join(dir, "notes.jsonl"), "utf8"), "");
+    handlers.session_shutdown({ reason: "reload" });
+    assert.ok(cleared.mock.calls.some(c => c.arguments[0] === second.result));
+  } finally {
+    handlers.session_shutdown({});
+  }
+});
+
 test("session_start is idempotent: a second start never leaks the first watcher", async (t) => {
   const root = sandbox(t);
   const { pi, handlers, sent } = stubPi();

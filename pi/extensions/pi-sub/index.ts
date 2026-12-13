@@ -29,6 +29,7 @@ import {
 } from "./helpers.ts";
 import { keyName, type Action } from "./keys.ts";
 import { launch } from "./launch.ts";
+import { startSampler } from "./perf.ts";
 import { loadRole } from "./roles.ts";
 import { deliverPending, flagText, isPidAlive, stop, Watcher } from "./runtime.ts";
 import { isDelivered, listAgents, orphans, owned, readExit, writeMeta, type Meta } from "./state.ts";
@@ -100,7 +101,7 @@ export default function piSub(pi: ExtensionAPI) {
   // We are a subagent child (launch sets PI_SUBAGENT): no tools, no watcher.
   if (process.env.PI_SUBAGENT === "1") return;
 
-  let watcher: Watcher | undefined;
+  let stopWatching: (() => void) | undefined;
   let session = "";
   let refreshFooter: (agents?: Meta[]) => void = () => {};
 
@@ -120,11 +121,16 @@ export default function piSub(pi: ExtensionAPI) {
     };
     // A reload fires session_start again: stop and clear any watcher from a
     // previous start so its timers are never orphaned.
-    watcher?.stop();
-    watcher = undefined;
+    stopWatching?.();
+    stopWatching = undefined;
     // Exits recorded while this session was down are delivered right away.
     deliverPending(session, send);
-    watcher = new Watcher(session, (agents) => refreshFooter(agents), send);
+    const watcher = new Watcher(session, (agents) => refreshFooter(agents), send);
+    const stopSampler = startSampler(session, watcher);
+    stopWatching = () => {
+      stopSampler();
+      watcher.stop();
+    };
     watcher.start();
     refreshFooter();
     const found = orphans(listAgents(), session, isPidAlive);
@@ -142,8 +148,8 @@ export default function piSub(pi: ExtensionAPI) {
 
   // Stop watching only: the children outlive the session by design.
   pi.on("session_shutdown", () => {
-    watcher?.stop();
-    watcher = undefined;
+    stopWatching?.();
+    stopWatching = undefined;
     refreshFooter = () => {};
   });
 
