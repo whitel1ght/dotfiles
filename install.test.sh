@@ -89,6 +89,12 @@ echo "wiki sync"
 [ -e "$SANDBOX/Library/LaunchAgents/local.wiki-sync.plist" ] && fail "WIKI_SYNC_AGENT=0 installs no agent" "plist written" \
     || pass "WIKI_SYNC_AGENT=0 installs no agent"
 
+# --- pi performance report ---------------------------------------------------
+echo "pi-perf"
+[ "$(readlink "$SANDBOX/.local/bin/pi-perf")" = "$TEST_DIR/bin/pi-perf" ] \
+    && pass "pi-perf is linked into ~/.local/bin" \
+    || fail "pi-perf is linked into ~/.local/bin" "missing or incorrect link"
+
 # --- gradle ------------------------------------------------------------------
 echo "gradle"
 [ "$(readlink "$SANDBOX/.gradle/init.d/groovy-heap.gradle")" = "$TEST_DIR/gradle/init.d/groovy-heap.gradle" ] \
@@ -158,6 +164,9 @@ jq '.hooks.PreToolUse += [{matcher: "Bash", hooks: [{type: "command", command: "
     "$SANDBOX/.claude/settings.json" > "$SANDBOX/s.json" && mv "$SANDBOX/s.json" "$SANDBOX/.claude/settings.json"
 before="$(shasum -a 256 < "$SANDBOX/.zshrc.local")"
 out2="$(run_install)"
+[ "$(readlink "$SANDBOX/.local/bin/pi-perf")" = "$TEST_DIR/bin/pi-perf" ] \
+    && pass "re-run keeps the pi-perf link" \
+    || fail "re-run keeps the pi-perf link" "missing or incorrect link"
 after="$(shasum -a 256 < "$SANDBOX/.zshrc.local")"
 [ "$before" = "$after" ] && pass "re-run leaves an existing file untouched" \
     || fail "re-run leaves an existing file untouched" "checksum changed"

@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+import argparse
+import datetime as dt
+import json
+import math
+import os
+from pathlib import Path
+
+
+def records(path):
+    try:
+        with path.open(encoding='utf-8', errors='replace') as source:
+            for line in source:
+                try:
+                    value = json.loads(line)
+                    if isinstance(value, dict):
+                        yield value
+                except (ValueError, RecursionError):
+                    continue
+    except OSError:
+        return
+
+
+def number(value):
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def moment(value):
+    try:
+        if number(value):
+            return dt.datetime.fromtimestamp(value / 1000, dt.timezone.utc)
+        if isinstance(value, str):
+            parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+            return parsed if parsed.tzinfo else None
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def on_day(value, day):
+    stamp = moment(value)
+    return stamp is not None and stamp.astimezone().date() == day
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Offline Pi performance report for a local calendar day.')
+    parser.add_argument('day', nargs='?', help='local date YYYY-MM-DD (default: today)')
+    args = parser.parse_args()
+    try:
+        day = dt.date.fromisoformat(args.day) if args.day else dt.date.today()
+        if args.day and day.isoformat() != args.day:
+            raise ValueError()
+    except ValueError:
+        parser.error('day must be YYYY-MM-DD')
+
+    home = Path.home()
+    reports = {}
+    def report(session):
+        return reports.setdefault(session, {'samples': [], 'usage': [0, 0, 0, 0], 'calls': 0, 'durations': []})
+
+    for row in records(home / '.local/state/pi-perf' / (day.isoformat() + '.jsonl')):
+        session = row.get('session')
+        if (row.get('v') == 1 and isinstance(session, str) and session and
+                number(row.get('rss')) and number(row.get('heapUsed')) and
+                number(row.get('ts')) and on_day(row.get('ts'), day)):
+            report(session)['samples'].append(row)
+
+    files = []
+    root = home / '.pi/agent/sessions'
+    try:
+        for path in root.rglob('*.jsonl'):
+            rows = records(path)
+            header = next(rows, None)
+            if header and header.get('type') == 'session' and isinstance(header.get('id'), str) and header['id']:
+                parent = header.get('parentSession')
+                files.append((bool(parent), str(path), header['id'], os.path.abspath(parent) if isinstance(parent, str) and parent else None))
+    except OSError:
+        pass
+    by_path = {path: (session, parent) for _, path, session, parent in files}
+    ordered, visited = [], set()
+    for _, path, _, _ in sorted(files):
+        chain, pending = [], set()
+        while path in by_path and path not in visited and path not in pending:
+            chain.append(path)
+            pending.add(path)
+            path = by_path[path][1]
+        for path in reversed(chain):
+            visited.add(path)
+            ordered.append((path, by_path[path][0]))
+    seen = set()
+    for path, session in ordered:
+        for row in records(Path(path)):
+            message = row.get('message')
+            if row.get('type') != 'message' or not isinstance(message, dict) or message.get('role') != 'assistant':
+                continue
+            usage = message.get('usage')
+            if not on_day(row.get('timestamp'), day):
+                continue
+            if not isinstance(usage, dict):
+                usage = {}
+            entry_id = row.get('id')
+            key = (entry_id, row.get('timestamp')) if isinstance(entry_id, str) and isinstance(row.get('timestamp'), str) else None
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            result = report(session)
+            result['calls'] += 1
+            for i, field in enumerate(('input', 'output', 'cacheRead', 'cacheWrite')):
+                value = usage.get(field)
+                if number(value):
+                    result['usage'][i] += value
+            duration = message.get('durationMs')
+            if number(duration):
+                result['durations'].append(duration)
+
+    print('Pi performance:', day.isoformat(), '(local day; sessions anonymized)')
+    if not reports:
+        print('No data')
+    for index, (_, data) in enumerate(sorted(reports.items()), 1):
+        print(f'\nSession {index}')
+        samples = sorted(data['samples'], key=lambda row: row['ts'])
+        if samples:
+            print(f'  samples: {len(samples)}')
+            for label, field in (('rss', 'rss'), ('heap', 'heapUsed')):
+                values = [row[field] for row in samples]
+                print(f'  {label} bytes: {values[0]} -> {values[-1]}; peak {max(values)}')
+            for label, field in (('lag ms', 'lagMs'), ('children', 'activeChildren')):
+                values = [row.get(field) for row in samples if number(row.get(field))]
+                print(f'  {label}: avg {sum(values) / len(values):.1f}; peak {max(values)}' if values else f'  {label}: unavailable')
+        else:
+            print('  telemetry: unavailable')
+        if data['calls']:
+            a, b, c, d = data['usage']
+            print(f'  assistant messages: {data["calls"]}; input {a}; output {b}; cache read {c}; cache write {d}')
+            durations = data['durations']
+            if durations:
+                print(f'  duration ms: avg {sum(durations) / len(durations):.0f}; max {max(durations):.0f} (n={len(durations)})')
+            else:
+                print('  duration ms: unavailable')
+        else:
+            print('  usage: unavailable')
+
+
+if __name__ == '__main__':
+    main()
