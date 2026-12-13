@@ -372,8 +372,8 @@ export class AgentsOverlay {
     this.timer.unref?.();
   }
 
-  private rows(): Row[] {
-    return visibleRows(this.deps.agents(), this.deps.session, this.view, new Date(this.now()), this.deps.alive);
+  private rows(all: Meta[]): Row[] {
+    return visibleRows(all, this.deps.session, this.view, new Date(this.now()), this.deps.alive);
   }
 
   private now(): number {
@@ -381,12 +381,12 @@ export class AgentsOverlay {
   }
 
   /** The opened agent's row: from the list, or read directly if filtered out. */
-  private opened(rows: Row[]): Row | undefined {
+  private opened(rows: Row[], all: Meta[]): Row | undefined {
     const id = this.view.openId;
     if (!id) return undefined;
     const r = rows.find((x) => x.meta.id === id);
     if (r) return r;
-    const m = this.deps.agents().find((x) => x.id === id);
+    const m = all.find((x) => x.id === id);
     return m ? { meta: m, exit: readExit(m.id), orphan: m.owner_session !== this.deps.session } : undefined;
   }
 
@@ -399,13 +399,19 @@ export class AgentsOverlay {
     if (raw === undefined) return;
     if (raw === this.deps.hotkey) return this.close();
     const key = translate(raw, this.deps.rebinds, this.view.mode);
-    const rows = this.rows();
+    const all = this.deps.agents();
+    const rows = this.rows(all);
     const h = this.deps.rowsOnScreen();
     let log: string[] | undefined;
     let page = Math.max(1, h - 5);
-    const r = this.inAgent() ? this.opened(rows) : undefined;
+    const r = this.inAgent() ? this.opened(rows, all) : undefined;
     if (r) {
-      log = agentLog(this.deps.events(r.meta.id), r.exit ? this.deps.result(r.meta.id) : undefined);
+      // Keep in sync with the reducer's log-dependent scroll and search keys.
+      const needsLog = this.view.mode === "agent"
+        ? (this.view.pending === "g" && key === "g") || ["j", "down", "k", "up", "ctrl+d", "ctrl+u", "G"].includes(key) ||
+          ((key === "n" || key === "N") && !!this.view.search)
+        : this.view.mode === "search" && this.view.back === "agent" && key === "enter" && !!this.view.input;
+      if (needsLog) log = agentLog(this.deps.events(r.meta.id), r.exit ? this.deps.result(r.meta.id) : undefined);
       page = agentPage(this.view, r.meta.task, h, 80);
     }
     const next = reduce(this.view, key, rows, { page, log });
@@ -421,9 +427,10 @@ export class AgentsOverlay {
   }
 
   render(width: number): string[] {
-    const rows = this.rows();
+    const all = this.deps.agents();
+    const rows = this.rows(all);
     const h = this.deps.rowsOnScreen();
-    const r = this.inAgent() ? this.opened(rows) : undefined;
+    const r = this.inAgent() ? this.opened(rows, all) : undefined;
     if (r) {
       const events = this.deps.events(r.meta.id);
       const log = agentLog(events, r.exit ? this.deps.result(r.meta.id) : undefined);
