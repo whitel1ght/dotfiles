@@ -259,6 +259,63 @@ test("AgentsOverlay: opened by id, an agent missing from the list falls back", (
   o.dispose();
 });
 
+test("AgentsOverlay: filtered input reads once and loads log only for navigation", (t) => {
+  sandbox(t);
+  put(meta("a"), exit("done"));
+  let agents = 0, events = 0, results = 0;
+  let result = Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n");
+  const o = new AgentsOverlay({
+    session: "sess-main", agents: () => { agents++; return [meta("a")]; }, alive: () => false,
+    events: () => { events++; return []; }, result: () => { results++; return result; },
+    parse: (d) => d, rebinds: {}, rowsOnScreen: () => 15, onAction: () => {}, done: () => {},
+    requestRender: () => {}, now: () => NOW,
+  }, "a");
+  t.after(() => o.dispose());
+  o.view.filter = "not found";
+  o.handleInput("/");
+  for (let i = 0; i < 20; i++) o.handleInput("z");
+  assert.deepEqual([agents, events, results], [21, 0, 0]);
+  o.handleInput("esc");
+  o.handleInput("k");
+  assert.deepEqual([events, results], [1, 1]);
+  assert.equal(o.view.follow, false);
+  assert.ok(o.view.scroll > 0);
+  o.handleInput("/");
+  for (const k of "line 3") o.handleInput(k === " " ? "space" : k);
+  o.handleInput("enter");
+  assert.equal(o.view.search, "line 3");
+  assert.equal(o.view.scroll, 4);
+  o.handleInput("n");
+  assert.equal(o.view.scroll, 4);
+  result = "fresh result";
+  assert.match(o.render(80).join("\n"), /fresh result/);
+  assert.equal(agents, 33);
+});
+
+test("AgentsOverlay: refresh reads fresh data and close disposes its timer", async (t) => {
+  sandbox(t);
+  put(meta("a"));
+  let label = "first", renders = 0, closed = 0;
+  const o = new AgentsOverlay({
+    session: "sess-main", agents: () => [meta("a", { role: label })], alive: () => false,
+    events: () => [toolEv("bash", { command: label })], result: () => undefined,
+    parse: (d) => d, rebinds: {}, rowsOnScreen: () => 15, onAction: () => {},
+    done: () => closed++, requestRender: () => renders++, now: () => NOW,
+  }, "a");
+  t.after(() => o.dispose());
+  assert.match(o.render(100).join("\n"), /first/);
+  label = "second";
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.ok(renders >= 1);
+  assert.match(o.render(100).join("\n"), /second/);
+  o.handleInput("q");
+  o.handleInput("q");
+  assert.equal(closed, 1);
+  const afterClose = renders;
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+  assert.equal(renders, afterClose);
+});
+
 function hotkeyOverlay(hotkey: string | undefined, rebinds: Record<string, string> = {}) {
   const state = { closed: 0 };
   const o = new AgentsOverlay({
