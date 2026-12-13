@@ -48,6 +48,10 @@ export function npmRoot(): string {
   return process.env.PI_SUB_NPM_ROOT ?? join(homedir(), ".pi", "agent", "npm", "node_modules");
 }
 
+function lensEntryPoint(): string {
+  return join(npmRoot(), "pi-lens/dist/index.js");
+}
+
 /**
  * Extension/skill arguments for a role. Write-capable roles get pi-lens with
  * its writing side effects disabled; "web" and "playwright" extras map to
@@ -56,7 +60,7 @@ export function npmRoot(): string {
 export function extraExtensions(role: Role, extras: string[]): string[] {
   const argv: string[] = [];
   if (role.writeCapable) {
-    argv.push("-e", join(npmRoot(), "pi-lens/dist/index.js"), "--no-autofix", "--no-autoformat", "--no-tests");
+    argv.push("-e", lensEntryPoint(), "--no-autofix", "--no-autoformat", "--no-tests");
   }
   for (const extra of extras) {
     if (extra === "web") argv.push("-e", join(npmRoot(), "pi-web-access/dist"));
@@ -113,6 +117,10 @@ export function launch(o: LaunchOpts): Meta {
   const missing = GUARD_EXTENSIONS.filter((g) => !existsSync(g));
   if (missing.length > 0) {
     throw new Error(`pi-sub: guard extension missing, not starting an unguarded subagent: ${missing.join(", ")}`);
+  }
+  const lens = lensEntryPoint();
+  if (o.role.writeCapable && !existsSync(lens)) {
+    throw new Error(`pi-sub: pi-lens missing at ${lens}; install or restore pi-lens before launching a write-capable subagent`);
   }
   const id = newId(new Date());
   const dir = join(stateDir(), id);

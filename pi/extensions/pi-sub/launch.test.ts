@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -44,10 +44,10 @@ async function waitFor(what: string, ok: () => boolean, ms = 10000): Promise<voi
 }
 
 /** Full lifecycle: launch, wait for exit.json, return what the wrapper wrote. */
-async function runChild(opts: { task?: string } = {}) {
+async function runChild(opts: { task?: string; role?: Role } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), "pi-sub-cwd-"));
   const meta = launch({
-    role: reader,
+    role: opts.role ?? reader,
     model: "prov/model",
     label: "test launch",
     task: opts.task ?? "do the thing",
@@ -288,6 +288,36 @@ test("malformed stop-request.json yields stopped with no by", async () => {
     assert.equal(exit.how, "stopped");
     assert.equal(exit.by, undefined);
     assert.equal(exit.code, 0);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("write-capable launch rejects missing pi-lens before creating state", () => {
+  const root = sandbox();
+  try {
+    const lens = join(npmRoot(), "pi-lens/dist/index.js");
+    assert.throws(() => launch({
+      role: writer, model: "p/m", label: "missing lens", task: "t", cwd: root,
+      skills: [], extras: [], ownerSession: "s", ownerPid: process.pid, maxMinutes: 5,
+    }), (err: Error) => err.message.includes(`pi-sub: pi-lens missing at ${lens}`) && /install|restore/i.test(err.message));
+    assert.ok(!existsSync(process.env.PI_SUB_STATE_DIR!));
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("write-capable launch uses the present pi-lens entry point", async () => {
+  const root = sandbox();
+  try {
+    const lens = join(npmRoot(), "pi-lens/dist/index.js");
+    mkdirSync(dirname(lens), { recursive: true });
+    writeFileSync(lens, "// synthetic entry point\n");
+    const { meta, exit } = await runChild({ role: writer });
+    assert.equal(exit.how, "done");
+    assert.deepEqual(meta.argv.slice(meta.argv.indexOf(lens) - 1, meta.argv.indexOf(lens) + 4), [
+      "-e", lens, "--no-autofix", "--no-autoformat", "--no-tests",
+    ]);
   } finally {
     cleanup(root);
   }
