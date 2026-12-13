@@ -11,6 +11,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { activity } from "./events.ts";
 import {
   agentFolder,
+  byStartedAt,
   num,
   obj,
   ordinalOf,
@@ -30,7 +31,7 @@ import { keyName, type Action } from "./keys.ts";
 import { launch } from "./launch.ts";
 import { loadRole } from "./roles.ts";
 import { deliverPending, flagText, isPidAlive, stop, Watcher } from "./runtime.ts";
-import { isDelivered, listAgents, orphans, owned, readExit, writeMeta } from "./state.ts";
+import { isDelivered, listAgents, orphans, owned, readExit, writeMeta, type Meta } from "./state.ts";
 import { AgentsOverlay, footerText, panelToken, plain, visibleRows } from "./ui.ts";
 import { tokyoNightPaint } from "./tokyo.ts";
 import { liveModels } from "../session-models/index.ts";
@@ -101,7 +102,7 @@ export default function piSub(pi: ExtensionAPI) {
 
   let watcher: Watcher | undefined;
   let session = "";
-  let refreshFooter: () => void = () => {};
+  let refreshFooter: (agents?: Meta[]) => void = () => {};
 
   const send = (text: string) => {
     pi.sendMessage({ customType: WAKE_TYPE, content: text, display: true }, { triggerTurn: true, deliverAs: "followUp" });
@@ -109,9 +110,9 @@ export default function piSub(pi: ExtensionAPI) {
 
   pi.on("session_start", (_event, ctx) => {
     session = ctx.sessionManager.getSessionId();
-    refreshFooter = () => {
+    refreshFooter = (agents) => {
       if (!ctx.hasUI) return;
-      const mine = visibleRows(listAgents(), session, { showFinished: false, filter: "" }, new Date(), isPidAlive)
+      const mine = visibleRows(agents ?? listAgents(), session, { showFinished: false, filter: "" }, new Date(), isPidAlive)
         .filter((r) => !r.orphan);
       const t = ctx.ui.theme;
       const paint = t ? { fg: (c: string, s: string) => t.fg(c, s), bg: (c: string, s: string) => t.bg(c, s), bold: (s: string) => t.bold(s) } : plain;
@@ -123,7 +124,7 @@ export default function piSub(pi: ExtensionAPI) {
     watcher = undefined;
     // Exits recorded while this session was down are delivered right away.
     deliverPending(session, send);
-    watcher = new Watcher(session, () => refreshFooter(), send);
+    watcher = new Watcher(session, (agents) => refreshFooter(agents), send);
     watcher.start();
     refreshFooter();
     const found = orphans(listAgents(), session, isPidAlive);
@@ -354,7 +355,7 @@ export default function piSub(pi: ExtensionAPI) {
       if ((p.id === undefined) === (p.from === undefined)) {
         throw new Error("pi-sub: pass exactly one of id or from");
       }
-      let adopted;
+      let adopted: Meta[];
       if (p.id !== undefined) {
         adopted = [reown(requireAgent(p.id), session)];
       } else {
@@ -370,10 +371,13 @@ export default function piSub(pi: ExtensionAPI) {
           content: [text(`No agents to adopt for "${who}" (they may have finished and been delivered elsewhere).`)],
         };
       }
+      const ordinals = new Map(owned(listAgents(), session).sort(byStartedAt).map((m, i) => [m.id, i + 1]));
       const lines = adopted.map((m) => {
         const x = readExit(m.id);
         const state = x ? `${x.how}, undelivered` : "running";
-        return `- #${ordinalOf(session, m.id)} ${m.role} (${m.model}) ${state} · ${m.label} · ${agentFolder(m.id)}`;
+        const ordinal = ordinals.get(m.id);
+        if (ordinal === undefined) throw new Error(`pi-sub: agent ${m.id} is not owned by this session`);
+        return `- #${ordinal} ${m.role} (${m.model}) ${state} · ${m.label} · ${agentFolder(m.id)}`;
       });
       return {
         content: [
@@ -394,9 +398,11 @@ export default function piSub(pi: ExtensionAPI) {
     parameters: obj({}, []),
     async execute(_id, _params, _signal, _onUpdate, ctx) {
       const session = ctx.sessionManager.getSessionId();
-      const mine = owned(listAgents(), session).filter((m) => readExit(m.id) === undefined || !isDelivered(m.id));
+      const allMine = owned(listAgents(), session);
+      const ordinals = new Map([...allMine].sort(byStartedAt).map((m, i) => [m.id, i + 1]));
+      const mine = allMine.filter((m) => readExit(m.id) === undefined || !isDelivered(m.id));
       for (const m of mine) writeMeta({ ...m, handoff_from: session });
-      const lines = mine.map((m) => `- #${ordinalOf(session, m.id)} ${m.role} (${m.model}) · ${m.label}`);
+      const lines = mine.map((m) => `- #${ordinals.get(m.id)} ${m.role} (${m.model}) · ${m.label}`);
       const parts = [
         mine.length > 0 ? `Handed off ${mine.length} agent(s) to the next session:` : "No agents to hand off.",
         ...lines,

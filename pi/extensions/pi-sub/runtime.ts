@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, watch } from "node:fs";
 import { join } from "node:path";
 
-import { byStartedAt, ordinalOf } from "./helpers.ts";
+import { byStartedAt } from "./helpers.ts";
 import {
   atomicWrite,
   isDelivered,
@@ -198,11 +198,11 @@ export async function stop(id: string, by: "user" | "main" | "timeout", opts: St
 export function deliverPending(session: string, send: Send): string[] {
   const mine = owned(listAgents(), session).sort(byStartedAt);
   const sent: string[] = [];
-  mine.forEach((m) => {
+  mine.forEach((m, index) => {
+    if (isDelivered(m.id)) return;
     const x = readExit(m.id);
-    if (x === undefined || isDelivered(m.id)) return;
-    // One ordinal scheme everywhere (helpers.ordinalOf): started_at order.
-    const text = wakeText(m, x, ordinalOf(session, m.id));
+    if (x === undefined) return;
+    const text = wakeText(m, x, index + 1);
     send(text);
     markDelivered(m.id);
     sent.push(text);
@@ -245,7 +245,7 @@ function lastEventAt(m: Meta): number {
  */
 export class Watcher {
   private readonly session: string;
-  private readonly onChange: () => void;
+  private readonly onChange: (agents: Meta[]) => void;
   private readonly send: Send;
   private readonly pollMs: number;
   private readonly graceMs: number;
@@ -263,7 +263,7 @@ export class Watcher {
   /** Ids whose timeout stop is in flight: later sweeps skip them until it settles. */
   private readonly stopping = new Set<string>();
 
-  constructor(session: string, onChange: () => void, send: Send, opts: WatcherOpts = {}) {
+  constructor(session: string, onChange: (agents: Meta[]) => void, send: Send, opts: WatcherOpts = {}) {
     this.session = session;
     this.onChange = onChange;
     this.send = send;
@@ -387,11 +387,12 @@ export class Watcher {
           return m;
         }
       });
+      const ordinals = new Map([...mine].sort(byStartedAt).map((m, index) => [m.id, index + 1]));
       mine.forEach((m) => {
         // One bad agent dir (corrupt files, a throwing send) must not stop
         // the others.
         try {
-          if (this.handleAgent(m, ordinalOf(this.session, m.id), now)) changed = true;
+          if (this.handleAgent(m, ordinals.get(m.id)!, now)) changed = true;
         } catch (e) {
           this.report(e);
         }
@@ -411,7 +412,7 @@ export class Watcher {
       for (const map of [this.flagged, this.seen, this.psCache]) {
         for (const id of map.keys()) if (!active.has(id)) map.delete(id);
       }
-      if (changed) this.onChange();
+      if (changed) this.onChange(mine);
     } catch (e) {
       this.report(e); // watching must survive anything a single sweep hits
     } finally {

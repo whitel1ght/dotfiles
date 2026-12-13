@@ -3,6 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 
 import piSub, { resolvePath } from "./index.ts";
@@ -414,6 +416,35 @@ test("stop reports an unknown agent and stops a running one as main", async (t) 
   assert.match(text(result), /do not poll/);
 });
 
+test("bulk adoption and handoff scan once for full owner ordinals", async (t) => {
+  const root = sandbox(t);
+  const { pi, tools } = stubPi();
+  piSub(pi);
+  const old = meta({ id: "old", started_at: "2026-01-01T00:00:00Z" });
+  const a = meta({ id: "a", owner_session: "other", handoff_from: "other" });
+  const b = meta({ id: "b", owner_session: "other", handoff_from: "other" });
+  for (const m of [old, a, b]) writeMeta(m);
+  mark(old.id, { exit: exit("done"), delivered: true });
+  const original = fs.readdirSync;
+  let scans = 0;
+  fs.readdirSync = ((...args: any[]) => { scans++; return (original as any)(...args); }) as typeof fs.readdirSync;
+  syncBuiltinESMExports();
+  try {
+    const adopted = text(await exec(tools[3], { from: "other" }, stubCtx(root)));
+    assert.match(adopted, /#2 worker/);
+    assert.match(adopted, /#3 worker/);
+    assert.equal(scans, 2);
+    scans = 0;
+    const handed = text(await exec(tools[4], {}, stubCtx(root)));
+    assert.match(handed, /#2 worker/);
+    assert.match(handed, /#3 worker/);
+    assert.equal(scans, 1);
+  } finally {
+    fs.readdirSync = original;
+    syncBuiltinESMExports();
+  }
+});
+
 test("handoff marks running and undelivered agents only", async (t) => {
   const root = sandbox(t);
   const { pi, tools } = stubPi();
@@ -499,6 +530,30 @@ test("before_agent_start strips the acp_delegate tools", (t) => {
   setActiveCalls.length = 0;
   handlers.before_agent_start(event, stubCtx("/tmp"));
   assert.deepEqual(setActiveCalls, []);
+});
+
+test("watcher footer callback reuses the sweep scan; standalone refresh scans", (t) => {
+  const root = sandbox(t);
+  const { pi, handlers, commands } = stubPi();
+  piSub(pi);
+  writeMeta(meta({ id: "live", pid: process.pid, owner_pid: process.pid, max_minutes: 0 }));
+  const original = fs.readdirSync;
+  let scans = 0;
+  const atStatus: number[] = [];
+  fs.readdirSync = ((...args: any[]) => { scans++; return (original as any)(...args); }) as typeof fs.readdirSync;
+  syncBuiltinESMExports();
+  try {
+    const ctx = stubCtx(root, { hasUI: true, ui: { setStatus: () => atStatus.push(scans), notify: () => {} } });
+    handlers.session_start({}, ctx);
+    assert.equal(atStatus[0], 2); // recovery and sweep, no footer scan
+    const before = scans;
+    commands.agents.handler("adopt missing", ctx);
+    assert.equal(scans - before, 2); // adoption search and standalone footer
+  } finally {
+    handlers.session_shutdown({});
+    fs.readdirSync = original;
+    syncBuiltinESMExports();
+  }
 });
 
 test("session_start delivers pending runs and lists orphans", async (t) => {

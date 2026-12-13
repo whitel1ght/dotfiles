@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import test from "node:test";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 
 import {
   isDelivered,
@@ -109,6 +111,39 @@ function spawnSleeper(id: string, ignoreTerm = false, seconds = 60, readyFile?: 
   child.unref();
   return child;
 }
+
+test("historical agents require one snapshot per sweep and recovery", async () => {
+  const root = sandbox();
+  const original = fs.readdirSync;
+  let scans = 0;
+  try {
+    for (let i = 0; i < 120; i++) {
+      const m = meta({ id: `history-${String(i).padStart(3, "0")}` });
+      writeMeta(m);
+      writeExit(m.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
+      if (i < 119) markDelivered(m.id);
+    }
+    fs.readdirSync = ((...args: any[]) => { scans++; return (original as any)(...args); }) as typeof fs.readdirSync;
+    syncBuiltinESMExports();
+    const watcher = new Watcher("sess-a", () => {}, () => {}, { ps: () => "" });
+    const start = performance.now();
+    await (watcher as any).sweep();
+    const sweepMs = performance.now() - start;
+    const sweepScans = scans;
+    rmSync(join(stateDir(), "history-119", "delivered"));
+    scans = 0;
+    const recoveryStart = performance.now();
+    deliverPending("sess-a", () => {});
+    const recoveryMs = performance.now() - recoveryStart;
+    console.log(`historical 120: sweep ${sweepScans} scans ${sweepMs.toFixed(1)}ms; recovery ${scans} scans ${recoveryMs.toFixed(1)}ms`);
+    assert.equal(sweepScans, 1);
+    assert.equal(scans, 1);
+  } finally {
+    fs.readdirSync = original;
+    syncBuiltinESMExports();
+    cleanup(root);
+  }
+});
 
 test("formatDur renders 4m12s style durations", () => {
   assert.equal(formatDur((4 * 60 + 12) * 1000), "4m12s");
@@ -304,6 +339,38 @@ test("deliverPending ordinals follow started_at, not id order", () => {
     assert.ok(sent[0].includes("02bb"), "the earlier-started agent is #1");
     assert.match(sent[1], /#2 worker/);
     assert.ok(sent[1].includes("01aa"), "the later-started agent is #2");
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("snapshot numbering includes delivered and newly adopted agents; failed sends retry", async () => {
+  const root = sandbox();
+  try {
+    const old = meta({ id: "z-old", started_at: "2026-10-14T09:00:00Z" });
+    const adopted = meta({ id: "b-adopted", owner_session: "other" });
+    const pending = meta({ id: "a-pending" });
+    for (const m of [old, adopted, pending]) {
+      writeMeta(m);
+      writeExit(m.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
+    }
+    markDelivered(old.id);
+    const sent: string[] = [];
+    let fail = true;
+    const watcher = new Watcher("sess-a", () => {}, (text) => {
+      if (fail) { fail = false; throw new Error("retry"); }
+      sent.push(text);
+    });
+    await (watcher as any).sweep();
+    assert.equal(isDelivered(pending.id), false);
+    writeMeta({ ...adopted, owner_session: "sess-a" });
+    await (watcher as any).sweep();
+    assert.match(sent[0], /#2 worker/);
+    assert.match(sent[1], /#3 worker/);
+    assert.ok(isDelivered(pending.id));
+    assert.ok(isDelivered(adopted.id));
+    await (watcher as any).sweep();
+    assert.equal(sent.length, 2);
   } finally {
     cleanup(root);
   }
@@ -739,7 +806,7 @@ test("Watcher does not re-enter the timeout stop while one is in flight", async 
     const watcher = new Watcher("sess-a", () => {}, () => {}, {
       pollMs: 40,
       graceMs: 1200,
-      ps: (pid) => {
+      ps: () => {
         psCalls++;
         return `node -e sleeper PI_SUB_ID=${m.id}`;
       },
