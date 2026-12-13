@@ -2,6 +2,7 @@
 # Today's plan items joined with live MR, Jira and run-day agent state ("where are we?").
 #
 #   day-status [--date YYYY-MM-DD] [--json]
+#   day-status --slack-context           read-only window and unfiltered plan for slack-check
 #
 # Reads the plan block of $DIARY_DIR/<date>.md (default ~/wiki/diary, today): one entry per
 # top-level `- [m] ...` line between the start-day markers. Per item it adds the MR state from
@@ -19,6 +20,51 @@
 # Tests and stubs: DAY_STATUS_GLAB, DAY_STATUS_JIRA (commands, default glab and jira-api),
 # DAY_STATUS_RETRY_SLEEP (seconds before the retry, default 1).
 set -euo pipefail
+
+if [ "${1:-}" = --slack-context ]; then
+  [ "$#" -eq 1 ] || { echo 'day-status: --slack-context takes no arguments' >&2; exit 2; }
+  exec python3 - <<'PY'
+import datetime
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+try:
+    now = int(os.environ.get('DAY_STATUS_NOW', '') or time.time())
+    local = datetime.datetime.fromtimestamp(now)
+    today = local.date().isoformat()
+    midnight = int(datetime.datetime.combine(local.date(), datetime.time()).timestamp())
+    home = Path.home()
+    diary = Path(os.environ.get('DIARY_DIR') or home / 'wiki/diary') / (today + '.md')
+    cursor = Path(os.environ.get('RUN_DAY_STATE_DIR') or home / '.local/state/run-day') / (today + '.slack-checked')
+    try:
+        value = cursor.read_bytes()
+    except FileNotFoundError:
+        window = midnight
+    else:
+        if not re.fullmatch(rb'[0-9]+\n?', value):
+            raise ValueError('malformed Slack cursor: ' + str(cursor))
+        window = int(value)
+        if window > now:
+            raise ValueError('future Slack cursor: ' + str(cursor))
+    content = diary.read_bytes()
+    start, end = b'<!-- start-day:start -->', b'<!-- start-day:end -->'
+    if content.count(start) != 1 or content.count(end) != 1 or content.index(start) > content.index(end):
+        raise ValueError('missing or malformed plan block: ' + str(diary))
+    first, last = content.index(start), content.index(end) + len(end)
+    if content[last:last+2] == b'\r\n':
+        last += 2
+    elif content[last:last+1] == b'\n':
+        last += 1
+    header = f'today: {today}\nnow: {now}\nlocal midnight: {midnight}\nwindow start: {window}\nplan block:\n'
+    sys.stdout.buffer.write(header.encode() + content[first:last])
+except (OSError, ValueError, OverflowError) as error:
+    print(f'day-status: {error}', file=sys.stderr)
+    sys.exit(1)
+PY
+fi
 
 DIARY_DIR="${DIARY_DIR:-$HOME/wiki/diary}"
 RUN_DAY_STATE_DIR="${RUN_DAY_STATE_DIR:-$HOME/.local/state/run-day}"

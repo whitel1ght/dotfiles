@@ -9,18 +9,16 @@ edit anything, and file no decision.
 
 Each bash call is a new shell: use literal values, not variables from an earlier call.
 
-1. **Window.** Run `date +%F` and `date +%s`; keep both values (today `T`, now `NOW`). The window
-   starts at the Unix seconds in `~/.local/state/run-day/T.slack-checked`; when that file is
-   missing, at local midnight (`date -j -v0H -v0M -v0S +%s`). The day starts at local midnight.
-
-2. **Open Slack lines.** Read the plan block of `~/wiki/diary/T.md` (between
-   `<!-- start-day:start -->` and `<!-- start-day:end -->`). Collect every open line, top-level or
+1. **Window and plan.** Run `day-status --slack-context` once. It reads today's fresh, complete
+   plan block and returns today (`T`), now (`NOW`), local midnight (day start), and window start
+   (the cursor, or midnight when missing). If it fails, change nothing, leave the cursor alone,
+   and report the reason. Collect every open line, top-level or
    child (`[ ]`, `[/]` or `[!]`), that is about a Slack message: one to send ("send the draft in
    Dave's DM (you)", "reply to Nelson", "post in #success"), one to delete, or an answer awaited
    ("asked Dave Berg, waiting"). For each, note the person or channel and its key (the
    `<!-- pN -->` id, else the lowercase ticket key of the line or of its parent).
 
-3. **Search** with the Slack MCP server (registered as `slack`, tools named
+2. **Search** with the Slack MCP server (registered as `slack`, tools named
    `mcp__slack__<tool>`; discover them from a codemode script with `searchTools` /
    `describeNamespace("mcp__slack")` and use only read and search tools). Keep the raw results
    inside the codemode script and return only the finding lines below.
@@ -40,7 +38,7 @@ Each bash call is a new shell: use literal values, not variables from an earlier
    `none` when there is nothing; `failed | <why>` when the server or a search fails.
    A draft cannot be seen: never report `sent` for a line about a draft that was only deleted.
 
-4. **Apply** each finding (the rules of `/run-day` section 3 hold: evidence goes to the agent
+3. **Apply** each finding (the rules of `/run-day` section 3 hold: evidence goes to the agent
    file, the plan line changes only its marker):
    - `sent`: a top-level line: `day-agent note <key> done "sent in Slack: <permalink>"`, then
      `[X]`. A child: tick it `[X]` and run `day-agent note <key> progress "sent: <line text>
@@ -56,7 +54,7 @@ Each bash call is a new shell: use literal values, not variables from an earlier
      this window again, and report the reason.
    Without today's run state (`~/.local/state/run-day/T.md`) change nothing: report only.
 
-5. **Record** the check unless it failed: write `NOW` to `~/.local/state/run-day/T.slack-checked`.
+4. **Record** the check unless it failed: write `NOW` to `~/.local/state/run-day/T.slack-checked`.
 
-6. **Report** in one line: `slack check: 1 sent (ticked), 1 reply, 2 new on the plan`, naming
+5. **Report** in one line: `slack check: 1 sent (ticked), 1 reply, 2 new on the plan`, naming
    each person; `slack check: nothing new` when the finding was `none`.
