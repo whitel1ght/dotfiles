@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Checkpoint local friction sources and drain durable, dated batches."""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+
+
+os.umask(0o077)
+os.environ['FRICTION_LIVE_WORKER'] = '1'
+HOME = Path.home()
+BIN = Path(__file__).resolve().parent
+
+
+def directory(name, default):
+    return Path(os.environ.get(name) or HOME / default)
+
+
+LOG = directory('FRICTION_DIR', '.local/state/friction')
+LIVE = LOG / 'live'
+CHECKPOINT = LIVE / 'checkpoint.json'
+WIKI = directory('FRICTION_WIKI', 'wiki/work/friction')
+RECEIPTS = LIVE / 'ledger/receipts.json'
+PUBLISH = LIVE / 'publish.json'
+ENTRY = re.compile(r'F-[0-9]+\.md|ledger\.md|directions\.md|\.seen-sigs\.tsv')
+RUN = directory('RUN_DAY_DIR', '.local/state/run-day')
+DIARY = directory('DIARY_DIR', 'wiki/diary')
+CHILD = directory('PI_SUB_STATE_DIR', '.local/state/pi-sub')
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+
+
+def save(path, value, *, expected=None):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        try:
+            out.write(value if isinstance(value, bytes) else canonical(value))
+            out.flush()
+            os.fsync(out.fileno())
+        except BaseException:
+            os.unlink(out.name)
+            raise
+    try:
+        if expected is not None:
+            if path.is_symlink() or (digest(path.read_bytes()) if path.exists() else None) != expected.get(path.name):
+                raise CommitConflict(f'{path.name} changed during publication; reconcile with {PUBLISH}')
+        os.replace(out.name, path)
+    finally:
+        Path(out.name).unlink(missing_ok=True)
+
+
+def load(path):
+    return json.loads(path.read_bytes())
+
+
+def execute(name, *args, env=None):
+    binary = os.environ.get(name.upper().replace('-', '_')) or ('git' if name == 'git' else BIN / name)
+    result = subprocess.run([binary, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env=env)
+    if result.returncode:
+        raise subprocess.CalledProcessError(result.returncode, name)
+    return result.stdout
+
+
+def sources():
+    for folder, suffix in [(LOG, '.jsonl'), (RUN, '.md'), (RUN / 'done', '.md'),
+                           (DIARY, '.md'), (DIARY / '.agent', '.md')]:
+        try:
+            files = list(folder.iterdir())
+        except FileNotFoundError:
+            continue
+        for path in files:
+            if path.suffix == suffix and re.fullmatch(r'\d{4}-\d\d-\d\d', path.stem):
+                yield path, 'dated'
+    for folder, kind in [(CHILD, 'child'), (directory('CLAUDE_PROJECTS_DIR', '.claude/projects'), 'claude'),
+                         (directory('PI_SESSIONS_DIR', '.pi/agent/sessions'), 'pi')]:
+        def onerror(exc):
+            if not isinstance(exc, FileNotFoundError):
+                raise exc
+        for base, dirs, names in os.walk(folder, onerror=onerror):
+            if kind != 'pi':
+                if Path(base) == folder:
+                    continue
+                dirs.clear()
+            for name in names:
+                if (name in ('meta.json', 'events.jsonl', 'exit.json') if kind == 'child'
+                        else name.endswith('.jsonl')):
+                    yield Path(base) / name, kind
+
+
+def local_day(stamp):
+    return datetime.fromisoformat(stamp.replace('Z', '+00:00')).astimezone().date().isoformat()
+
+
+def affected(path, kind, old, meta, today):
+    if kind == 'dated':
+        yield path.stem
+    elif kind == 'child':
+        try:
+            yield local_day(load(path.parent / 'meta.json')['started_at'])
+        except FileNotFoundError:
+            # A later meta.json creation is also a discovery event.
+            yield today
+    else:
+        # Read timestamps only from changed transcripts. Include a split last
+        # line on append; the miner, not this index, owns parsing and eligibility.
+        yield today
+        with path.open('rb') as stream:
+            if old and old[0] == meta[0] and 0 < old[1] < meta[1]:
+                stream.seek(old[1] - 1)
+                if stream.read(1) != b'\n':
+                    stream.seek(0)
+            for line in stream:
+                try:
+                    stamp = json.loads(line).get('timestamp')
+                    if isinstance(stamp, str):
+                        yield local_day(stamp)
+                except (ValueError, AttributeError):
+                    continue
+
+
+def discover(state, now, initial=False):
+    today = now.date().isoformat()
+    days = set(state['pending'])
+    cursor = date.fromisoformat(state['day'])
+    while cursor < now.date():
+        days.add(cursor.isoformat())
+        days.add(cursor.isoformat() + '-coach')
+        cursor += timedelta(days=1)
+    if today > state['day']:
+        days.add(today)
+    index = {}
+    failed = False
+    for path, kind in sources():
+        key = str(path)
+        try:
+            stat = path.stat()
+            meta = [stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+            if not initial and state['sources'].get(key) != meta:
+                if kind in ('pi', 'claude'):
+                    # A result can arrive on a different day from its pointer.
+                    days.update(state['unresolved'])
+                for day in affected(path, kind, state['sources'].get(key), meta, today):
+                    if state['first'] <= day <= today:
+                        days.add(day)
+            index[key] = meta
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            if initial:
+                raise
+            # Leave this source uncheckpointed, not the entire day's inputs.
+            failed = True
+    if initial:
+        # Activate after taking the baseline so an append during enumeration
+        # cannot disappear into the baseline after activation.
+        start = datetime.now().astimezone()
+        today = start.date().isoformat()
+        state.update(first=today, day=today, since=start.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'))
+    # Queue and high-water marks are one transaction. A second discovery
+    # while an older job is retrying must not be consumed by that job.
+    changes = dict(day=max(today, state['day']), sources=index, pending=sorted(days))
+    if any(state.get(k) != v for k, v in changes.items()):
+        state.update(changes)
+        save(CHECKPOINT, state)
+    return failed
+
+
+class CommitConflict(ValueError):
+    pass
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def entries(folder):
+    for path in folder.iterdir():
+        if ENTRY.fullmatch(path.name):
+            if path.is_symlink() or not path.is_file():
+                raise CommitConflict(path.name)
+            yield path.name, path.read_bytes()
+
+
+def checked(owned, publishing=None):
+    current = dict(entries(WIKI))
+    status = execute('git', '-C', WIKI, 'status', '--porcelain', '-z', '--no-renames',
+                     '--untracked-files=all', '--ignored', '--', '.')
+    dirty = set()
+    for row in status.split(b'\0'):
+        name = os.fsdecode(row[3:]).removeprefix('work/friction/')
+        if ENTRY.fullmatch(name):
+            if (row[:2] not in (b' M', b'??', b'M ', b'A ') or name not in current
+                    or digest(current[name]) not in (owned.get(name), (publishing or {}).get(name))):
+                raise CommitConflict(name)
+            dirty.add(name)
+    return current, dirty
+
+
+@contextmanager
+def wiki_lock():
+    # Same mkdir lock as friction-ledger. Never wait here or hold it across Pi.
+    lock = WIKI / '.lock'
+    pid = lock / 'pid'
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        # Match the ledger's dead-owner recovery, including a crash before pid creation.
+        identity = lock.stat()
+        try:
+            os.kill(int(pid.read_text()), 0)
+        except ProcessLookupError:
+            pass
+        except (FileNotFoundError, ValueError):
+            if time.time() - lock.stat().st_mtime < 120:
+                raise CommitConflict('ledger busy') from None
+        else:
+            raise CommitConflict('ledger busy')
+        stale = WIKI / f'.lock.stale.{os.getpid()}'
+        lock.rename(stale)
+        if not os.path.samestat(identity, stale.stat()):
+            stale.rename(lock)
+            raise CommitConflict('ledger busy')
+        (stale / 'pid').unlink(missing_ok=True)
+        stale.rmdir()
+        lock.mkdir()
+    try:
+        pid.write_text(str(os.getpid()) + '\n')
+        yield
+    finally:
+        pid.unlink(missing_ok=True)
+        lock.rmdir()
+
+
+def ledger(job, journal, *args):
+    # Run the writer on a private copy. Only its output can establish ownership;
+    # even a concurrent review inside the subprocess window is not a worker edit.
+    recovering = PUBLISH.exists()
+    if not recovering:
+        before, dirty = checked(job['changes'])
+        job['changes'] = {k: job['changes'][k] for k in dirty}
+        job.pop('before', None)
+        with tempfile.TemporaryDirectory(dir=LIVE) as tmp:
+            stage = Path(tmp) / 'wiki'
+            stage.mkdir()
+            for name, data in before.items():
+                (stage / name).write_bytes(data)
+            receipts = Path(tmp) / RECEIPTS.relative_to(LOG)
+            if RECEIPTS.exists():
+                save(receipts, RECEIPTS.read_bytes())
+            result = execute('friction-ledger', *args, env=dict(os.environ, FRICTION_WIKI=str(stage), FRICTION_DIR=tmp))
+            changes = {k: v.decode() for k, v in entries(stage) if before.get(k) != v}
+            tx = dict(owner=str(journal), before={k: digest(before[k]) for k in changes if k in before},
+                      changes=changes, result=result.decode(), receipts=load(receipts) if receipts.exists() else None)
+    else:
+        tx = load(PUBLISH)
+        if tx['owner'] != str(journal):
+            raise CommitConflict('another job publishing')
+    # Preserve exact after-images across partial publication, receipts last.
+    with wiki_lock():
+        after = {k: digest(v.encode()) for k, v in tx['changes'].items()}
+        current, _ = checked(job['changes'], after if recovering else None)
+        if not recovering:
+            if current != before:
+                raise CommitConflict('ledger changed during ' + args[0])
+            save(PUBLISH, tx)
+        for name, text in tx['changes'].items():
+            if not ENTRY.fullmatch(name):
+                raise CommitConflict('invalid publication path')
+            if current.get(name) != text.encode():
+                save(WIKI / name, text.encode(), expected=tx['before'])
+        if tx['receipts'] is not None:
+            save(RECEIPTS, tx['receipts'])
+        job['changes'].update(after)
+        save(journal, job)
+        PUBLISH.unlink()
+    return tx['result'].encode()
+
+
+def process(state, key):
+    day = key[:10]
+    folder = LIVE / 'pending' / key
+    journal = folder / 'job.json'
+    mine = folder / 'mine.json'
+    batch = folder / 'apply.json'
+    reply = folder / 'reply.json'
+    if key not in state['active']:
+        save(journal, {'stage': 'mine', 'changes': {}})
+        state['pending'].remove(key)
+        state['active'].append(key)
+        save(CHECKPOINT, state)
+    job = load(journal)
+
+    def advance(stage):
+        job['stage'] = stage
+        save(journal, job)
+
+    if job['stage'] == 'mine':
+        extra = ['--coach'] if key.endswith('-coach') else []
+        data = json.loads(execute('friction-mine', '--date', day, '--live', '--since', state['since'], *extra))
+        if data['date'] != day or not isinstance(data['pending_pointers'], list):
+            raise ValueError('invalid mine')
+        save(mine, data)
+        advance('apply')
+    if job['stage'] == 'apply':
+        data = json.loads(ledger(job, journal, 'apply', '--date', day, '--mine-json', mine, '--live'))
+        data['date'] = day
+        data['batch_id'] = hashlib.sha256(canonical(data)).hexdigest()
+        save(batch, data)
+        work = [data[k] for k in ('new', 'needs_proposal', 'user_signals')]
+        if not all(isinstance(items, list) for items in work) or not isinstance(data['more_signals'], bool):
+            raise ValueError('invalid apply')
+        advance('classify' if any(work) else 'commit')
+    if job['stage'] == 'classify':
+        result = json.loads(execute('friction-classify', batch))
+        if not isinstance(result, dict) or 'cards' in result:
+            raise ValueError('invalid reply')
+        save(reply, result)
+        advance('ingest')
+    if job['stage'] == 'ingest':
+        try:
+            ledger(job, journal, 'ingest', reply, '--date', day, '--batch', batch)
+        except subprocess.CalledProcessError as exc:
+            if exc.cmd == 'friction-ledger':
+                advance('apply' if exc.returncode == 75 else 'classify')
+            raise
+        advance('commit')
+    apply = load(batch)
+    if job['stage'] == 'commit':
+        if job['changes']:
+            with wiki_lock(), tempfile.TemporaryDirectory(dir=LIVE) as tmp:
+                current, dirty = checked(job['changes'])
+                if dirty:
+                    # wiki-commit rereads whole paths at add and commit. Pin both reads
+                    # to verified bytes so a late hand edit stays in the real worktree.
+                    for name in dirty:
+                        save(Path(tmp) / 'work/friction' / name, current[name])
+                    execute('wiki-commit', '--by', 'pi', '--session', 'friction-live-' + apply['batch_id'],
+                            '-m', 'Update friction for ' + day, '--', *(WIKI / k for k in sorted(dirty)),
+                            env=dict(os.environ, GIT_WORK_TREE=tmp))
+        advance('summary')
+    summary = execute('friction-ledger', 'diary-section', '--date', day, '--mine-json', mine)
+    save(LIVE / 'summary' / (day + '.md'), summary)
+    if not key.endswith('-coach'):
+        unresolved = len(load(mine)['pending_pointers'])
+        if unresolved:
+            state['unresolved'][day] = unresolved
+        else:
+            state['unresolved'].pop(day, None)
+    if apply['more_signals']:
+        state['pending'] = sorted(set(state['pending']) | {day})
+    state['active'].remove(key)
+    save(CHECKPOINT, state)
+    for path in (mine, batch, reply, journal):
+        path.unlink(missing_ok=True)
+    folder.rmdir()
+
+
+def tick(state, now):
+    failures = {}
+    try:
+        if discover(state, now):
+            failures['discovery'] = 'source unavailable or invalid'
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        failures['discovery'] = type(exc).__name__
+    jobs = set(state['pending'] + state['active'])
+    for key in sorted(jobs, key=lambda k: (k.endswith('-coach'), k)):
+        try:
+            process(state, key)
+        except CommitConflict as exc:
+            failures[key] = f'commit conflict: {exc}; review and commit pending friction edits, then retry tick'
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
+            failures[key] = (f'{exc.cmd} exit {exc.returncode}' if isinstance(exc, subprocess.CalledProcessError)
+                             else type(exc).__name__)
+    if state['failures'] != failures:
+        state['failures'] = failures
+        save(CHECKPOINT, state)
+    if failures:
+        print('friction-live: failed:', failures, file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(args):
+    if len(args) == 2 and args[0] == 'summary':
+        day = date.fromisoformat(args[1]).isoformat()
+        try:
+            sys.stdout.buffer.write((LIVE / 'summary' / (day + '.md')).read_bytes())
+        except FileNotFoundError:
+            pass
+        return 0
+    if args == ['status']:
+        if not CHECKPOINT.exists():
+            print('not initialized')
+        else:
+            state = load(CHECKPOINT)
+            print(json.dumps({k: v for k, v in state.items() if k != 'sources'}, sort_keys=True))
+        return 0
+    if args not in (['init'], ['tick']):
+        sys.exit('usage: friction-live init|tick|status|summary YYYY-MM-DD')
+    LIVE.mkdir(parents=True, exist_ok=True)
+    with (LIVE / '.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 0
+        now = datetime.now().astimezone()
+        if args == ['init']:
+            if not CHECKPOINT.exists():
+                day = now.date().isoformat()
+                discover(dict(day=day, pending=[], active=[], unresolved={}, failures={}), now, initial=True)
+            return 0
+        if not CHECKPOINT.exists():
+            sys.exit('friction-live: run init first')
+        return tick(load(CHECKPOINT), now)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

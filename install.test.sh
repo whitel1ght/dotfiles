@@ -25,7 +25,7 @@ run_install() {
     HOME="$SANDBOX" \
     SKILLS_SYNC=0 MACOS_DAEMONS=0 REPY_SETUP=0 DECISIONS_SETUP="${DECISIONS_SETUP:-0}" \
     DECISIONS_TELEGRAM_AGENT="${DECISIONS_TELEGRAM_AGENT:-0}" \
-    FRICTIONS_TICK_AGENT="${FRICTIONS_TICK_AGENT:-0}" \
+    FRICTIONS_TICK_AGENT="${FRICTIONS_TICK_AGENT:-0}" FRICTION_LIVE_AGENT="${FRICTION_LIVE_AGENT:-0}" SDKMAN_SETUP=0 \
     ARTICLES_PICKS_AGENT="${ARTICLES_PICKS_AGENT:-0}" \
     QBIT_TUNNEL_AGENT="${QBIT_TUNNEL_AGENT:-0}" \
     ECFX_TOOLING=0 ZSH_SETUP=0 KEYBOARD_SETUP=0 TMUX_SETUP=0 PROXY_SETUP=0 WIKI_SYNC_AGENT=0 \
@@ -298,6 +298,60 @@ run_ft >/dev/null
 sum_after="$(cd "$SANDBOX" && ls -l .local/bin/frictions .local/bin/friction-cards | shasum; shasum "$FAGENT")"
 [ "$sum_before" = "$sum_after" ] && pass "re-running install leaves the links and the plist unchanged" || fail "re-running install leaves the links and the plist unchanged" "$sum_before / $sum_after"
 [ "$(grep -c "bootstrap.*frictions-tick" "$SANDBOX/launchctl.log" 2>/dev/null)" = "$n" ] && pass "an unchanged tick agent is not reloaded" || fail "an unchanged tick agent is not reloaded" "$(cat "$SANDBOX/launchctl.log")"
+
+# --- live friction agent ----------------------------------------------------------
+echo "friction live agent"
+LAGENT="$SANDBOX/Library/LaunchAgents/local.friction-live.plist"
+[ ! -e "$LAGENT" ] && pass "opt-out writes no live agent" || fail "opt-out" "plist exists"
+mkdir -p "$SANDBOX/live-source/bin" "$SANDBOX/live-source/launchd"
+cp "$TEST_DIR/launchd/friction-live.plist" "$SANDBOX/live-source/launchd/friction-live.plist" 2>/dev/null || :
+printf '#!/bin/bash\necho init >> "$HOME/live-init.log"\n' > "$SANDBOX/live-source/bin/friction-live"
+chmod +x "$SANDBOX/live-source/bin/friction-live"
+run_live() {
+  HOME="$SANDBOX" DOTFILES_DIR="$SANDBOX/live-source" bash -c '
+    log_info() { :; }; log_warn() { echo "$*" >&2; }
+    launchctl() {
+      echo "$*" >> "$HOME/live-launchctl.log"
+      case "$1" in
+        print) [ -e "$HOME/live-loaded" ] ;;
+        bootout) rm -f "$HOME/live-loaded" ;;
+        bootstrap) [ ! -e "$HOME/live-bootstrap-fail" ] || return 1; touch "$HOME/live-loaded" ;;
+        *) return 1 ;;
+      esac
+    }
+    '"$(sed -n '/^setup_friction_live()/,/^}/p' "$SCRIPT")"'
+    setup_friction_live
+  '
+}
+# A failed initialisation must not register the agent.
+printf '#!/bin/bash\nexit 1\n' > "$SANDBOX/live-source/bin/friction-live"
+run_live && fail "failed init prevents bootstrap" "setup succeeded" || pass "failed init prevents bootstrap"
+[ ! -e "$LAGENT" ] && pass "failed init writes no agent" || fail "failed init writes no agent" "plist exists"
+printf '#!/bin/bash\necho init >> "$HOME/live-init.log"\n' > "$SANDBOX/live-source/bin/friction-live"
+run_live
+[ -e "$SANDBOX/live-init.log" ] && pass "initializes before registration" || fail "initializes before registration" "init not run"
+[ -e "$LAGENT" ] && pass "live agent installed" || fail "live agent installed" "missing"
+python3 - "$LAGENT" "$SANDBOX" <<'PYTEST' && pass "valid live plist and schedule" || fail "valid live plist and schedule" "invalid"
+import plistlib,sys
+with open(sys.argv[1], 'rb') as f: p=plistlib.load(f)
+assert p['Label']=='local.friction-live' and p['StartInterval']==1800
+assert p['ProgramArguments']==[sys.argv[2]+'/.local/bin/friction-live','tick']
+assert p['EnvironmentVariables']['PATH'].startswith(sys.argv[2]+'/.local/bin:')
+PYTEST
+assert_contains "$(cat "$SANDBOX/live-launchctl.log" 2>/dev/null)" "bootstrap gui/$(id -u) $LAGENT" "live agent bootstrapped"
+n=$(grep -c 'bootstrap.*friction-live' "$SANDBOX/live-launchctl.log" 2>/dev/null)
+run_live
+[ "$(grep -c 'bootstrap.*friction-live' "$SANDBOX/live-launchctl.log" 2>/dev/null)" = "$n" ] && pass "unchanged loaded live agent not reloaded" || fail "unchanged loaded live agent" "reloaded"
+rm -f "$SANDBOX/live-loaded"
+touch "$SANDBOX/live-bootstrap-fail"
+out=$(run_live 2>&1); status=$?
+[ "$status" -ne 0 ] && pass "failed retry reports failure" || fail "failed retry reports failure" "$out"
+assert_contains "$out" "Could not load $LAGENT" "failed retry warns"
+[ "$(grep -c 'bootstrap.*friction-live' "$SANDBOX/live-launchctl.log" 2>/dev/null)" -eq "$((n + 1))" ] && pass "unloaded live agent retries bootstrap" || fail "unloaded live agent retries bootstrap" "no retry"
+rm -f "$SANDBOX/live-bootstrap-fail"
+run_live
+[ -e "$SANDBOX/live-loaded" ] && pass "subsequent retry registers unchanged agent" || fail "subsequent retry registers unchanged agent" "not loaded"
+[ "$(grep -c 'bootstrap.*friction-live' "$SANDBOX/live-launchctl.log" 2>/dev/null)" -eq "$((n + 2))" ] && pass "successful retry bootstraps once" || fail "successful retry bootstraps once" "unexpected bootstrap count"
 
 # --- articles picks agent ---------------------------------------------------------
 echo "articles picks agent"

@@ -2,7 +2,7 @@
 """Find what a usage coach can teach from: repeated prompts, restated rules, secrets in
 files and concept questions. Prints JSON, read-only, no network, no model.
 
-  coach-mine [--date YYYY-MM-DD]
+  coach-mine [--date YYYY-MM-DD] [--live --since ISO]
 
 Prints {"groups": [...], "concepts": [...]}.
 groups use friction-mine's shape {sig, source, kind, count, keys, confidence, samples,
@@ -25,7 +25,7 @@ Inputs, each overridable for tests:
   FRICTION_WIKI        directions.md lives here           (~/wiki/work/friction)
   COACH_SCAN_DIRS      colon list of dirs scanned for secrets, git-listed
                        (~/wiki:~/projects/dotfiles:~/projects/decisions:~/projects/articles)
-Unreadable files and malformed JSONL lines are skipped silently.
+Legacy scans skip malformed JSONL. Live scans fail except on a partial final line.
 
   coach-mine --commands [--date D] [--since S]
 
@@ -36,7 +36,7 @@ first word of the command (leading VAR=x assignments, sudo and `cd x &&` prefixe
 basename of the program), top 50 by count. Only program names are printed, never arguments.
 """
 import datetime
-import glob
+import hashlib
 import json
 import os
 import re
@@ -52,9 +52,14 @@ MAX_ANSWER = 1500
 MIN_ANSWER = 200
 MAX_SECRET_FILE = 1_000_000
 
-INJECTED_PREFIXES = ("<", "[", "# /", "Base directory", "The daily plugin sent", "Caveat:",
+INJECTED_PREFIXES = ("<", "[", "#", "/", "---", "Base directory", "The daily plugin sent", "Caveat:",
+                     "Run exactly this, once", "You are a subagent", "You are the orchestrator",
+                     "You are running as", "You are a worker", "Recovery notice", "Build my plan for today.",
+                     "Watch my open GitLab MRs", "Sync Jira to the MRs first", "`/start-day` reads Slack",
                      "inbox:", "A GitLab merge request", "This session is being continued")
-INJECTED_ANYWHERE = ("task-notification", "system-reminder", "[daily-event]")
+INJECTED_ANYWHERE = ("task-notification", "system-reminder", "[daily-event]", "<command-", "<local-command-",
+                     "<skill", "<system-", "[daily-wake]", "[pi-sub", "<teammate-message")
+WORKER = re.compile(r"^\s*(?:you are (?:the |a )?friction[- ]classif|friction-(?:classify|live)\b)", re.I)
 SMOKE = re.compile(r"^(reply|say|answer)\b.{0,40}(ok|pong)", re.I)
 ACK_WORDS = set("""yes yeah yep no nope ok okay k sure fine good great nice right correct looks look
     go on ahead continue proceed please thanks thank you done it that this do so lets let's
@@ -135,87 +140,157 @@ def ticket_key(cwd):
     return m[-1] if m else ""
 
 
-def read_turns(path, harness):
-    """Yield dicts {role, text, date, at, line, cwd} for real user prompts and assistant text."""
-    cwd = ""
+def digest(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def epoch(ts):
+    if isinstance(ts, (int, float)):
+        return ts / 1000
+    return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+
+def activation(value):
     try:
-        fh = open(path, errors="replace")
+        if "T" in value:
+            return epoch(value)
+    except (ValueError, TypeError, OverflowError):
+        pass
+    die("--live needs --since ISO")
+
+
+def records(path, strict):
+    try:
+        with open(path, "rb") as fh:
+            for n, line in enumerate(fh, 1):
+                if not line.strip():
+                    continue
+                try:
+                    e = json.loads(line)
+                    if not isinstance(e, dict):
+                        raise ValueError
+                except ValueError:
+                    if strict and line.endswith(b"\n"):
+                        raise ValueError(f"invalid JSON record at line {n}") from None
+                    continue
+                yield n, e
     except OSError:
-        return
-    with fh:
-        for n, line in enumerate(fh, 1):
-            try:
-                e = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(e, dict):
-                continue
-            if harness == "pi":
-                if e.get("type") == "session":
-                    cwd = e.get("cwd") or cwd
-                m = e.get("message")
-                if e.get("type") != "message" or not isinstance(m, dict):
-                    continue
-                role = m.get("role")
-                content = m.get("content")
-                meta = False
-            else:
-                if e.get("type") not in ("user", "assistant") or e.get("isSidechain"):
-                    continue
-                cwd = e.get("cwd") or cwd
-                m = e.get("message")
-                if not isinstance(m, dict):
-                    continue
-                role = m.get("role")
-                content = m.get("content")
-                meta = bool(e.get("isMeta"))
-                if role == "user" and isinstance(content, list) and any(
-                        isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
-                    continue
-            if role not in ("user", "assistant") or meta:
-                continue
-            ts = e.get("timestamp")
-            d = local_date(ts)
-            yield {"role": role, "text": redact(text_of(content).strip()), "date": d, "at": ts, "line": n,
-                   "cwd": cwd, "path": path}
+        if strict:
+            raise
 
 
-def transcripts(since):
+def human(e, m):
+    flags = ("isMeta", "isSidechain", "isCompactSummary", "isVisibleInTranscriptOnly", "isInjected",
+             "isSynthetic", "isGenerated", "isCommand", "isAutomated", "isToolResult", "toolUseResult",
+             "customType", "injected", "generated", "agentId", "isApiErrorMessage", "isCommandExpansion",
+             "isPromptTemplate", "isToolUseResult", "isSystem", "isAutomation", "isAgent", "automated")
+    c = m.get("content")
+    blocks = c if isinstance(c, list) else []
+    if not isinstance(c, str) and not blocks:
+        return False
+    for b in blocks:
+        if not isinstance(b, dict) or b.get("type") not in ("text", "image"):
+            return False
+        if b["type"] == "text" and not realprompt(b.get("text")):
+            return False
+    for obj in (e, m, *blocks):
+        if any(obj.get(k) for k in flags) or obj.get("source") not in (None, "user", "interactive", "human"):
+            return False
+    return realprompt(text_of(c))
+
+
+def messages(path, harness, cutoff):
+    """Shared transcript boundary for friction and coach. Preserve original IDs across replay."""
+    session = os.path.splitext(os.path.basename(path))[0]
+    cwd = ""
+    parent = forked = None
+    first_user = True
+    for n, e in records(path, cutoff is not None):
+        kind = e.get("type")
+        if harness == "pi" and kind == "session":
+            session = e.get("id") or session
+            cwd = e.get("cwd", "")
+            if e.get("parentSession") and e.get("timestamp"):
+                parent = os.path.splitext(os.path.basename(e["parentSession"]))[0].split("_", 1)[-1]
+                forked = epoch(e["timestamp"])
+            continue
+        if kind not in (("message",) if harness == "pi" else ("assistant", "user")):
+            continue
+        m = e.get("message")
+        if not isinstance(m, dict) or (harness == "claude" and kind != m.get("role")):
+            continue
+        ts = e.get("timestamp")
+        sid = e.get("sessionId") or (parent if forked and ts and epoch(ts) < forked else session)
+        if sid.startswith(("friction-live-", "friction-classify-")):
+            continue
+        if m.get("role") == "user":
+            if WORKER.match(text_of(m.get("content"))):
+                if first_user:
+                    return
+                continue
+            first_user = False
+        if cutoff is not None and epoch(ts) < cutoff:
+            continue
+        typed = m.get("role") == "user" and human(e, m)
+        mid = e.get("uuid") or e.get("id") or m.get("id")
+        origin = digest(harness, sid, mid, ts, text_of(m.get("content"))) if typed else None
+        yield dict(e, _session=sid, _cwd=e.get("cwd") or cwd, _line=n, _file=path, _origin=origin)
+
+
+def transcripts(since, strict=False):
     cutoff = datetime.datetime.combine(since, datetime.time.min).timestamp()
     cdir = os.environ.get("CLAUDE_PROJECTS_DIR", os.path.join(HOME, ".claude/projects"))
     pdir = os.environ.get("PI_SESSIONS_DIR", os.path.join(HOME, ".pi/agent/sessions"))
-    found = [(p, "claude") for p in glob.glob(os.path.join(glob.escape(cdir), "*", "*.jsonl"))]
-    found += [(p, "pi") for p in glob.glob(os.path.join(glob.escape(pdir), "**", "*.jsonl"), recursive=True)]
-    for p, h in sorted(found):
-        try:
-            if os.path.getmtime(p) >= cutoff:
-                yield p, h
-        except OSError:
-            continue
+
+    def onerror(exc):
+        if strict and not isinstance(exc, FileNotFoundError):
+            raise exc
+
+    for root, h in ((cdir, "claude"), (pdir, "pi")):
+        for folder, dirs, names in os.walk(root, onerror=onerror):
+            dirs.sort()
+            if h == "claude" and folder != root:
+                dirs.clear()
+            for name in sorted(names):
+                if name.endswith(".jsonl"):
+                    p = os.path.join(folder, name)
+                    try:
+                        if os.path.getmtime(p) >= cutoff:
+                            yield p, h
+                    except OSError:
+                        if strict:
+                            raise
 
 
-def collect(date):
+def collect(date, cutoff):
     """Return (prompts in the window, concept turns on date)."""
     since = date - datetime.timedelta(days=WINDOW_DAYS - 1)
     prompts, concepts = [], []
     seen = set()
-    for path, harness in transcripts(since):
-        session = os.path.splitext(os.path.basename(path))[0]
+    if cutoff is not None:
+        since = max(since, datetime.date.fromtimestamp(cutoff))
+    for path, harness in transcripts(since, cutoff is not None):
         current = None
-        for t in read_turns(path, harness):
+        for e in messages(path, harness, cutoff):
+            m = e["message"]
+            if m.get("role") not in ("user", "assistant"):
+                continue
+            ts = e.get("timestamp")
+            t = dict(role=m.get("role"), text=redact(text_of(m.get("content")).strip()), date=local_date(ts),
+                     at=ts, line=e["_line"], cwd=e["_cwd"], path=path, origin=e["_origin"])
             if t["role"] == "user":
                 current = None
-                if t["date"] is None or not (since <= t["date"] <= date) or not realprompt(t["text"]):
+                if not t["origin"] or t["date"] is None or not (since <= t["date"] <= date):
                     continue
-                p = dict(t, harness=harness, session=session, answer="")
+                p = dict(t, harness=harness, session=e["_session"], answer="")
                 # resumed sessions replay entries with their original timestamp: skip those replays
-                k = (t["at"], t["text"])
+                k = t["origin"]
                 if k in seen:
                     continue
                 seen.add(k)
                 prompts.append(p)
                 current = p
-            elif current is not None and t["text"]:
+            elif t["role"] == "assistant" and current is not None and t["text"]:
                 current["answer"] = t["text"]
     for p in prompts:
         if p["date"] == date:
@@ -263,7 +338,7 @@ def group(sig, kind, items, conf, extra_samples=()):
             samples.append(s)
     return {
         "sig": sig, "source": "user", "kind": kind, "count": len(items),
-        "days": len({i["date"] for i in items}),
+        "days": len({i["date"] for i in items}), "event_ids": [i["origin"] for i in items],
         "keys": sorted({k for k in (ticket_key(i["cwd"]) for i in items) if k}),
         "confidence": conf,
         "samples": (samples + list(extra_samples))[:3 + len(extra_samples)],
@@ -347,11 +422,13 @@ def scan_files():
     return paths
 
 
-def secrets():
+def secrets(cutoff):
     found = {}
     for path in scan_files():
         try:
             if not os.path.isfile(path) or os.path.getsize(path) > MAX_SECRET_FILE:
+                continue
+            if cutoff is not None and (os.path.islink(path) or os.path.getmtime(path) < cutoff):
                 continue
             with open(path, "rb") as fh:
                 data = fh.read()
@@ -360,6 +437,8 @@ def secrets():
         if b"\0" in data[:8000]:
             continue
         for n, line in enumerate(data.decode(errors="replace").splitlines(), 1):
+            if cutoff is not None and (stamp := ZSH_LINE.match(line)) and int(stamp[1]) < cutoff:
+                continue
             for name, rx in SECRET_PATTERNS:
                 if rx.search(line):
                     found.setdefault((name, path), []).append(n)
@@ -368,7 +447,7 @@ def secrets():
         ev = [f"{path}:{n} {name}" for n in lines[:5]]
         out.append({"sig": f"files:secret:{name}:{path}", "source": "files", "kind": "secret",
                     "count": len(lines), "days": 1, "keys": [], "confidence": "high",
-                    "samples": ev[:3], "evidence": ev})
+                    "samples": ev[:3], "evidence": ev, "event_ids": [digest(path, n, name) for n in lines]})
     return out
 
 
@@ -493,18 +572,19 @@ def parse_date(flag, v):
 def main(argv):
     date = datetime.date.today()
     since = None
-    commands = False
+    commands = live = False
     args = list(argv)
     while args:
         a = args.pop(0)
         if a in ("--date", "--since") and args:
-            d = parse_date(a, args.pop(0))
             if a == "--date":
-                date = d
+                date = parse_date(a, args.pop(0))
             else:
-                since = d
+                since = args.pop(0)
         elif a in ("--date", "--since"):
             die(f"{a} needs a value")
+        elif a == "--live":
+            live = True
         elif a == "--commands":
             commands = True
         elif a in ("-h", "--help"):
@@ -512,16 +592,23 @@ def main(argv):
             return
         else:
             die(f"unknown option {a}")
-    if since is not None and not commands:
-        die("--since only works with --commands")
+    if live and commands or since is not None and not (commands or live):
+        die("use --since with either --commands or --live")
     if commands:
-        since = since or date - datetime.timedelta(days=30)
+        since = parse_date("--since", since) if since is not None else date - datetime.timedelta(days=30)
         json.dump({"since": since.isoformat(), "until": date.isoformat(),
                    "commands": command_counts(since, date)}, sys.stdout, separators=(",", ":"))
         print()
         return
-    prompts, today = collect(date)
-    groups = repeats_and_restated(prompts, date) + secrets()
+    cutoff = activation(since or "") if live else None
+    if live and date < datetime.date.fromtimestamp(cutoff):
+        print('{"groups":[],"concepts":[]}')
+        return
+    prompts, today = collect(date, cutoff)
+    groups = repeats_and_restated(prompts, date) + secrets(cutoff)
+    if not live:
+        for g in groups:
+            del g["event_ids"]
     groups.sort(key=lambda g: (-g["count"], g["sig"]))
     json.dump({"groups": groups, "concepts": concept_turns(today)}, sys.stdout, separators=(",", ":"))
     print()

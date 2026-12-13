@@ -61,13 +61,54 @@ run other "$(printf 'y%.0s' $(seq 500))"
 assert_eq "300" "$(sed -n 4p "$FILE" | jq -r '.msg|length')" "msg is cut to 300 chars"
 assert_eq "4" "$(wc -l <"$FILE" | tr -d ' ')" "still one line per event"
 
+echo "friction capture — private pointers only"
+TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+printf '%s\n' "{\"harness\":\"pi\",\"session\":\"session-1\",\"call_id\":\"call-1\",\"tool\":\"bash\",\"ts\":\"$TS\",\"output\":\"do not store\"}" | run capture
+assert_eq '5' "$(wc -l <"$FILE" | tr -d ' ')" "capture appends one pointer"
+assert_eq "capture|pi|session-1|call-1|bash|$TS" "$(tail -n 1 "$FILE" | jq -r '[.kind,.harness,.session,.call_id,.tool,.ts]|join("|")')" "capture preserves identity and timestamp"
+assert_eq 'call_id,harness,kind,session,tool,ts' "$(tail -n 1 "$FILE" | jq -r 'keys|join(",")')" "capture discards all other fields"
+printf '%s\n' '{"harness":"pi","session":"","call_id":"x","tool":"bash","ts":"bad"}' | run capture
+assert_eq '5' "$(wc -l <"$FILE" | tr -d ' ')" "invalid pointer ignored"
+printf '%s\n' '{"harness":"claude","session":"s","call_id":"c","tool":"Bash","ts":"2026-01-01T23:30:00Z"}' | run capture
+assert_eq '1' "$(wc -l <"$DIR/2026-01-02.jsonl" | tr -d ' ')" "pointer dated by occurrence in local time across midnight"
+
+echo "friction — private dated logs"
+mode() { python3 -c 'import os,stat,sys; print(oct(stat.S_IMODE(os.stat(sys.argv[1]).st_mode)))' "$1"; }
+PRIVATE="$SANDBOX/private"
+mkdir -p "$PRIVATE"
+PRIVATE_FILE="$PRIVATE/$TODAY.jsonl"
+printf '%s\n' 'legacy' >"$PRIVATE_FILE"
+chmod 644 "$PRIVATE_FILE"
+printf '%s\n' "{\"harness\":\"pi\",\"session\":\"s\",\"call_id\":\"c\",\"tool\":\"bash\",\"ts\":\"$TS\"}" | TZ=Etc/GMT-3 FRICTION_DIR="$PRIVATE" "$SCRIPT" capture
+assert_eq '0o600' "$(mode "$PRIVATE_FILE")" "capture secures an existing legacy log"
+assert_eq '2' "$(wc -l <"$PRIVATE_FILE" | tr -d ' ')" "capture retains and appends to legacy log"
+chmod 666 "$PRIVATE_FILE"
+TZ=Etc/GMT-3 FRICTION_DIR="$PRIVATE" "$SCRIPT" other 'legacy writer'
+assert_eq '0o600' "$(mode "$PRIVATE_FILE")" "legacy writer secures existing log"
+NEW="$SANDBOX/new"
+(umask 000; TZ=Etc/GMT-3 FRICTION_DIR="$NEW" "$SCRIPT" other 'new legacy log')
+assert_eq '0o600' "$(mode "$NEW/$TODAY.jsonl")" "legacy writer creates private log under permissive umask"
+NEW_CAPTURE="$SANDBOX/new-capture"
+(umask 000; printf '%s\n' "{\"harness\":\"pi\",\"session\":\"s\",\"call_id\":\"c\",\"tool\":\"bash\",\"ts\":\"$TS\"}" | TZ=Etc/GMT-3 FRICTION_DIR="$NEW_CAPTURE" "$SCRIPT" capture)
+assert_eq '0o600' "$(mode "$NEW_CAPTURE/$TODAY.jsonl")" "capture creates private log under permissive umask"
+TARGET="$SANDBOX/target"
+printf 'untouched\n' >"$TARGET"
+chmod 644 "$TARGET"
+LINKDIR="$SANDBOX/link"
+mkdir -p "$LINKDIR"
+ln -s "$TARGET" "$LINKDIR/$TODAY.jsonl"
+printf '%s\n' "{\"harness\":\"pi\",\"session\":\"s\",\"call_id\":\"c\",\"tool\":\"bash\",\"ts\":\"$TS\"}" | TZ=Etc/GMT-3 FRICTION_DIR="$LINKDIR" "$SCRIPT" capture
+TZ=Etc/GMT-3 FRICTION_DIR="$LINKDIR" "$SCRIPT" other 'legacy writer'
+assert_eq '0o644' "$(mode "$TARGET")" "neither writer chmods a symlink target"
+assert_eq 'untouched' "$(<"$TARGET")" "neither writer appends through a symlink"
+
 echo "friction — never breaks the caller"
 mkdir -p "$SANDBOX/ro"; chmod 555 "$SANDBOX/ro"
 (TZ=Etc/GMT-3 FRICTION_DIR="$SANDBOX/ro/sub" "$SCRIPT" other "cannot write" 2>"$SANDBOX/err"); rc=$?
 assert_eq "0" "$rc" "exit 0 when the dir is not writable"
 (TZ=Etc/GMT-3 FRICTION_DIR="$DIR" "$SCRIPT" 2>/dev/null); assert_eq "0" "$?" "exit 0 on missing arguments"
 (TZ=Etc/GMT-3 FRICTION_DIR="$DIR" "$SCRIPT" --bogus 2>/dev/null); assert_eq "0" "$?" "exit 0 on a bad option"
-assert_eq "4" "$(wc -l <"$FILE" | tr -d ' ')" "and nothing is appended for a malformed call"
+assert_eq "5" "$(wc -l <"$FILE" | tr -d ' ')" "and nothing is appended for a malformed call"
 
 echo
 echo "friction: $PASS passed, $FAIL failed"

@@ -508,6 +508,21 @@ export default function daily(pi: ExtensionAPI) {
       () => {},
     );
   };
+  pi.on("tool_execution_end", (event, ctx) => {
+    // Nested calls have no transcript tool-result entry to reconcile against.
+    if (!event.isError || event.parentToolCallId || process.env.FRICTION_LIVE_WORKER) return;
+    try {
+      const id = ctx.sessionManager.getSessionId();
+      if (!id || !event.toolCallId || !event.toolName) return;
+      const child = spawn("friction", ["capture"], { detached: true, stdio: ["pipe", "ignore", "ignore"] });
+      child.on("error", () => {});
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(JSON.stringify({ harness: "pi", session: id, call_id: event.toolCallId, tool: event.toolName, ts: new Date().toISOString() }));
+      child.unref();
+    } catch {
+      // Capture must never interfere with tool execution.
+    }
+  });
   pi.on("session_info_changed", (event) => nameSession((event as { name?: string }).name));
   pi.on("session_start", (event, ctx) => {
     ui = ctx?.ui as Ui;

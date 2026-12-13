@@ -20,6 +20,7 @@
 # 120 chars. `jqdef` prints that same normaliser as a jq function (sig_norm) for
 # friction-mine to reuse.
 set -uo pipefail
+umask 077
 
 FRICTION_DIR="${FRICTION_DIR:-$HOME/.local/state/friction}"
 
@@ -41,7 +42,36 @@ def sig($source; $kind; $msg): "\($source):\($kind):\($msg | sig_norm)";'
 
 sig() { jq -rn --arg s "$1" --arg k "$2" --arg m "$3" "$JQDEF"' sig($s; $k; $m)'; }
 
+append_private() {
+  python3 -c '
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+try:
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        raise ValueError("not a regular file")
+    os.fchmod(fd, 0o600)
+    data = sys.stdin.buffer.read()
+    while data:
+        data = data[os.write(fd, data):]
+finally:
+    os.close(fd)
+' "$1"
+}
+
 case "${1:-}" in
+  capture)
+       [ "$#" -eq 1 ] || exit 0
+       {
+         line=$(jq -cs -e 'select(length == 1) | .[0] | select(type == "object")
+           | select((.harness == "pi" or .harness == "claude") and
+             ([.session,.call_id,.tool] | all(type == "string" and length > 0 and length <= 512)) and
+             (.ts | type == "string" and test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?Z$")))
+           | {kind:"capture",harness,session,call_id,tool,ts}') &&
+         day=$(printf '%s\n' "$line" | python3 -c 'import datetime,json,sys; print(datetime.datetime.fromisoformat(json.load(sys.stdin)["ts"].replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d"))') &&
+         mkdir -p "$FRICTION_DIR" &&
+         printf '%s\n' "$line" | append_private "$FRICTION_DIR/$day.jsonl"
+       } 2>/dev/null || true
+       exit 0 ;;
   jqdef) printf '%s\n' "$JQDEF"; exit 0 ;;
   sig) [ $# -eq 4 ] || { echo "usage: friction sig SOURCE KIND MSG" >&2; exit 0; }
        sig "$2" "$3" "$4"; exit 0 ;;
@@ -68,6 +98,6 @@ msg=$(tr '\n\r\t' '   ' <<<"${pos[*]:1}" | sed 's/  */ /g; s/^ //; s/ $//' | cut
     --arg sig "$(sig "$source" "$kind" "$msg")" \
     '{ts:$ts, harness:$h, source:$s, kind:$k, key:$key, msg:$m, sig:$sig}') &&
   mkdir -p "$FRICTION_DIR" &&
-  printf '%s\n' "$line" >>"$FRICTION_DIR/$(date +%F).jsonl"
+  printf '%s\n' "$line" | append_private "$FRICTION_DIR/$(date +%F).jsonl"
 } 2>/dev/null || true
 exit 0

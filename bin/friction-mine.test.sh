@@ -15,7 +15,7 @@ assert_eq() { [ "$1" = "$2" ] && pass "$3" || fail "$3" "expected [$1] got [$2]"
 
 SANDBOX="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "${SANDBOX:?}"' EXIT
-export TZ=Etc/GMT-3
+export TZ=Etc/GMT-3 HOME="$SANDBOX"
 D=2026-10-15
 FR="$SANDBOX/friction" RD="$SANDBOX/run-day" DY="$SANDBOX/diary" PS="$SANDBOX/pi-sub" CP="$SANDBOX/claude" PI="$SANDBOX/pi" LEDGER="$SANDBOX/ledger.md"
 mkdir -p "$FR" "$RD/done" "$DY" "$PS" "$CP/-proj" "$PI/--proj--"
@@ -376,5 +376,63 @@ OUT=$(mine --date 2026-01-01); assert_eq '{"date":"2026-01-01","user_signals":[]
 mine --date nope >/dev/null; assert_eq "1" "$?" "a bad --date is an error"
 
 echo
+echo 'friction-mine — live'
+live() { mine --live --since 2026-10-15T07:01:00Z --date "$D" "$@"; }
+live >/dev/null && fail 'invalid complete log line fails closed' '' || pass 'invalid complete log line fails closed'
+{ echo '{"ts":"2026-10-15T07:00:59Z","kind":"guard","sig":"old"}'
+  echo '{"ts":"2026-10-15T10:01:00+03:00","kind":"guard","sig":"new"}'
+  echo '{"kind":"capture","harness":"pi","tool":"bash","session":"p1","call_id":"ancient","ts":"2026-10-15T07:00:59Z"}'
+  for id in c1 late late; do echo "{\"kind\":\"capture\",\"harness\":\"pi\",\"tool\":\"bash\",\"session\":\"p1\",\"call_id\":\"$id\",\"ts\":\"2026-10-15T20:59:59Z\"}"; done
+  echo '{"kind":"capture","harness":"claude","tool":"Bash","session":"s1","call_id":"n1","ts":"2026-10-15T07:21:30Z"}'
+} >"$FR/$D.jsonl"
+touch -t 202610150900 "$RD/$D.md" "$DY/$D.md"
+mkdir -p "$DY/.agent"
+printf '## job\n- 09:00 blocked: ancient\n- 10:02 blocked: recent\n' >"$DY/.agent/$D.md"
+mkagent overnight 2026-10-14T07:00:00Z
+echo '{"how":"failed","ended_at":"2026-10-15T07:01:00Z","error":"overnight"}' >"$PS/overnight/exit.json"
+echo '{"how":"failed","ended_at":"2026-10-15T07:00:00Z","error":"ancient"}' >"$PS/a-timeout/exit.json"
+P="$PI/--proj--/2026-10-15T07-00-00-000Z_p1.jsonl"
+{ pm 2026-10-15T07:03:00Z '{"role":"user","content":"stop always generated messages right now"}' | jq -c '.message.isMeta=true'
+  pm 2026-10-15T07:03:01Z '{"role":"user","content":"   # /run-day always generated"}'
+  pm 2026-10-15T07:03:02Z '{"role":"user","content":"never generated"}' | jq -c '.type="custom_message"'
+  pm 2026-10-15T07:03:03Z '{"role":"user","content":[{"type":"text","text":"always typed here"}]}' | jq -c '.id="orig"'
+} >>"$P"
+{ echo '{"type":"session","id":"branch","parentSession":"/fake/2026-10-15_p1.jsonl","timestamp":"2026-10-15T07:04:00Z"}'
+  jq -c 'select(.message.toolCallId=="c1" or .id=="orig")' "$P"
+} >"$PI/--proj--/resume.jsonl"
+{ us 2026-10-15T07:03:00Z 'stop always generated messages right now' | jq -c '.isSidechain=true'
+  us 2026-10-15T07:03:01Z 'never generated' | jq -c '.message.role="assistant"'
+  us 2026-10-15T07:03:02Z 'never generated' | jq -c '.isCompactSummary=true'
+  us 2026-10-15T07:03:03Z 'never generated' | jq -c '.message.content=[{type:"tool_result"},{type:"text",text:"stop always generated messages right now"}]'
+  us 2026-10-15T07:00:59.999Z 'always generated too early'
+  us 2026-10-15T07:10:00Z 'Recovery notice: never generated'
+  for i in $(seq 1 43); do us 2026-10-15T07:10:00Z "always check number $i"; done
+  printf '{"type":'
+} >"$CP/-proj/ordinary.jsonl"
+OUT=$(COACH_MINE="$SANDBOX/coach-fail" live); assert_eq 0 "$?" 'live skips coach and tolerates incomplete tail'
+assert_eq 1 "$(f "$OUT" '.pending_pointers|length')" 'duplicate unresolved pointer pending once; filtered exit resolves'
+assert_eq 1 "$(f "$(grp 'pi:tool_error:bash: <n> failing')" .count)" 'Pi header id reconciled once'
+assert_eq 8 "$(f "$(grp 'claude:tool_error:bash: exit code <n>')" '.event_ids|unique|length')" 'distinct identical failures'
+assert_eq true "$(f "$OUT" 'all(.groups[]; .count==(.event_ids|unique|length)) and any(.groups[]; .kind=="retry")')" 'one stable ID per occurrence including retries'
+assert_eq true "$(f "$OUT" 'any(.groups[];.sig=="new") and any(.groups[];.sig|contains("recent")) and any(.groups[];.sig|contains("overnight")) and all(.groups[];.sig|test("ancient|^old$|generated|outlook|needs you")|not)')" 'activation across logs, diary, run, child exits and corrections'
+assert_eq true "$(f "$OUT" '(.user_signals|length)>40 and all(.user_signals[]; (.origin|length)>0 and (.text|contains("generated")|not))')" 'human signals uncapped with origins'
+assert_eq p1 "$(f "$(sg 'always typed here')" .session)" 'original provenance on resume, once'
+assert_eq yes "$([ "$OUT" = "$(live)" ] && echo yes)" 'stable cumulative replay'
+{ echo '{"type":"session","id":"runner"}'
+  pm 2026-10-15T07:10:00Z '{"role":"user","content":"You are the friction classifier. Always generated"}'
+  pm 2026-10-15T07:10:01Z '{"role":"assistant","errorMessage":"generated worker failure"}'
+} >"$PI/--proj--/worker.jsonl"
+assert_eq yes "$([ "$OUT" = "$(live)" ] && echo yes)" 'worker excluded'
+COACH_MINE="$SANDBOX/coach-fail" live --coach >/dev/null && fail 'coach failure retried' '' || pass 'coach failure retried'
+pm 2026-10-15T21:00:01Z '{"role":"toolResult","toolCallId":"late","toolName":"bash","isError":true,"content":"late failure"}' >>"$P"
+OUT=$(live --coach)
+assert_eq '0|0|true' "$(f "$OUT" '[(.pending_pointers|length),([.groups[]|select(.sig|contains("late failure"))]|length),any(.groups[];.kind=="restated" and (.event_ids|length)==.count)]|join("|")')" 'midnight pointer clears; coach included explicitly'
+OUT=$(live --date 2026-10-16)
+assert_eq 1 "$(f "$(grp 'pi:tool_error:bash: late failure')" .count)" 'late result counted only on transcript date'
+printf 'bad\n' >"$PS/a-retry/events.jsonl"
+live >/dev/null && fail 'broken child log fails closed' '' || pass 'broken child log fails closed'
+: >"$PS/a-retry/events.jsonl"
+printf 'bad\n' >>"$CP/-proj/ordinary.jsonl"
+live >/dev/null && fail 'broken transcript fails closed' '' || pass 'broken transcript fails closed'
 echo "friction-mine: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

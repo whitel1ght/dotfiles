@@ -449,7 +449,10 @@ function fakePi() {
   const commands: Record<string, { handler: (args: string, ctx: unknown) => Promise<void> }> = {};
   const userMessages: { content: string; expand?: boolean }[] = [];
   const pi = {
-    on: (e: string, cb: (event: unknown, ctx: unknown) => unknown) => void (handlers[e] = cb),
+    on: (e: string, cb: (event: unknown, ctx: unknown) => unknown) => {
+      const previous = handlers[e];
+      handlers[e] = previous ? (event, ctx) => { previous(event, ctx); return cb(event, ctx); } : cb;
+    },
     registerTool: (tool: { name: string }) => void (tools[tool.name] = tool as never),
     registerCommand: (name: string, options: never) => void (commands[name] = options),
     registerEntryRenderer: () => {},
@@ -474,6 +477,38 @@ function fakeDotfiles(root: string, playbook = "# /run-day\n") {
   process.env.DOTFILES_DIR = top;
   return top;
 }
+
+test("failed tool ends capture transcript identity outside day ownership", async () => {
+  const { root } = sandbox({ runState: false });
+  const bin = join(root, "bin");
+  const log = join(root, "capture.json");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "friction"), `#!/bin/sh\n[ "$1" = capture ] && /bin/cat > "${log}"\n`);
+  chmodSync(join(bin, "friction"), 0o755);
+  const path = process.env.PATH;
+  process.env.PATH = `${bin}:${path}`;
+  try {
+    const { handlers } = fakePi();
+    handlers.tool_execution_end({ toolName: "bash", toolCallId: "call-1", isError: false }, ctxFor("sess-1"));
+    handlers.tool_execution_end({ toolName: "bash", toolCallId: "call-1/1", parentToolCallId: "call-1", isError: true }, ctxFor("sess-1"));
+    process.env.FRICTION_LIVE_WORKER = "1";
+    handlers.tool_execution_end({ toolName: "bash", toolCallId: "worker-call", isError: true }, ctxFor("sess-1"));
+    delete process.env.FRICTION_LIVE_WORKER;
+    assert.equal(existsSync(log), false);
+    handlers.tool_execution_end({ toolName: "bash", toolCallId: "call-1", isError: true, result: "private" }, ctxFor("sess-1"));
+    await waitFor(log);
+    const pointer = JSON.parse(readFileSync(log, "utf8"));
+    assert.deepEqual(Object.keys(pointer).sort(), ["call_id", "harness", "session", "tool", "ts"]);
+    assert.equal(pointer.session, "sess-1");
+    assert.equal(pointer.call_id, "call-1");
+    assert.equal(pointer.harness, "pi");
+    assert.match(pointer.ts, /Z$/);
+  } finally {
+    process.env.PATH = path;
+    delete process.env.FRICTION_LIVE_WORKER;
+    cleanup(root);
+  }
+});
 
 test("run_day_watch start records the playbook the day runs with", async () => {
   const { root, stateDir } = sandbox();

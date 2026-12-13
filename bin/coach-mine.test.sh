@@ -16,7 +16,7 @@ yn() { jq -e "$2" <<<"$1" >/dev/null 2>&1 && echo yes || echo no; }
 
 SANDBOX="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "${SANDBOX:?}"' EXIT
-export TZ=Etc/GMT-3
+export TZ=Etc/GMT-3 HOME="$SANDBOX"
 D=2026-10-15
 CP="$SANDBOX/claude" PI="$SANDBOX/pi" WIKI="$SANDBOX/wiki" FW="$SANDBOX/friction" ZH="$SANDBOX/zsh_history"
 mkdir -p "$CP/-proj" "$PI/--proj--" "$WIKI/notes" "$FW" "$SANDBOX/repo"
@@ -221,5 +221,19 @@ assert_eq "0|{\"groups\":[],\"concepts\":[]}" "$RC|$(jq -c . <<<"$OUT")" "missin
 "$SCRIPT" --date nope >/dev/null 2>&1; assert_eq "1" "$?" "a bad --date is an error"
 
 echo
+for i in 1 2; do
+  pm "2026-10-15T11:00:0${i}Z" '{"role":"user","content":"always ignore this generated instruction"}' | jq -c '.isInjected=true'
+  pm "2026-10-15T11:00:0${i}Z" '{"role":"user","content":"# The system session\nalways ignore this generated instruction"}'
+done >"$PI/--proj--/injected.jsonl"
+touch -t 202610150900 "$WIKI/notes/leak.md" "$ZH"
+# Remove deliberately corrupt legacy fixture before the strict scan.
+rm "$CP/-proj/s1.jsonl"
+{ us 2026-10-15T10:59:59Z 'run the nightly export for the reports'
+  us 2026-10-15T11:00:00Z 'run the nightly export for the reports'; } >"$CP/-proj/live.jsonl"
+OUT=$(mine --date "$D" --live --since 2026-10-15T11:00:00Z)
+assert_eq yes "$(yn "$OUT" '(.groups|length)==1 and .groups[0].count==2 and (.groups[0].event_ids|unique|length)==2 and .concepts==[]')" 'live cutoff, no generated repeats or old files, stable IDs'
+touch "$WIKI/notes/leak.md"
+OUT=$(mine --date 2026-10-14 --live --since 2026-10-15T11:00:00Z)
+assert_eq yes "$(yn "$OUT" '.groups==[] and .concepts==[]')" 'no snapshot backfill on pre-activation dates'
 echo "coach-mine: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

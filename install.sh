@@ -548,7 +548,7 @@ if [ -f "$DOTFILES_DIR/bin/friction-ledger" ]; then
 fi
 
 # friction records friction events; friction-mine gathers the day's friction for /end-day.
-for f in friction friction-mine; do
+for f in friction friction-mine friction-live friction-classify; do
     if [ -f "$DOTFILES_DIR/bin/$f" ]; then
         create_symlink "$DOTFILES_DIR/bin/$f" "$HOME/.local/bin/$f"
     fi
@@ -729,6 +729,34 @@ setup_frictions_tick() {
 
 if [ "${FRICTIONS_TICK_AGENT:-1}" != "0" ]; then
     setup_frictions_tick || log_warn "could not set up the frictions tick agent"
+fi
+
+# Live friction analysis is independent of the two-minute deck sync.
+setup_friction_live() {
+    local label="local.friction-live" agent
+    [ -x "$DOTFILES_DIR/bin/friction-live" ] || return 1
+    "$DOTFILES_DIR/bin/friction-live" init || return 1
+    agent="$HOME/Library/LaunchAgents/$label.plist"
+    mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+    sed -e "s#__LABEL__#$label#g" -e "s#__HOME__#$HOME#g" \
+        "$DOTFILES_DIR/launchd/friction-live.plist" > "$agent.new" || return 1
+    if ! cmp -s "$agent.new" "$agent"; then
+        mv "$agent.new" "$agent" || return 1
+        launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+    else
+        rm -f "$agent.new"
+        launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 && return 0
+    fi
+    if launchctl bootstrap "gui/$(id -u)" "$agent"; then
+        log_info "Loaded the friction live agent"
+    else
+        log_warn "Could not load $agent"
+        return 1
+    fi
+}
+
+if [ "${FRICTION_LIVE_AGENT:-1}" != "0" ]; then
+    setup_friction_live || log_warn "could not set up the friction live agent"
 fi
 
 # The articles app's daily picks: launchd/articles-picks.plist runs bin/articles-picks-daily

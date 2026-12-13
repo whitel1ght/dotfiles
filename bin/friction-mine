@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Gather one day's friction from the local sources and print it grouped, as JSON.
 #
-#   friction-mine [--date YYYY-MM-DD] [--ledger PATH]
+#   friction-mine [--date YYYY-MM-DD] [--ledger PATH] [--live --since ISO [--coach]]
+#   --live    cumulative from activation, with event IDs and uncapped human signals
+#   --coach   include coach detectors (default only outside live mode)
 #
 #   --date    local date to mine (default today)
 #   --ledger  wiki friction ledger whose `signature` column marks a group as known
@@ -48,9 +50,13 @@ ledger="${FRICTION_LEDGER:-$HOME/wiki/work/friction/ledger.md}"
 die() { echo "friction-mine: $*" >&2; exit 1; }
 
 date_="$(date +%F)"
+live=false coach=false since=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --date) [ $# -ge 2 ] || die "--date needs a value"; date_="$2"; shift ;;
+    --live) live=true ;;
+    --coach) coach=true ;;
+    --since) [ $# -ge 2 ] || die '--since needs a value'; since="$2"; shift ;;
     --ledger) [ $# -ge 2 ] || die "--ledger needs a value"; ledger="$2"; shift ;;
     -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option $1" ;;
@@ -59,6 +65,13 @@ while [ $# -gt 0 ]; do
 done
 [[ "$date_" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || die "--date must be YYYY-MM-DD, got $date_"
 
+if $live; then
+  umask 077
+  [ -n "$since" ] || die '--live needs --since ISO'
+else
+  [ -z "$since" ] && ! $coach || die '--since and --coach require --live'
+  coach=true
+fi
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -x "$here/friction" ]; then FRICTION="$here/friction"; else FRICTION="$(command -v friction)" || die "friction not found"; fi
 if [ -z "${COACH_MINE:-}" ]; then
@@ -92,7 +105,6 @@ def signal($h; $ts; $sess; $cwd; $key; $x; $prev; $lastq; $pint):
   markers($x; $lastq; $pint) as $m
   | select($m | length > 0)
   | {signal: true, harness: $h, ts: $ts, session: $sess, cwd: $cwd, key: $key, text: $x[0:600], prev_assistant: $prev[-300:], markers: $m};
-def realprompt: type == "string" and length > 0 and length <= 3000 and (startswith("<") or startswith("[") or startswith("# /") or startswith("Base directory") or startswith("The daily plugin sent") | not);
 def errkind: if test("unavailable|overloaded|connection error|econn|enotfound|\\b5\\d\\d\\b"; "i") then "service_down"
   elif test("unauthori[sz]ed|\\b40[13]\\b|api key|not logged in|oauth|expired"; "i") then "auth"
   elif test("timed? ?out|timeout"; "i") then "timeout"
@@ -149,9 +161,11 @@ emit() { cat >>"$out/all.jsonl"; }
 
 # friction events
 f="$FRICTION_DIR/$date_.jsonl"
-[ -f "$f" ] && jq -cR --arg f "$f" "$DEF"'fromjson? | select(type == "object" and .kind and .sig) |
+if ! $live && [ -f "$f" ]; then
+  jq -cR --arg f "$f" "$DEF"'fromjson? | select(type == "object" and .kind and .kind != "capture" and .sig) |
   {sig, source: (.source // "unknown"), kind, msg: ((.msg // "") | .[0:200]), key: (.key // ""),
    evidence: "\($f):\(input_line_number)", confidence: "high", ts: (.ts | utc)}' "$f" | emit
+fi
 
 # run state
 for f in "$RUN_DAY_DIR/$date_.md" "$RUN_DAY_DIR/done/$date_.md"; do
@@ -190,11 +204,11 @@ f="$DIARY_DIR/.agent/$date_.md"
   | ($p[2:] | join("\t")) as $l
   | ("\($f):\($p[0])") as $ev
   | ($p[1] | ascii_upcase) as $key
-  | (if ($l | test("^- [0-9]{2}:[0-9]{2} blocked: .+$")) then rec("diary"; "blocked"; ($l | capture("^- [0-9]{2}:[0-9]{2} blocked: (?<r>.+)$").r); $key; $ev; "high") else empty end),
-    (if ($l | test("^- [0-9]{2}:[0-9]{2} note: skipped by user")) then rec("diary"; "other"; ($l | capture("^- [0-9]{2}:[0-9]{2} note: (?<r>skipped by user.*)$").r); $key; $ev; "high") else empty end)' | emit
+  | ((if ($l | test("^- [0-9]{2}:[0-9]{2} blocked: .+$")) then rec("diary"; "blocked"; ($l | capture("^- [0-9]{2}:[0-9]{2} blocked: (?<r>.+)$").r); $key; $ev; "high") else empty end),
+    (if ($l | test("^- [0-9]{2}:[0-9]{2} note: skipped by user")) then rec("diary"; "other"; ($l | capture("^- [0-9]{2}:[0-9]{2} note: (?<r>skipped by user.*)$").r); $key; $ev; "high") else empty end)) | .clock = $l[2:7]' | emit
 
 # pi-sub agents started that day
-if [ -d "$PI_SUB_STATE_DIR" ]; then
+if ! $live && [ -d "$PI_SUB_STATE_DIR" ]; then
   while IFS= read -r d; do
     [ -n "$d" ] || continue
     [ -f "$d/exit.json" ] && jq -c --arg f "$d/exit.json" "$DEF"'
@@ -212,7 +226,7 @@ fi
 
 claude_prog="$DEF"'
 foreach inputs as $e ({f: null, tools: {}, lastq: false, atext: "", int: false, pint: false};
-  (if .f != input_filename then {f: input_filename, tools: {}, lastq: false, atext: "", int: false, pint: false} else . end)
+  (if .f != $e._file then {f: $e._file, tools: {}, lastq: false, atext: "", int: false, pint: false} else . end)
   | ($e | if .type == "user" and (.isMeta | not) then
       (.message.content | if type == "string" then . elif all(.[]; .type != "tool_result") then text else null end) else null end) as $px
   | ($e | [.message.content | arrays | .[] | select(.type == "tool_result" and .is_error == true) | (.content | text) | select(test("doesn.t want to proceed"; "i"))] | length > 0) as $den
@@ -224,48 +238,45 @@ foreach inputs as $e ({f: null, tools: {}, lastq: false, atext: "", int: false, 
     | .tools += ([$e.message.content[]? | select(.type == "tool_use") |
       {key: .id, value: {name, cmd: (.input.command // .input.file_path // .input.pattern // .input.url // (.input | tostring))}}] | from_entries)
   elif $den or ($px | type == "string" and startswith("[Request interrupted")) then .int = true
-  elif ($px | realprompt) then .pint = .int | .int = false
+  elif $e._origin then .pint = .int | .int = false
   else . end;
   . as $st
-  | select($e.timestamp != null and ($e.timestamp | ldate) == $date and ($e.type == "user" or $e.type == "assistant"))
-  | ("\(input_filename):\(input_line_number)") as $ev
-  | ($e.cwd | keyof) as $key
+  | select($e._today)
+  | ("\($e._file):\($e._line)") as $ev
+  | ($e._cwd | keyof) as $key
   | ((if $e.type == "user" and ($e.message.content | type) == "array" then
       ($e.message.content[] | select(.type == "tool_result" and .is_error == true) |
-        ($st.tools[.tool_use_id] // {name: "tool", cmd: ""}) as $t
+        ._id as $call | ($st.tools[.tool_use_id] // {name: "tool", cmd: ""}) as $t
         | (.content | text) as $x
         | if ($x | test("doesn.t want to proceed|requires approval|permission to use|was denied"; "i")) then rec("claude"; "denied"; "\($t.name) denied: \(if ($x | test("Reason: \\[(Git Destructive|Irreversible Local Destruction)\\]")) then "destructive git or rm" elif ($x | test("Reason: \\[[^\\]]+\\]")) then ($x | capture("Reason: \\[(?<tag>[^\\]]+)\\]").tag | ascii_downcase) elif ($x | contains("judged this action dangerous (it gave no explanation)")) then "unexplained" elif ($x | contains("denied by a built-in Claude Code safety check")) then "safety check" else "by user" end)"; $key; $ev; "high")
           elif ($x | startswith("[Request interrupted")) then empty
           elif ($x | split("\n")[0] | test("^Exit code [0-9]+$")) and (($t.cmd | ourtool | not) or ($t.cmd | compound)) then empty
-          else rec("claude"; "tool_error"; "\($t.name): \($x | split("\n")[0])"; $key; $ev; "high") + {file: input_filename, cmd: "\($t.name) \($t.cmd | flat | .[0:200])"} end),
+          else rec("claude"; "tool_error"; "\($t.name): \($x | split("\n")[0])"; $key; $ev; "high") + {file: $st.f, cmd: "\($t.name) \($t.cmd | flat | .[0:200])"} end | .id = $call),
       ($e.message.content[] | select(.type == "text") | .text | select(startswith("[Request interrupted")) | rec("claude"; "interrupt"; .; $key; $ev; "high")),
-      (($e.message.content | text) as $x | select(($e.isMeta | not) and ($x | startswith("<") | not) and ($x | startswith("[") | not) and ($x | correction($st.lastq))) | rec("claude"; "correction"; $x; $key; $ev; "low"))
+      (($e.message.content | text) as $x | select($e._origin and ($x | correction($st.lastq))) | rec("claude"; "correction"; $x; $key; $ev; "low"))
     elif $e.type == "user" and ($e.message.content | type) == "string" then
       ($e.message.content) as $x
       | if ($x | startswith("[Request interrupted")) then rec("claude"; "interrupt"; $x; $key; $ev; "high")
-        elif (($e.isMeta | not) and ($x | startswith("<") | not) and ($x | correction($st.lastq))) then rec("claude"; "correction"; $x; $key; $ev; "low")
+        elif ($e._origin and ($x | correction($st.lastq))) then rec("claude"; "correction"; $x; $key; $ev; "low")
         else empty end
-    else empty end) | . + {ts: ($e.timestamp | utc)}),
-    (select($e.type == "user") | ($e | if (.isMeta | not) then (.message.content | if type == "string" then . elif all(.[]; .type != "tool_result") then text else null end) else null end) as $x
-      | select($x | realprompt)
-      | signal("claude"; $e.timestamp; ($e.sessionId // (input_filename | sub(".*/"; "") | sub("\\.jsonl$"; ""))); ($e.cwd // ""); $key; $x; $st.atext; $st.lastq; $st.pint)))'
+    else empty end) | . + {ts: ($e.timestamp | utc), id: (.id // $e._id)}),
+    (select($e._origin) | signal("claude"; $e.timestamp; $e._session; $e._cwd; $key; ($e.message.content | text); $st.atext; $st.lastq; $st.pint) + {origin: $e._origin}))'
 
 pi_prog="$DEF"'
 foreach inputs as $e ({f: null, tools: {}, cwd: "", lastq: false, atext: "", int: false, pint: false};
-  (if .f != input_filename then {f: input_filename, tools: {}, cwd: "", lastq: false, atext: "", int: false, pint: false} else . end)
-  | if $e.type == "session" then .cwd = ($e.cwd // "")
-  elif $e.message.role == "assistant" then
+  (if .f != $e._file then {f: $e._file, tools: {}, cwd: $e._cwd, lastq: false, atext: "", int: false, pint: false} else . end)
+  | if $e.message.role == "assistant" then
     ([$e.message.content[]? | select(.type == "text") | .text] | join(" ")) as $at
     | .lastq = ($at | rtrimstr(" ") | rtrimstr("\n") | endswith("?"))
     | (if $at != "" then .atext = $at else . end)
     | .int = (($e.message.stopReason // "") == "aborted" or (($e.message.errorMessage // "") | test("abort"; "i")))
     | .tools += ([$e.message.content[]? | select(.type == "toolCall") |
       {key: .id, value: {name, cmd: (.arguments.command // .arguments.path // .arguments.url // (.arguments | tostring))}}] | from_entries)
-  elif $e.message.role == "user" and (($e.message.content | text) | realprompt) then .pint = .int | .int = false
+  elif $e._origin then .pint = .int | .int = false
   else . end;
   . as $st
-  | select($e.type == "message" and $e.timestamp != null and ($e.timestamp | ldate) == $date)
-  | ("\(input_filename):\(input_line_number)") as $ev
+  | select($e._today)
+  | ("\($e._file):\($e._line)") as $ev
   | ($st.cwd | keyof) as $key
   | $e.message as $m
   | ((if $m.role == "toolResult" and $m.isError == true then
@@ -274,29 +285,133 @@ foreach inputs as $e ({f: null, tools: {}, cwd: "", lastq: false, atext: "", int
       | rec("pi"; "tool_error"; "\($t.name): \(if ($t.name | ascii_downcase) == "bash" then ($x | bashdiag($t.cmd)) else ($x | split("\n")[0]) end)"; $key; $ev; "high") + {file: input_filename, cmd: "\($t.name) \($t.cmd | flat | .[0:200])"}
     elif $m.role == "assistant" and ($m.errorMessage // "") != "" then
       rec("pi"; ($m.errorMessage | errkind); $m.errorMessage; $key; $ev; "high")
-    elif $m.role == "user" then
+    elif $e._origin then
       ($m.content | text) as $x
       | select($x | correction($st.lastq)) | rec("pi"; "correction"; $x; $key; $ev; "low")
-    else empty end) | . + {ts: ($e.timestamp | utc)}),
-    (select($m.role == "user") | ($m.content | text) as $x | select($x | realprompt)
-      | signal("pi"; $e.timestamp; (input_filename | sub(".*/"; "") | sub("\\.jsonl$"; "")); $st.cwd; $key; $x; $st.atext; $st.lastq; $st.pint)))'
+    else empty end) | . + {ts: ($e.timestamp | utc), id: $e._id, file: (if .cmd then $st.f else null end)}),
+    (select($e._origin) | signal("pi"; $e.timestamp; $e._session; $st.cwd; $key; ($m.content | text); $st.atext; $st.lastq; $st.pint) + {origin: $e._origin}))'
 
-# transcripts touched on or after the date; jq then filters entries by local date
-mine() {
-  local root="$1" prog="$2" depth="$3"
-  [ -d "$root" ] || return 0
-  find "$root" -maxdepth "$depth" -name '*.jsonl' -newermt "$date_" -print0 2>/dev/null |
-    xargs -0 -n 40 jq -cn --arg date "$date_" "$prog" 2>/dev/null | emit || true
-}
-mine "$CLAUDE_PROJECTS_DIR" "$claude_prog" 2
-mine "$PI_SESSIONS_DIR" "$pi_prog" 3
+# Stream the shared typed transcript reader into the existing jq detectors. No
+# transcript copies on disk. A pointer is a wakeup, never a second observation.
+python3 - "$0" "$date_" "$since" "$out" "$FRICTION_DIR" "$PI_SUB_STATE_DIR" "$claude_prog" "$pi_prog" <<'PY' >"$out/events"
+import collections, datetime, json, runpy, subprocess, sys
+from pathlib import Path
+
+script, day, since, out, logs, children, claude, pi = sys.argv[1:]
+reader = runpy.run_path(str(Path(script).resolve().with_name('coach-mine')))
+digest, epoch, records = (reader[k] for k in ('digest', 'epoch', 'records'))
+date = datetime.date.fromisoformat(day)
+cutoff = reader['activation'](since) if since else None
+pending = set()
+
+
+def eligible(t):
+    return t >= cutoff and datetime.date.fromtimestamp(t) == date
+
+
+def emit(path, n, t, source, kind, msg, key='', sig=None):
+    if eligible(t):
+        ts = datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        print(json.dumps(dict(id=digest(str(path), n), source=source, kind=kind, msg=msg[:200], key=key,
+                              sig=sig, confidence='high', evidence=f'{path}:{n}', ts=ts)))
+
+
+def live_sources():
+    path = Path(logs, day + '.jsonl')
+    if path.exists():
+        for n, e in records(path, True):
+            t = epoch(e['ts'])
+            if not eligible(t):
+                continue
+            if e['kind'] == 'capture':
+                pending.add(digest(e['harness'], e['session'], e['call_id']))
+            else:
+                emit(path, n, t, e.get('source', 'unknown'), e['kind'], e.get('msg', ''), e.get('key', ''), e['sig'])
+
+    # Markdown snapshots lack occurrence times except for the agent diary. Use
+    # file mtime for eligibility and content+ordinal for stable IDs across moves.
+    seen = collections.Counter()
+    for _, e in records(Path(out, 'all.jsonl'), True):
+        path = Path(e['evidence'].rsplit(':', 1)[0])
+        if path.stat().st_mtime < cutoff or date < datetime.date.fromtimestamp(cutoff):
+            continue
+        if 'clock' in e and epoch(day + 'T' + e['clock']) < cutoff:
+            continue
+        key = (day, e.get('clock'), e['source'], e['kind'], e['key'], e['msg'])
+        seen[key] += 1
+        print(json.dumps(dict(e, id=digest(key, seen[key]))))
+
+    if not Path(children).is_dir():
+        return
+    start = max(cutoff, epoch(day + 'T00:00'))
+    for folder in sorted(Path(children).iterdir()):
+        path = folder / 'exit.json'
+        if path.is_file() and path.stat().st_mtime >= start:
+            x = json.loads(path.read_bytes())
+            t = epoch(x['ended_at']) if x.get('ended_at') else path.stat().st_mtime
+            if x['how'] != 'done':
+                if x.get('by') == 'timeout':
+                    emit(path, 1, t, 'pi-sub', 'timeout', 'agent timed out')
+                elif x['how'] == 'stopped':
+                    emit(path, 1, t, 'pi-sub', 'interrupt', 'agent stopped by ' + x.get('by', 'unknown'))
+                else:
+                    error = x.get('error') or 'exit code ' + str(x.get('code'))
+                    emit(path, 1, t, 'pi-sub', 'tool_error', 'agent failed: ' + error)
+        path = folder / 'events.jsonl'
+        if not path.is_file() or path.stat().st_mtime < start:
+            continue
+        meta = json.loads((folder / 'meta.json').read_bytes())
+        for n, e in records(path, True):
+            if e.get('type') == 'auto_retry_start':
+                t = epoch(e.get('timestamp') or e.get('ts') or meta['started_at'])
+                emit(path, n, t, 'pi-sub', 'retry', 'auto retry: ' + e.get('errorMessage', 'unknown'))
+
+
+if since:
+    live_sources()
+else:
+    with open(Path(out, 'all.jsonl')) as f:
+        sys.stdout.write(f.read())
+sys.stdout.flush()
+# A hook just past midnight may refer to a result written just before it.
+first = date - datetime.timedelta(days=1) if pending else date
+files = list(reader['transcripts'](first, bool(since)))
+for h, prog in [('claude', claude), ('pi', pi)]:
+    with subprocess.Popen(['jq', '-cn', prog], stdin=subprocess.PIPE, text=True) as proc:
+        for path, harness in files:
+            if h != harness:
+                continue
+            for e in reader['messages'](path, h, cutoff):
+                m, sid = e['message'], e['_session']
+                today = reader['local_date'](e.get('timestamp')) == date
+                e['_today'] = today
+                e['_id'] = e['_origin'] or digest(h, sid, e.get('uuid') or e.get('id') or e['_line'])
+                if h == 'pi' and m.get('role') == 'toolResult' and m.get('toolCallId'):
+                    e['_id'] = digest(h, sid, m['toolCallId'])
+                    pending.discard(e['_id'])
+                if h == 'claude' and e['type'] == 'user' and isinstance(m.get('content'), list):
+                    for block in m['content']:
+                        if block.get('type') == 'tool_result' and block.get('tool_use_id'):
+                            block['_id'] = digest(h, sid, block['tool_use_id'])
+                            pending.discard(block['_id'])
+                if m.get('role') == 'assistant' or (today and (m.get('role') == 'user' or m.get('isError'))):
+                    print(json.dumps(e), file=proc.stdin)
+    if proc.returncode:
+        sys.exit(1)
+Path(out, 'pending').write_text(json.dumps(sorted(pending)))
+PY
 
 echo '{"groups":[],"concepts":[]}' >"$out/coach.json"
-if [ -n "$COACH_MINE" ] && "$COACH_MINE" --date "$date_" >"$out/coach.raw" 2>/dev/null \
-  && jq -e '(.groups | type) == "array" and (.concepts | type) == "array"' "$out/coach.raw" >/dev/null 2>&1; then
-  mv "$out/coach.raw" "$out/coach.json"
-else
-  echo "friction-mine: coach-mine failed, its groups are left out" >&2
+if $coach; then
+  set -- --date "$date_"
+  if $live; then set -- "$@" --live --since "$since"; fi
+  if [ -n "$COACH_MINE" ] && "$COACH_MINE" "$@" >"$out/coach.raw" 2>/dev/null \
+    && jq -se 'length == 1 and (.[0].groups | type) == "array" and (.[0].concepts | type) == "array"' "$out/coach.raw" >/dev/null 2>&1; then
+    mv "$out/coach.raw" "$out/coach.json"
+  else
+    if $live; then die 'coach-mine failed'; fi
+    echo "friction-mine: coach-mine failed, its groups are left out" >&2
+  fi
 fi
 
 : >"$out/ledger.tsv"
@@ -304,19 +419,22 @@ fi
   for (i = 2; i <= 8; i++) gsub(/^ +| +$/, "", $i)
   print $2 "\t" $3 "\t" $8 }' "$ledger" >"$out/ledger.tsv"
 
-jq -sc --arg date "$date_" --rawfile ledger "$out/ledger.tsv" --slurpfile coach "$out/coach.json" "$DEF"'
+jq -sc --arg date "$date_" --argjson live "$live" --slurpfile pending "$out/pending" --rawfile ledger "$out/ledger.tsv" --slurpfile coach "$out/coach.json" "$DEF"'
   ([$ledger | split("\n")[] | select(length > 0) | split("\t") | {key: .[1], value: {id: .[0], status: .[2]}}] | from_entries) as $led
-  | [.[] | select(.signal | not) | . + {sig: (.sig // sig(.source; .kind; .msg))}] as $recs
-  | ([.[] | select(.signal) | del(.signal)] | map(. + {n: (.markers | length)}) | sort_by([-.n, .ts]) | .[:40] | map(del(.n))) as $signals
+  | ([.[] | select(.signal | not) | . + {sig: (.sig // sig(.source; .kind; .msg))}]
+     | if $live then unique_by(.id) | sort_by(.ts,.evidence) else . end) as $recs
+  | ([.[] | select(.signal) | del(.signal)] | map(. + {n: (.markers | length)})
+     | if $live then unique_by(.origin) else map(del(.origin)) end | sort_by([-.n, .ts])
+     | if $live then . else .[:40] end | map(del(.n))) as $signals
   | ([$recs[] | select(.cmd != null)] | group_by([.file, .cmd])
      | map(select(length >= 3) | .[0] as $f
        | (if $f.source == "pi" and ($f.cmd | test("^bash "; "i")) then $f.msg else $f.cmd end) as $label
-       | rec($f.source; "retry"; "repeated failing command x\(length): \($label)"; $f.key; $f.evidence; $f.confidence)
-         + {evidence_all: [.[].evidence]})
+       | rec($f.source; "retry"; "repeated failing command x\(length): \($label)"; $f.key; ([.[].evidence][:5] | first); $f.confidence)
+         + {id: ("retry:" + $f.id), ts: (if $live then (map(.ts)|max) else null end)})
      | map(. + {sig: sig(.source; .kind; .msg)})) as $rep
   | def known($l): {known: ($l.id // null), ledger_status: ($l.status // null)} + (if $l.status == "fixed" then {regression: true} else {} end);
-    {date: $date, user_signals: $signals, groups: (
-      ([$recs[] | del(.file, .cmd)] + [$rep[] | del(.evidence_all)]
+    (if $live then {pending_pointers: $pending[0]} else {} end) + {date: $date, user_signals: $signals, groups: (
+      ($recs + $rep
        | group_by(.sig)
        | map(. as $g | {
            sig: $g[0].sig, source: $g[0].source, kind: $g[0].kind, count: length,
@@ -324,6 +442,6 @@ jq -sc --arg date "$date_" --rawfile ledger "$out/ledger.tsv" --slurpfile coach 
            confidence: (if any($g[]; .confidence == "high") then "high" else "low" end),
            samples: ([$g[].msg] | unique | .[:3] | map(.[0:200])),
            evidence: ([$g[].evidence] | .[:5]),
-           last_seen: (if all($g[]; .ts != null) then [$g[].ts] | max else null end)} + known($led[$g[0].sig])))
+           last_seen: (if all($g[]; .ts != null) then [$g[].ts] | max else null end)} + (if $live then {event_ids: [$g[].id]} else {} end) + known($led[$g[0].sig])))
       + [($coach[0].groups // [])[] | . + known($led[.sig])]
-      | sort_by([-.count, .sig])), concepts: ($coach[0].concepts // [])}' "$out/all.jsonl"
+      | sort_by([-.count, .sig])), concepts: ($coach[0].concepts // [])}' "$out/events"

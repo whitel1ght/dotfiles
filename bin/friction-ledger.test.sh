@@ -896,6 +896,107 @@ apply 2026-10-19 "$SANDBOX/f4.json" >/dev/null
 assert_eq "regressed" "$(fld F-001 status)" "a group without last_seen regresses as before"
 rm -rf "$FRICTION_WIKI"
 
+# --- live ---------------------------------------------------------------------
+echo "live — cumulative evidence, stale batches and receipts"
+export FRICTION_WIKI="$SANDBOX/live-wiki" FRICTION_DIR="$SANDBOX/state" TZ=UTC
+M="$SANDBOX/mine"; R="$SANDBOX/reply"; BATCH="$SANDBOX/batch"; D=2026-10-12
+live_apply() { "$SCRIPT" apply --live --date "$D" --mine-json "$M"; }
+batch() { live_apply | jq --arg b "$(printf '%064d' "$1")" '.batch_id=$b' >"$BATCH"; }
+ingest_live() { "$SCRIPT" ingest "$R" --date "$D" --batch "$BATCH" >/dev/null; }
+for count in 1 2 2 3; do
+  mine "$M" "$D" "$C|tool_error|high|$count|missing"
+  live_apply >/dev/null || fail 'live apply' "$count"
+  if [ "$count" = 1 ]; then
+    [ ! -e "$FRICTION_WIKI/F-001.md" ] && pass 'live tool threshold' || fail 'live tool threshold' ''
+  else
+    assert_eq "- $D (${count}×): missing — /p/a.jsonl:1, /p/b.jsonl:2" "$(grep "^- $D (" "$FRICTION_WIKI/F-001.md")" 'one cumulative evidence bullet'
+  fi
+done
+"$SCRIPT" set F-001 --status fixed --date "$D"
+live_apply >/dev/null
+assert_eq fixed "$(fld F-001 status)" 'undated replay alone never regresses'
+for n in 4 5; do
+  mine "$M.tmp" "$D" "$C|tool_error|high|$n|missing"
+  jq --arg d "$D" --argjson n "$n" '.groups[0].last_seen=($d+(if $n==4 then "T00:00:00Z" else "T01:00:00Z" end))' "$M.tmp" >"$M"
+  assert_eq 0 "$(live_apply | jq '.new|length')" 'fixed/regressed unclassified is not new'
+  if [ "$n" = 4 ]; then assert_eq fixed "$(fld F-001 status)" 'pre-fix increment'; else assert_eq regressed "$(fld F-001 status)" 'same-day post-fix increment'; fi
+done
+mine "$M" "$D" "$A|auth|high|1|offline"
+live_apply >/dev/null
+D=2026-10-13
+mine "$M.tmp" "$D" "$A|auth|high|1|offline"
+jq '.user_signals=[range(41)|{origin:tostring,harness:"pi",text:"Always use tests"}]' "$M.tmp" >"$M"
+batch 1
+assert_eq '1 40 true' "$(jq -r '[(.needs_proposal|length),(.user_signals|length),.more_signals]|join(" ")' "$BATCH")" 'second day qualifies, signals capped'
+printf '%s\n' '{"items":{"F-002":{"class":"env","diagnosis":"offline"}}}' >"$R"
+before="$(snap)"
+ingest_live 2>/dev/null; assert_eq 1 "$?" 'proposal required'
+jq '.items["F-002"].nofix="outside" | .directions=[{origin:"99",quote:"use tests",rule:"Use tests",scope:"global"}]' "$R" >"$R.bad"
+cp "$R.bad" "$R"; ingest_live 2>/dev/null; assert_eq 1 "$?" 'unknown origin rejected'
+jq '.directions[0] |= (.origin="0" | .quote="other")' "$R.bad" >"$R"
+ingest_live 2>/dev/null; assert_eq 1 "$?" 'quote must be human text'
+for bad in '{}' '{"items":{"F-001":{"class":"script","diagnosis":"wrong id"}}}' '{"items":{"F-002":{"class":"env","diagnosis":"out","nofix":"outside"}},"cards":[]}'; do
+  printf '%s\n' "$bad" >"$R"; ingest_live 2>/dev/null; assert_eq 1 "$?" 'exact candidate coverage, no cards'
+done
+assert_eq "$before" "$(snap)" 'invalid replies mutate nothing'
+jq '.directions[0].origin="0"' "$R.bad" >"$R"
+mkdir "$FRICTION_WIKI/.lock"; echo "$$" >"$FRICTION_WIKI/.lock/pid"
+FRICTION_LOCK_WAIT=0 ingest_live 2>/dev/null; assert_eq 75 "$?" 'busy live ingest'
+rm "$FRICTION_WIKI/.lock/pid"; rmdir "$FRICTION_WIKI/.lock"
+"$SCRIPT" set F-002 --diagnosis changed
+before="$(snap)"; ingest_live 2>/dev/null; assert_eq 75 "$?" 'changed open entry stale'
+assert_eq "$before" "$(snap)" 'stale batch mutates nothing'
+batch 2
+"$SCRIPT" set F-002 --status offered --date "$D"
+jq --arg sha "$(shasum -a 256 "$FRICTION_WIKI/F-002.md" | cut -d' ' -f1)" '.versions["F-002"]=$sha' "$BATCH" >"$BATCH.tmp"
+mv "$BATCH.tmp" "$BATCH"
+ingest_live 2>/dev/null; assert_eq 75 "$?" 'fresh hash cannot authorize offered status'
+assert_eq offered "$(fld F-002 status)" 'offered status preserved'
+"$SCRIPT" set F-002 --status open --date "$D"
+batch 2
+# Interrupt publication after an F-file, before directions and receipts.
+mkdir "$FRICTION_WIKI/directions.md"
+ingest_live 2>/dev/null && fail 'publication failure' ''
+assert_eq wontfix "$(fld F-002 status)" 'interruption occurs after candidate publication'
+[ ! -e "$FRICTION_DIR/live/ledger/receipts.json" ] && pass 'no early receipts' || fail 'no early receipts' ''
+rmdir "$FRICTION_WIKI/directions.md"
+ingest_live; assert_eq 0 "$?" 'interrupted ingest recovers'
+before="$(snap)"; ingest_live; assert_eq 0 "$?" 'successful replay'
+assert_eq "$before" "$(snap)" 'replay changes nothing'
+assert_eq wontfix "$(fld F-002 status)" 'nofix applied'
+assert_eq 1 "$(grep -c '(pi)' "$FRICTION_WIKI/directions.md")" 'one direction, local harness'
+batch 3
+assert_eq '40 false' "$(jq -r '[.user_signals[].origin,.more_signals]|join(" ")' "$BATCH")" 'ignored origins also receipted before cap'
+printf '%s\n' '{"frustrations":[{"origin":"40","what_went_wrong":"lost work","class":"script","sig_hint":"lost work","rung":"script","proposal":"restore"}]}' >"$R"
+ingest_live; assert_eq 0 "$?" 'second signal batch'
+assert_eq 0 "$(live_apply | jq '.user_signals|length')" 'all signals consumed'
+[ ! -e "$FRICTION_WIKI/.ingested/$D" ] && pass 'no legacy marker' || fail 'no legacy marker' ''
+
+"$SCRIPT" set F-003 --status offered --date "$D"
+jq '.user_signals=[{origin:"late",harness:"claude",text:"Always use tests"}]' "$M" >"$M.tmp"; mv "$M.tmp" "$M"
+batch 4
+jq '.frustrations[0] |= (.origin="late" | .proposal="changed")' "$R" >"$R.tmp"; mv "$R.tmp" "$R"
+ingest_live; assert_eq 0 "$?" 'repeated frustration'
+assert_eq restore "$(awk '/^## Proposal/{getline; getline; print}' "$FRICTION_WIKI/F-003.md")" 'unversioned frustration cannot replace offered proposal'
+assert_eq offered "$(fld F-003 status)" 'frustration keeps offered status'
+D=2026-10-14
+jq -n --arg d "$D" '{date:$d,groups:[],user_signals:[{origin:"lag",harness:"pi",text:"lost work",ts:($d+"T10:00:00Z")}]}' >"$M"
+batch 5
+"$SCRIPT" set F-003 --status fixed --date 2026-10-15
+jq '.frustrations[0].origin="lag"' "$R" >"$R.tmp"; mv "$R.tmp" "$R"
+ingest_live; assert_eq 0 "$?" 'delayed frustration adds evidence'
+assert_eq fixed "$(fld F-003 status)" 'delayed human evidence cannot undo a later fix'
+
+mine "$M.tmp" "$D" 'run:blocked:gate|blocked|high|1|gate' 'coach:repeat:sync|repeat|high|6|sync'
+jq '.groups[1].days=3' "$M.tmp" >"$M"
+batch 6
+assert_eq '6 3' "$(fld F-005 window_count) $(fld F-005 window_days)" 'live coach windows preserved'
+assert_eq 'F-004 F-005' "$(jq -r '.versions|keys|join(" ")' "$BATCH")" 'versions cover union of new and needs_proposal'
+printf '%s\n' '{"items":{"F-004":{"class":"script","diagnosis":"gate","proposal":"Change: guard: x → y","rung":"script"},"F-005":{"class":"instruction","diagnosis":"sync"}}}' >"$R"
+ingest_live; assert_eq 0 "$?" 'live proposal and classification'
+assert_eq 'proposed true open' "$(fld F-004 status) $(fld F-004 safety) $(fld F-005 status)" 'proposal preserves safety gate and coach threshold'
+assert_eq 0 "$(live_apply | jq '.versions|length')" 'classified day-one item not resubmitted'
+
 # --- misc ---------------------------------------------------------------------
 echo "misc"
 "$SCRIPT" apply 2>/dev/null; assert_eq "1" "$?" "apply without --date fails"
