@@ -15,9 +15,10 @@ specific to a day run.
 
 The day runs one model pair, not a per-piece choice: this session orchestrates on
 `qwen-token-plan/qwen4-max` (the settings default; if the session is on another model, ask the
-user to switch with `/model` before starting), and every child runs on
-`qwen-token-plan/deepseek-v4.1-flash-1017` — `:max` when the piece is complex
-(`~/.pi/agent/model-selection.md`, § The daily session).
+user to switch with `/model` before starting), and children run on `openai/gpt-6.1-terra`
+(implementation and complex pieces, `:max` when complex) or `openai/gpt-6-luna` (bounded work,
+review rounds, drafting) — never deepseek (user rule, 2026-12-14;
+`~/.pi/agent/model-selection.md`, § The daily session).
 
 ## Paths
 
@@ -233,11 +234,12 @@ For each `auto` item:
    `~/projects/worktrees/<repo>/<KEY>`.
 2. Fill `templates/ticket-brief.md` into `~/.local/state/run-day/scratch/brief-<key>.md`, replacing
    every `{{TOKEN}}`; `grep -c '{{' <file>` must print 0.
-3. Launch on the day's fixed child model, `qwen-token-plan/deepseek-v4.1-flash-1017`, using
-   `qwen-token-plan/deepseek-v4.1-flash-1017:max` when the piece is complex (ambiguous
-   implementation, root-cause debugging, security or compliance review, many files or repos).
+3. Launch on the day's child models: `openai/gpt-6.1-terra` for implementation, using
+   `openai/gpt-6.1-terra:max` when the piece is complex (ambiguous
+   implementation, root-cause debugging, security or compliance review, many files or repos);
+   `openai/gpt-6-luna` for bounded work. Never deepseek (user rule, 2026-12-14).
    Empty `<subagent_models>` list: dispatch nothing and tell the user to repair the pool.
-4. `subagent({role:"worker", model:"qwen-token-plan/deepseek-v4.1-flash-1017", task:<the brief text>, cwd:<worktree>, label:<KEY>})`
+4. `subagent({role:"worker", model:"openai/gpt-6.1-terra", task:<the brief text>, cwd:<worktree>, label:<KEY>})`
    → returns an agent id at once. Implementation is always `worker`; a specialist lens
    (`security-compliance-reviewer`, `vue-expert`, …) is a read-only role you can launch first
    and fold into the brief. Raise `max_minutes` (default 60) for long work.
@@ -454,7 +456,7 @@ reply, no acknowledgement and no decision, ever, also when the digest marks it a
 3. Worktree: reuse the item's, or when it has none or it is gone,
    `glab api "projects/$ENC/merge_requests/$IID" | jq -r .source_branch` and
    `wt add <repo> <KEY> <branch>`.
-4. `subagent({role:"worker", model:"qwen-token-plan/deepseek-v4.1-flash-1017", task:<brief>, cwd:<worktree>, label:<KEY>})` (`:max` for a complex round);
+4. `subagent({role:"worker", model:"openai/gpt-6-luna", task:<brief>, cwd:<worktree>, label:<KEY>})` (`openai/gpt-6.1-terra:max` for a complex round);
    it counts toward the cap of `max_agents`. It fixes locally and drafts a reply; it does not push. Record
    its id as `round=<id>` on the item's run-state line.
 5. When it reports (and its id is still the item's `round=`; otherwise ignore it, step 3), run the

@@ -38,11 +38,13 @@ options, and a model-selection policy never widens the pool.
 - The orchestrator is always `qwen-token-plan/qwen4-max` (`pi/settings.json`'s
   `defaultModel`). A day run never moves to another model; if the session was switched,
   say so and have the user run `/model qwen-token-plan/qwen4-max` before the day starts.
-- Every child — worker, reader and reviewer alike — runs on
-  `qwen-token-plan/deepseek-v4.1-flash-1017`. For a complex piece (ambiguous
-  implementation, root-cause debugging, security or compliance review, architecture,
-  many files or repos) append `:max`; mechanical or bounded work keeps the model's
-  default thinking level.
+- Children run on the two OpenAI models (user rule, 2026-12-14, retiring the 2026-12-07
+  deepseek pin — avoid `qwen-token-plan/deepseek-v4.1-flash-1017`):
+  `openai/gpt-6.1-terra` for implementation, debugging and complex pieces, with `:max`
+  when the piece is complex (ambiguous implementation, root-cause debugging, security
+  or compliance review, architecture, many files or repos); `openai/gpt-6-luna` for
+  bounded work — extraction, checks, review rounds, drafting. Both must be in the live
+  list; if one is missing, use the other for everything and say so.
 
 ## Roles and mechanics
 
