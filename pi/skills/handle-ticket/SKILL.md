@@ -24,7 +24,7 @@ read ticket → multi-agent investigate + brainstorm → [ask only if genuinely 
                               ↓
         /mr-review-multi-agent  ── findings NOT posted ──┐
                               ↓                          │
-      superpowers:receiving-code-review evaluates them ──┘
+      findings evaluated ──┘
                               ↓
      fix what survives → checks → 🌐 re-verify → push → undraft
                               ↓
@@ -517,8 +517,7 @@ without it, and only a local file is written:
 
 ## Phase 9 — Evaluate the findings
 
-Load `superpowers:receiving-code-review` and apply it to the returned findings.
-Its rules govern here: verify before implementing, no performative agreement,
+These rules govern here: verify before implementing, no performative agreement,
 push back with technical reasoning where the finding is wrong.
 
 For **each** finding, do the work of checking it before touching code:
@@ -620,8 +619,7 @@ report.
   agents. Reading your own diff again is not review.
 - **Letting `/mr-review-multi-agent` post.** Its default is to post; you are
   overriding that. Verify it obeyed rather than assuming.
-- **Implementing every finding.** Blind implementation is the failure mode
-  `superpowers:receiving-code-review` exists to prevent. A reviewer that hasn't
+- **Implementing every finding.** Blind implementation is the failure mode to prevent. A reviewer that hasn't
   read the surrounding code can be confidently wrong.
 - **Branching off the current branch.** Always off the resolved default branch,
   freshly pulled.
@@ -660,7 +658,6 @@ report.
 
 - `/fix-jira-bug` — the reproduction-first sibling for ECFX bugs with EMLs.
 - `/mr-review-multi-agent` — Phase 8 (invoked with posting suppressed).
-- `superpowers:receiving-code-review` — Phase 9.
 - `/frontend-panel`, `/python-panel` — richer specialist panels for Phase 1.
 - `/commit-msg`, `/mr-description` — Phase 7.
 - `claude/CLAUDE.md` → Browser — the rule the Phase 6 handoff follows: Chrome

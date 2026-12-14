@@ -30,7 +30,6 @@ Both are accepted for different reasons: `restart-day` is replaced by `/daily-up
 
 ## Hooks
 
-- `hook:superpowers/SessionStart[startup|clear|compact]` — the superpowers pi package (`git:github.com/obra/superpowers`) ships its own `.pi/extensions/superpowers.ts`.
 - `hook:shared/PreToolUse[Bash]` — `pi/extensions/claude-hooks` runs it on pi's `bash` tool.
 - `hook:cache-tax/module:register.ts` — keeps Anthropic's prompt cache warm in Claude Code; Claude-only (pi's providers and caching differ).
 - `hook:daily/SessionStart[startup|clear,compact|resume]` — `pi/extensions/daily` injects run state on every turn (`before_agent_start`).
@@ -55,7 +54,6 @@ These come from the claude.ai account, not the dotfiles, and drive claude.ai's o
 - `skill:google-workspace` — claude.ai Google connector; pi has no such connector.
 - `skill:import-memory` — imports into Claude's account memory; pi's memory is `~/wiki`.
 - `skill:morning` — claude.ai morning-brief artifact; the pi day starts with `/start-day`.
-- `skill:skill-creator` — the `writing-skills` superpowers skill covers it in pi.
 - `skill:built-in-browser` — claude.ai's browser; pi uses `playwright-browser` / `playwright-skill`.
 - `skill:chrome-browser` — as built-in-browser.
 - `skill:computer-use` — claude.ai computer use; no pi equivalent wanted.

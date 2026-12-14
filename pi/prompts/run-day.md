@@ -182,8 +182,7 @@ lock (step 11) holds all other work.
 
 Get what you need for each auto item from the plan line (the ticket key), the repo from `day-agent mrs` or the run state's `mr=` (no agent file: from the
 MR links on the plan line), and `jira-issue <KEY>` (summary, status, assignee, description). If an item needs code work and you cannot tell the repo, class it `wait` and
-file a decision (step 9) asking which one; the answer queues it as `auto`. Anything spanning repos or changing a contract between services is **one** item on the
-heavy route (step 2, last paragraph), not two agents.
+file a decision (step 9) asking which one; the answer queues it as `auto`.
 
 Then wait for the user's go-ahead or edits.
 
@@ -288,10 +287,6 @@ and for approve
 `· review posted, approved`), `needs_you=no`, apply the `memory:` block. On change: apply the note
 or send a fresh worker with the note, then a new decision. On post nothing:
 `day-agent note <key> done "review not posted, user's call"`, then `[X]` (old format: `· note: review not posted, user's call` suffix). Then Keep busy (step 11).
-
-Heavy route (multi-repo or contract change): follow `/orchestrate`'s heavy route as one item — plan
-it under `~/projects/worktrees/.plans/<KEY>/` with the superpowers skills, then dispatch one agent
-per repo **sequentially**, each brief naming the contract file both sides must match.
 
 ## 3. Check before you tick
 

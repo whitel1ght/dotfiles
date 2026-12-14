@@ -179,7 +179,7 @@ Local components:
 
 `settings.json` also declares packages for web search/access, todo lists,
 questions, browser artifacts, context display, memory, background tasks,
-Superpowers skills, Ponytail, pi-lens, Billion Context, and `opencode-pi` (the
+Ponytail, pi-lens, Billion Context, and `opencode-pi` (the
 OpenCode CLI's free models, no OpenCode login). npm declarations are
 unversioned. `pi list` shows configured packages; `pi config` controls discovered
 resources.
