@@ -57,7 +57,10 @@ export const DISCOVERY_DEADLINE_MS = 20_000;
 /** Sixteen plan statements (eight per firm) at a 30s server budget each, plus connect/catalog/identity. */
 export const EXEC_DEADLINE_MS = 540_000;
 export const PLAN_OUTPUT_CAP_BYTES = 256 * 1024;
-export const DISCOVERY_CAP_BYTES = 1024 * 1024;
+// The prod01 namespace runs 150+ pods, so `get pods -o json` overruns 1 MB and the
+// capture would be killed as truncated, indistinguishable from a failed discovery.
+// shortcut: a fixed 8 MB cap, revisit if a namespace's pod list ever approaches it.
+export const DISCOVERY_CAP_BYTES = 8 * 1024 * 1024;
 
 const PROD_EXPLAIN = "EXPLAIN (COSTS TRUE)";
 const STAGING_EXPLAIN = "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)";
