@@ -82,6 +82,9 @@ def main() -> None:
         print("version: %s" % ident[3])
         print("current_user: %s" % ident[4])
         print("transaction_read_only: %s" % read_only)
+        # Flush now: stdout is a pipe (not a tty), so without this the identity
+        # block would stay buffered until after the long ANALYZE plans ran.
+        sys.stdout.flush()
         if read_only != "on":
             stop("STOP: not-read-only", 6)
         if CATALOG_CHECKS:

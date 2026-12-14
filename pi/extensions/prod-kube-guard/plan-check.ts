@@ -72,7 +72,7 @@ export const PINNED_SHA256 = Object.freeze({
   "hourly.sql": "81aab1c54096236c9457bbd9f872a095b0b0e264ef0147d1cc3fab59845f72df",
   "saved.sql": "9579c710b744d674163166a09948bbda32f39f8cf27bf8f32c9c3b01d133347d",
   "README.md": "32c5f0fb7136db60f5b44b88b99082f9f9ff9b3ffc3b0124856739bb6b895f6b",
-  "runner.py": "875e23fb928a550c6ca499a5195ca0a72341f3167ea972d2aa23013a5e4ed973",
+  "runner.py": "428a919738af236730728424b02aa38df4ad79c7ab9731c174dee0c845b03b4b",
 });
 export type PlanSourceName = keyof typeof PINNED_SHA256;
 export type PlanSources = Readonly<Record<PlanSourceName, string>>;
@@ -263,6 +263,12 @@ function extractCatalogCheck(stagingSql: string): string {
 }
 
 function buildStatements(input: PlanInput, sources: PlanSources): PlanStatement[] {
+  // The card binds the orchestration bytes and this function hardcodes their
+  // shape; refuse a re-pinned package whose \set/\ir sequence drifted.
+  assertOrchestrationShape(
+    input.target === "prod01" ? sources["prod01.sql"] : sources["staging01.sql"],
+    input.target,
+  );
   const documents = parseFragment(sources["documents.sql"], "documents.sql");
   const hourly = parseFragment(sources["hourly.sql"], "hourly.sql");
   const saved = parseFragment(sources["saved.sql"], "saved.sql");
@@ -279,6 +285,62 @@ function buildStatements(input: PlanInput, sources: PlanSources): PlanStatement[
     for (const block of saved) out.push(renderStatement(block, year, explainMode, "saved.sql"));
   }
   return out;
+}
+
+const PSQL_SET = /^\\set\s+([A-Za-z_]+)\s+(.*)$/;
+const PSQL_IR = /^\\ir\s+(\S+)$/;
+
+/**
+ * The exact \set/\ir sequence buildStatements hardcodes for each target: per
+ * firm documents(30d), documents(1y), hourly, saved. Any drift, including a
+ * reordered fragment, other days value or extra firm switch, is a fault.
+ */
+function expectedOrchestrationShape(target: PlanTarget): string[] {
+  const shape = [`set explain '${target === "prod01" ? PROD_EXPLAIN : STAGING_EXPLAIN}'`];
+  for (const firm of [":large_firm", ":small_firm"]) {
+    shape.push(
+      `set firm ${firm}`,
+      "set start_at :from_30",
+      "set days 30",
+      "ir documents.sql",
+      "set start_at :from_year",
+      "set days 365",
+      "ir documents.sql",
+      "ir hourly.sql",
+      "ir saved.sql",
+    );
+  }
+  return shape;
+}
+
+/**
+ * Parse the orchestration's psql variables and fragment includes into an ordered
+ * shape and compare it with the hardcoded statement sequence. ON_ERROR_STOP must
+ * stay on; any other \set is part of the shape and must match exactly.
+ */
+export function assertOrchestrationShape(orchestration: string, target: PlanTarget): void {
+  const name = target === "prod01" ? "prod01.sql" : "staging01.sql";
+  const observed: string[] = [];
+  for (const raw of orchestration.split("\n")) {
+    const line = raw.trim();
+    const set = PSQL_SET.exec(line);
+    if (set) {
+      const [, key, value] = set;
+      if (key === "ON_ERROR_STOP") {
+        if (value !== "on") throw new PlanError("bad-fragment", `${name}: ON_ERROR_STOP must stay on`);
+        continue;
+      }
+      observed.push(`set ${key} ${value}`);
+      continue;
+    }
+    const ir = PSQL_IR.exec(line);
+    if (ir) observed.push(`ir ${ir[1]}`);
+  }
+  const expected = expectedOrchestrationShape(target);
+  const same = observed.length === expected.length && observed.every((step, i) => step === expected[i]);
+  if (!same) {
+    throw new PlanError("bad-fragment", `${name}: orchestration \\set/\\ir sequence drifted from the hardcoded plan shape`);
+  }
 }
 
 function generatedBlock(input: PlanInput, statements: readonly PlanStatement[], catalogCheck: string | null): string {
@@ -910,8 +972,15 @@ export type PlanWorkflow = {
   current(): boolean;
 };
 
-const CARD_NOTE =
+const CARD_NOTE_PROD =
   "Option 1 discovers a running ecfx-admin pod and execs the pinned read-only python-stdin plan capture. prod01: estimates only. staging01: ANALYZE only after the V1100 index guard passes. Read-only txn, rollback, 30s/2s budgets.";
+const CARD_NOTE_STAGING =
+  "Approving asserts the staging01 target identity and the V1100 index prebuild. Option 1 execs the pinned read-only capture in a discovered ecfx-admin pod; ANALYZE only after the V1100 index guard passes. prod01: estimates only. Read-only, rollback.";
+
+/** The staging card adds the operator assertion its dropped psql guards used to force. */
+function cardNote(target: PlanTarget): string {
+  return target === "staging01" ? CARD_NOTE_STAGING : CARD_NOTE_PROD;
+}
 
 export function createPlanWorkflow(gate: ApprovalGate, deps: { readonly sources: PlanSources; readonly ttlMs?: number }): PlanWorkflow {
   const ttlMs = deps.ttlMs ?? APPROVAL_TTL_MS;
@@ -951,7 +1020,7 @@ export function createPlanWorkflow(gate: ApprovalGate, deps: { readonly sources:
         argv,
         ttlMs,
         question: `Run the ECFX-20203 ${validated.target} dashboard plan check (firms ${validated.largeFirm}, ${validated.smallFirm})?`,
-        note: CARD_NOTE,
+        note: cardNote(validated.target),
       }, { signal: controller.signal });
       if (approval.retire === "retire-failed") return blocked("card-not-retired");
       if (controller.signal.aborted) return blocked("cancelled");

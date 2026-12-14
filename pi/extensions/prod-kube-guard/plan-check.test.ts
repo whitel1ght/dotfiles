@@ -13,6 +13,7 @@ import type { ExtensionApi, ToolDefinition } from "./host.ts";
 import { createGuardGate, registerProdKubeGuard } from "./index.ts";
 import type { Operations } from "./operations.ts";
 import {
+  assertOrchestrationShape,
   buildDiscoveryArgv,
   buildExecArgv,
   buildPlanScript,
@@ -33,6 +34,7 @@ import {
   pickAdminPod,
   planDigests,
   planVector,
+  PlanError,
   sha256,
   validatePlanInput,
   type PlanChild,
@@ -271,6 +273,50 @@ test("tampered pinned sources and bad inputs fail closed before any script exist
   assert.equal(isFirmId(0), false);
 });
 
+test("tampered orchestration sequences are rejected; the unchanged package passes", () => {
+  assert.doesNotThrow(() => assertOrchestrationShape(SOURCES["prod01.sql"], "prod01"));
+  assert.doesNotThrow(() => assertOrchestrationShape(SOURCES["staging01.sql"], "staging01"));
+  const prod = SOURCES["prod01.sql"];
+  const staging = SOURCES["staging01.sql"];
+  const tampered: readonly [string, string, PlanInput["target"]][] = [
+    ["30d window widened", prod.replace("\\set days 30", "\\set days 31"), "prod01"],
+    ["1y window shortened", prod.replace("\\set days 365", "\\set days 364"), "prod01"],
+    ["fragments reordered", prod.replace("\\ir hourly.sql\n\\ir saved.sql", "\\ir saved.sql\n\\ir hourly.sql"), "prod01"],
+    ["fragment dropped", prod.replace("\\ir saved.sql\n", "", 1), "prod01"],
+    ["firm switch removed", prod.replace("\\set firm :small_firm\n", ""), "prod01"],
+    ["firms swapped", prod
+      .replace(":large_firm", "__TMP__")
+      .replace(":small_firm", ":large_firm")
+      .replace("__TMP__", ":small_firm"), "prod01"],
+    ["explain mode weakened", staging.replace("EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)", "EXPLAIN (ANALYZE, TIMING OFF)"), "staging01"],
+    ["on-error-stop disabled", prod.replace("\\set ON_ERROR_STOP on", "\\set ON_ERROR_STOP off"), "prod01"],
+  ];
+  for (const [label, text, target] of tampered) {
+    assert.notEqual(text, target === "prod01" ? prod : staging, label);
+    assert.throws(
+      () => assertOrchestrationShape(text, target),
+      (error: unknown) => error instanceof PlanError && error.code === "bad-fragment",
+      label,
+    );
+  }
+});
+
+test("the staging card asserts staging identity and prebuild; the prod card does not", async () => {
+  const h = gatedWorkflow();
+  for (const target of ["staging01", "prod01"] as const) {
+    const result = await h.workflow.run({ ...INPUT, target });
+    assert.equal(result.kind, "plans");
+    const note = h.cards.at(-1)!.context.split("\n").find((line) => /V1100/.test(line));
+    assert.ok(note, target);
+    assert.ok(note!.length <= 256, `${target} note is ${note!.length} chars`);
+  }
+  const stagingNote = h.cards[0].context;
+  const prodNote = h.cards[1].context;
+  assert.match(stagingNote, /Approving asserts the staging01 target identity and the V1100 index prebuild/);
+  assert.doesNotMatch(prodNote, /Approving asserts/);
+  assert.doesNotMatch(prodNote, /staging01 target identity/);
+});
+
 test("every generated script is valid Python and keeps the prod ANALYZE refusal", () => {
   for (const target of ["prod01", "staging01"] as const) {
     const script = buildPlanScript({ ...INPUT, target }, SOURCES);
@@ -402,6 +448,11 @@ test("prod01 offline run: read-only txn, estimates only, identity reported, roll
   assert.match(run.stdout, /current_database: fake_db/);
   assert.match(run.stdout, /server_addr: 10\.0\.0\.1/);
   assert.match(run.stdout, /transaction_read_only: on/);
+  // Identity is emitted (and flushed) before the first EXPLAIN runs or prints.
+  const identitySql = sqls.findIndex((sql) => sql.startsWith("SELECT current_database()"));
+  const firstExplain = sqls.findIndex((sql) => sql.startsWith("EXPLAIN"));
+  assert.ok(identitySql >= 0 && firstExplain > identitySql);
+  assert.ok(run.stdout.indexOf("== identity ==") < run.stdout.indexOf("[documents MR-base"));
   assert.match(run.stdout, /\[documents MR-base firm=28 start=2026-12-02 00:00:00 end=2027-01-01 00:00:00\]/);
   assert.match(run.stdout, /DONE\n?$/);
   assert.doesNotMatch(run.stdout, /fakepass|fakeuser|postgresql:/);
