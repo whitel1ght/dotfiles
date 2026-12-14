@@ -46,6 +46,7 @@ export type ToolDefinition = {
       readonly target?: unknown;
       readonly largeFirm?: unknown;
       readonly smallFirm?: unknown;
+      readonly action?: unknown;
     },
     signal: AbortSignal | undefined,
     onUpdate: unknown,
