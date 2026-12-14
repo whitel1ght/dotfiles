@@ -175,7 +175,7 @@ Local components:
 | [session-summary](extensions/session-summary/README.md) | On session end, writes `~/wiki/work/sessions/<date>/<id>.md` (skips subagents, short sessions and the run-day session) |
 | [learning-sessions](extensions/learning-sessions/README.md) | `/learn-mark` and `/learn-save`: a marked session is kept in full in `~/wiki/learning/sessions/` (through `bin/session-save`), again on quit |
 | [claude-hooks](extensions/claude-hooks/README.md) | Runs Claude Code's `PreToolUse` hooks for `Bash` (from enabled plugins and `~/.claude/settings.json`) on pi's `bash` tool, with Claude's input and exit-code contract — the ECFX `/mr-description` gate holds in pi too |
-| [prod-kube-guard](extensions/prod-kube-guard/README.md) | Owner-only `prod_kube_read` of prod01 pods/deployments through deck approval (login + read cards); `child-guard.ts` blocks prod kubectl/preflight/duplo mutations in subagent shells |
+| [prod-kube-guard](extensions/prod-kube-guard/README.md) | Owner-only `prod_kube_read` of prod01 pods/deployments, plus separate `duplo_login` for fixed prod01/staging01 browser sign-in with its own deck card; `child-guard.ts` blocks prod kubectl/preflight/duplo mutations in subagent shells |
 
 `settings.json` also declares packages for web search/access, todo lists,
 questions, browser artifacts, context display, memory, background tasks,

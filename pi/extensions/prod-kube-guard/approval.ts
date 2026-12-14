@@ -75,6 +75,7 @@ export type RequestInput = {
   readonly argv: readonly string[];
   readonly ttlMs: number;
   readonly note?: string;
+  readonly question?: string;
 };
 
 export type RequestOptions = {
@@ -145,6 +146,7 @@ export type ApprovalErrorCode =
   | "bad-argv"
   | "bad-ttl"
   | "bad-note"
+  | "bad-question"
   | "bad-clock"
   | "aborted";
 
@@ -238,10 +240,10 @@ export function freezeRequest(
     throw new ApprovalError("unsupported-input", "request requires { argv, ttlMs }");
   }
   for (const key of Object.keys(input)) {
-    if (key !== "argv" && key !== "ttlMs" && key !== "note") {
+    if (key !== "argv" && key !== "ttlMs" && key !== "note" && key !== "question") {
       throw new ApprovalError(
         "unsupported-input",
-        `${key} is not accepted; pass argv, ttlMs and optional note only`,
+        `${key} is not accepted; pass argv, ttlMs and optional note and question only`,
       );
     }
   }
@@ -262,8 +264,12 @@ export function freezeRequest(
   if (note !== undefined && (typeof note !== "string" || note.length > 256 || !/^[\x20-\x7e]*$/.test(note))) {
     throw new ApprovalError("bad-note", "note must be printable ASCII and at most 256 characters");
   }
+  const question = (input as RequestInput).question;
+  if (question !== undefined && (typeof question !== "string" || question.length === 0 || question.length > 200 || !/^[\x20-\x7e]*$/.test(question))) {
+    throw new ApprovalError("bad-question", "question must be printable ASCII and 1 to 200 characters");
+  }
   const expiresAt = stagedAt + ttlMs;
-  const card = buildCard(requestId, expiresAt, argv, note);
+  const card = buildCard(requestId, expiresAt, argv, note, question);
   return Object.freeze({ requestId, argv, card, ttlMs, stagedAt, expiresAt });
 }
 
@@ -563,7 +569,7 @@ async function execute(
   }
 }
 
-function buildCard(requestId: number, expiresAt: number, argv: readonly string[], note?: string): Card {
+function buildCard(requestId: number, expiresAt: number, argv: readonly string[], note?: string, question?: string): Card {
   const options = Object.freeze([
     APPROVE_OPTION_TEXT,
     DECLINE_OPTION_TEXT,
@@ -578,7 +584,7 @@ function buildCard(requestId: number, expiresAt: number, argv: readonly string[]
     "The gate does not enforce no-shell/no-stdin; those are runner obligations.",
   ].join("\n");
   return Object.freeze({
-    question: "Run this exact command once?",
+    question: question ?? "Run this exact command once?",
     options,
     context,
     source: CARD_SOURCE,

@@ -6,6 +6,7 @@
 
 export type ToolCallEvent = {
   readonly toolName: string;
+  readonly parentToolCallId?: string;
   readonly input: Readonly<Record<string, unknown>>;
 };
 
@@ -40,7 +41,7 @@ export type ToolDefinition = {
   readonly executionMode?: "sequential" | "parallel";
   execute(
     toolCallId: string,
-    params: { readonly resource?: unknown },
+    params: { readonly resource?: unknown; readonly target?: unknown },
     signal: AbortSignal | undefined,
     onUpdate: unknown,
     ctx: ToolExecuteContext,
