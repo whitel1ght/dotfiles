@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -11,6 +11,7 @@ import {
   newId,
   orphans,
   owned,
+  pruneAgents,
   readExit,
   readMeta,
   stateDir,
@@ -121,6 +122,25 @@ test("readExit returns undefined for an unparseable exit.json", () => {
   cleanup(root);
 });
 
+test("readExit reuses the parsed exit until exit.json changes", () => {
+  const root = sandbox();
+  const m = meta();
+  writeMeta(m);
+  assert.equal(readExit(m.id), undefined);
+  writeExit(m.id, { code: 0, signal: null, ended_at: "2026-10-14T10:20:00Z", how: "done" });
+  const first = readExit(m.id);
+  assert.equal(first?.how, "done");
+  // Unchanged on disk: the same object, no second parse.
+  assert.equal(readExit(m.id), first);
+  // Rewritten: picked up.
+  writeExit(m.id, { code: 1, signal: null, ended_at: "2026-10-14T10:21:00Z", how: "failed" });
+  assert.equal(readExit(m.id)?.how, "failed");
+  // Truncated again: "still running", and the stale parse is not returned.
+  writeFileSync(join(stateDir(), m.id, "exit.json"), `{"how":"done","cod`);
+  assert.equal(readExit(m.id), undefined);
+  cleanup(root);
+});
+
 test("listAgents returns every agent sorted by id", () => {
   const root = sandbox();
   const c = meta({ id: "20261014-101500-00cc" });
@@ -139,6 +159,80 @@ test("listAgents returns every agent sorted by id", () => {
   cleanup(root);
 });
 
+test("listAgents re-reads a meta only when its file changed", () => {
+  const root = sandbox();
+  const m = meta();
+  writeMeta(m);
+  const first = listAgents();
+  assert.deepEqual(first, [m]);
+  // Nothing changed on disk: the same parsed object comes back, no re-read.
+  assert.equal(listAgents()[0], first[0]);
+
+  // Our own write invalidates the entry.
+  writeMeta({ ...m, label: "renamed here" });
+  assert.equal(listAgents()[0].label, "renamed here");
+
+  // Another process rewriting the file in place is picked up too.
+  writeFileSync(join(stateDir(), m.id, "meta.json"), JSON.stringify({ ...m, label: "rewritten elsewhere" }));
+  assert.equal(listAgents()[0].label, "rewritten elsewhere");
+
+  // A folder that is gone drops out, cache included.
+  rmSync(join(stateDir(), m.id), { recursive: true, force: true });
+  assert.deepEqual(listAgents(), []);
+  cleanup(root);
+});
+
+test("the meta cache belongs to one state dir: a new one starts empty", () => {
+  const first = sandbox();
+  const id = meta().id;
+  writeMeta(meta());
+  assert.equal(listAgents()[0].label, "implement state store");
+
+  const second = sandbox(); // same id, a different root
+  writeMeta(meta({ label: "other sandbox" }));
+  assert.equal(listAgents()[0].label, "other sandbox");
+
+  cleanup(second);
+  cleanup(first);
+});
+
+test("pruneAgents deletes only finished, delivered runs past the window", () => {
+  const root = sandbox();
+  const now = new Date("2026-10-14T12:00:00Z");
+  const day = 86_400_000;
+  const oldDone = meta({ id: "20261001-100000-00aa" });
+  const oldRunning = meta({ id: "20261001-100000-00bb" });
+  const oldUndelivered = meta({ id: "20261001-100000-00cc" });
+  const recentDone = meta({ id: "20261013-100000-00dd" });
+  for (const m of [oldDone, oldRunning, oldUndelivered, recentDone]) writeMeta(m);
+  for (const id of [oldDone.id, oldUndelivered.id, recentDone.id]) {
+    writeExit(id, { code: 0, signal: null, ended_at: "2026-10-01T10:10:00Z", how: "done" });
+  }
+  markDelivered(oldDone.id);
+  markDelivered(recentDone.id);
+  // The folder's mtime is the delivery time: only that decides the age.
+  const age = (id: string, days: number) => {
+    const at = (now.getTime() - days * day) / 1000;
+    utimesSync(join(stateDir(), id), at, at);
+  };
+  age(oldDone.id, 8);
+  age(oldRunning.id, 8);
+  age(oldUndelivered.id, 8);
+  age(recentDone.id, 1);
+
+  assert.deepEqual(pruneAgents(now, 0), [], "0 disables pruning");
+  assert.deepEqual(pruneAgents(now, 7), [oldDone.id]);
+  // Running and undelivered runs are never deleted, however old they are.
+  assert.deepEqual(
+    listAgents().map((m) => m.id),
+    [oldRunning.id, oldUndelivered.id, recentDone.id].sort(),
+  );
+  for (const kept of [oldRunning, oldUndelivered, recentDone]) {
+    assert.ok(existsSync(join(stateDir(), kept.id)), `${kept.id} kept`);
+  }
+  cleanup(root);
+});
+
 test("orphans excludes live owners and delivered exits", () => {
   const root = sandbox();
   const live = meta({ id: "20261014-101500-01aa" }); // owner alive
@@ -150,9 +244,15 @@ test("orphans excludes live owners and delivered exits", () => {
   markDelivered(deadDelivered.id);
   writeExit(deadUndelivered.id, { code: null, signal: "SIGTERM", ended_at: "2026-10-14T10:31:00Z", how: "stopped", by: "user" });
 
-  const alive = (pid: number) => pid === 2222;
+  const probed: number[] = [];
+  const alive = (pid: number) => {
+    probed.push(pid);
+    return pid === 2222;
+  };
   const found = orphans([live, deadRunning, deadDelivered, deadUndelivered], "sess-b", alive);
   assert.deepEqual(found.map((m) => m.id), [deadRunning.id, deadUndelivered.id]);
+  // A finished, delivered run is never an orphan: no pid probe for it.
+  assert.deepEqual(probed, [2222, 3333, 5555]);
   cleanup(root);
 });
 

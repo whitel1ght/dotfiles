@@ -29,6 +29,12 @@ it to one delivery across reopenings. A child quiet for `idle_minutes` (10) flag
 session; one past `max_minutes` (60) is stopped. Agents whose owner is gone appear as
 orphans in a `session_start` notice and in the window.
 
+A finished, delivered run is deleted at `session_start` once its folder is older than
+`piSub.retentionDays` (default 7; `0` keeps every run). Running and undelivered agents
+are never deleted, so an orphan still waits to be adopted. Metas and exits are parsed
+once and re-read only when the file changes, which keeps listing the folder cheap as
+history grows; every sweep and redraw lists it at most once.
+
 `ctrl+space` toggles the window and `/agents [id]` opens it: `j/k` move, `l` open, `x` stop,
 `m` flag to main, `/` filter, `zf` show finished, `zr` only running, `q` close. Rebind keys under
 `piSub.keys` in settings. The popup is shaded with the `userMessageBg` theme

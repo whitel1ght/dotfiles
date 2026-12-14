@@ -363,6 +363,8 @@ export class AgentsOverlay {
   view: View;
   private readonly deps: OverlayDeps;
   private timer?: ReturnType<typeof setInterval>;
+  /** The list handleInput read, for the render its requestRender triggers. */
+  private frame?: Meta[];
 
   constructor(deps: OverlayDeps, openId?: string) {
     this.deps = deps;
@@ -374,6 +376,13 @@ export class AgentsOverlay {
 
   private rows(all: Meta[]): Row[] {
     return visibleRows(all, this.deps.session, this.view, new Date(this.now()), this.deps.alive);
+  }
+
+  /** The agent list for this redraw: the one the keystroke already read, if any. */
+  private listed(): Meta[] {
+    const all = this.frame ?? this.deps.agents();
+    this.frame = undefined;
+    return all;
   }
 
   private now(): number {
@@ -400,6 +409,7 @@ export class AgentsOverlay {
     if (raw === this.deps.hotkey) return this.close();
     const key = translate(raw, this.deps.rebinds, this.view.mode);
     const all = this.deps.agents();
+    this.frame = all;
     const rows = this.rows(all);
     const h = this.deps.rowsOnScreen();
     let log: string[] | undefined;
@@ -417,7 +427,11 @@ export class AgentsOverlay {
     const next = reduce(this.view, key, rows, { page, log });
     this.view = next.view;
     if (next.action?.close) return this.close();
-    if (next.action) this.deps.onAction(next.action);
+    if (next.action) {
+      this.deps.onAction(next.action);
+      // A stop or flag changes what the next redraw must show: read again.
+      this.frame = undefined;
+    }
     this.deps.requestRender();
   }
 
@@ -427,7 +441,7 @@ export class AgentsOverlay {
   }
 
   render(width: number): string[] {
-    const all = this.deps.agents();
+    const all = this.listed();
     const rows = this.rows(all);
     const h = this.deps.rowsOnScreen();
     const r = this.inAgent() ? this.opened(rows, all) : undefined;

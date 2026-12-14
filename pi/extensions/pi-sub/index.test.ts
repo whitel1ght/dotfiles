@@ -545,7 +545,7 @@ test("watcher footer callback reuses the sweep scan; standalone refresh scans", 
   try {
     const ctx = stubCtx(root, { hasUI: true, ui: { setStatus: () => atStatus.push(scans), notify: () => {} } });
     handlers.session_start({}, ctx);
-    assert.equal(atStatus[0], 2); // recovery and sweep, no footer scan
+    assert.equal(atStatus[0], 3); // prune, recovery and sweep, no footer scan
     const before = scans;
     commands.agents.handler("adopt missing", ctx);
     assert.equal(scans - before, 2); // adoption search and standalone footer
@@ -644,6 +644,38 @@ test("owner sampler: private local days, bounded retention, transient lag and se
     assert.equal(readFileSync(join(dir, "notes.jsonl"), "utf8"), "");
     handlers.session_shutdown({ reason: "reload" });
     assert.ok(cleared.mock.calls.some(c => c.arguments[0] === second.result));
+  } finally {
+    handlers.session_shutdown({});
+  }
+});
+
+test("session_start prunes finished runs past piSub.retentionDays", (t) => {
+  const root = sandbox(t);
+  const agentDir = join(root, "agent");
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ piSub: { retentionDays: 1 } }));
+  const saved = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => {
+    if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = saved;
+  });
+
+  const old = meta({ id: "20261001-100000-20a", owner_pid: DEAD_PID });
+  const fresh = meta({ id: "20261014-100000-20b", owner_pid: DEAD_PID });
+  for (const m of [old, fresh]) writeMeta(m);
+  mark(old.id, { exit: exit("done"), delivered: true });
+  mark(fresh.id, { exit: exit("done"), delivered: true });
+  // The folder's mtime is the delivery time; ten days back is past one day.
+  const tenDaysAgo = (Date.now() - 10 * 86_400_000) / 1000;
+  fs.utimesSync(join(stateDir(), old.id), tenDaysAgo, tenDaysAgo);
+
+  const { pi, handlers } = stubPi();
+  piSub(pi);
+  try {
+    handlers.session_start({}, stubCtx(root));
+    assert.equal(existsSync(join(stateDir(), old.id)), false, "old finished run pruned");
+    assert.equal(existsSync(join(stateDir(), fresh.id)), true, "fresh run kept");
   } finally {
     handlers.session_shutdown({});
   }

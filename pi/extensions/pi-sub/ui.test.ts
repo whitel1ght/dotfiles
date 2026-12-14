@@ -259,7 +259,7 @@ test("AgentsOverlay: opened by id, an agent missing from the list falls back", (
   o.dispose();
 });
 
-test("AgentsOverlay: filtered input reads once and loads log only for navigation", (t) => {
+test("AgentsOverlay: one folder read per keystroke, shared with its redraw; log only for navigation", (t) => {
   sandbox(t);
   put(meta("a"), exit("done"));
   let agents = 0, events = 0, results = 0;
@@ -289,7 +289,8 @@ test("AgentsOverlay: filtered input reads once and loads log only for navigation
   assert.equal(o.view.scroll, 4);
   result = "fresh result";
   assert.match(o.render(80).join("\n"), /fresh result/);
-  assert.equal(agents, 33);
+  // 32 keystrokes, one read each; the redraw reuses the last one's list.
+  assert.equal(agents, 32);
 });
 
 test("AgentsOverlay: refresh reads fresh data and close disposes its timer", async (t) => {

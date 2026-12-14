@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -62,6 +63,31 @@ function agentDir(id: string): string {
 }
 
 /**
+ * Parsed metas by agent id, with the signature of the meta.json they came
+ * from. Every sweep, render and tool call lists the whole state dir, so a stat
+ * per agent (a fraction of a parse) is what keeps listing cheap as history
+ * grows. Entries are shared between callers: never mutate a listed Meta.
+ */
+const metaCache = new Map<string, { sig: string; meta: Meta }>();
+/** Parsed exits by agent id, same scheme: a reader per frame never re-parses one. */
+const exitCache = new Map<string, { sig: string; exit: Exit }>();
+/** The state dir the caches belong to; a different one (tests, sandboxes) starts empty. */
+let cacheRoot = "";
+
+/** `<inode>:<mtime>:<size>` of a file: changes on every atomic write. */
+function signature(st: { ino: number; mtimeMs: number; size: number }): string {
+  return `${st.ino}:${st.mtimeMs}:${st.size}`;
+}
+
+/** Drop both caches when the state dir moved (a test sandbox, another host config). */
+function resetCaches(dir: string): void {
+  if (dir === cacheRoot) return;
+  metaCache.clear();
+  exitCache.clear();
+  cacheRoot = dir;
+}
+
+/**
  * Write via a tmp file + rename, so readers never see a partial file. The
  * tmp name is unique per write (pid + uuid), so two concurrent writers never
  * clobber each other's tmp file.
@@ -80,6 +106,7 @@ export function atomicWrite(path: string, data: string): void {
 export function writeMeta(m: Meta): void {
   mkdirSync(agentDir(m.id), { recursive: true });
   atomicWrite(join(agentDir(m.id), "meta.json"), `${JSON.stringify(m, null, 2)}\n`);
+  metaCache.delete(m.id);
 }
 
 export function readMeta(id: string): Meta {
@@ -87,12 +114,25 @@ export function readMeta(id: string): Meta {
 }
 
 export function readExit(id: string): Exit | undefined {
+  resetCaches(stateDir());
   const path = join(agentDir(id), "exit.json");
-  if (!existsSync(path)) return undefined;
+  let st;
   try {
-    return JSON.parse(readFileSync(path, "utf8")) as Exit;
+    st = statSync(path);
+  } catch {
+    exitCache.delete(id);
+    return undefined;
+  }
+  const sig = signature(st);
+  const hit = exitCache.get(id);
+  if (hit !== undefined && hit.sig === sig) return hit.exit;
+  try {
+    const exit = JSON.parse(readFileSync(path, "utf8")) as Exit;
+    exitCache.set(id, { sig, exit });
+    return exit;
   } catch {
     // A half-written exit.json is not an exit: the agent is still running.
+    exitCache.delete(id);
     return undefined;
   }
 }
@@ -105,18 +145,48 @@ export function markDelivered(id: string): void {
   atomicWrite(join(agentDir(id), "delivered"), "");
 }
 
+/**
+ * Every agent on disk, sorted by id. Metas are re-read only when their file
+ * changed since the last list; a missing or half-written meta.json is skipped
+ * (and dropped from the cache) without hiding the other agents.
+ */
 export function listAgents(): Meta[] {
   const dir = stateDir();
-  if (!existsSync(dir)) return [];
+  resetCaches(dir);
+  if (!existsSync(dir)) {
+    metaCache.clear();
+    return [];
+  }
   const metas: Meta[] = [];
+  const seen = new Set<string>();
   for (const e of readdirSync(dir, { withFileTypes: true })) {
     if (!e.isDirectory()) continue;
+    seen.add(e.name);
+    const path = join(dir, e.name, "meta.json");
+    let st;
     try {
-      metas.push(readMeta(e.name));
+      st = statSync(path);
     } catch {
-      // A missing or half-written meta.json must not hide the other agents.
+      metaCache.delete(e.name); // no meta.json (or unreadable)
+      continue;
+    }
+    const sig = signature(st);
+    const hit = metaCache.get(e.name);
+    if (hit !== undefined && hit.sig === sig) {
+      metas.push(hit.meta);
+      continue;
+    }
+    try {
+      const meta = JSON.parse(readFileSync(path, "utf8")) as Meta;
+      metaCache.set(e.name, { sig, meta });
+      metas.push(meta);
+    } catch {
+      metaCache.delete(e.name);
     }
   }
+  // Folders are deleted by retention: forget their metas so the cache cannot
+  // outlive them.
+  for (const id of metaCache.keys()) if (!seen.has(id)) metaCache.delete(id);
   return metas.sort((a, b) => a.id.localeCompare(b.id));
 }
 
@@ -132,7 +202,42 @@ export function owned(all: Meta[], session: string): Meta[] {
 export function orphans(all: Meta[], session: string, alive: (pid: number) => boolean): Meta[] {
   return all.filter((m) => {
     if (m.owner_session === session) return false;
+    // Finished and delivered: nothing left to adopt. This is the common case
+    // in a long history, and the liveness probe below is the expensive part.
+    if (isDelivered(m.id) && readExit(m.id) !== undefined) return false;
     if (m.handoff_from !== undefined && alive(m.owner_pid)) return false;
-    return !alive(m.owner_pid) && (readExit(m.id) === undefined || !isDelivered(m.id));
+    return !alive(m.owner_pid);
   });
+}
+
+/** Days a finished, delivered agent's folder stays on disk unless settings say otherwise. */
+export const DEFAULT_RETENTION_DAYS = 7;
+
+/**
+ * Delete finished, delivered agents whose folder was last written more than
+ * `days` days ago; returns the ids removed. Running and undelivered agents are
+ * never touched: an orphan has to survive for its owner or a new session to
+ * adopt it. The delivered marker is written last, so the folder's mtime is the
+ * delivery time. `days <= 0` disables pruning.
+ */
+export function pruneAgents(now: Date, days: number): string[] {
+  const dir = stateDir();
+  if (!(days > 0) || !existsSync(dir)) return [];
+  const cutoff = now.getTime() - days * 86_400_000;
+  const removed: string[] = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    if (!e.isDirectory()) continue;
+    const folder = join(dir, e.name);
+    try {
+      if (!existsSync(join(folder, "exit.json")) || !isDelivered(e.name)) continue;
+      if (statSync(folder).mtimeMs >= cutoff) continue;
+      rmSync(folder, { recursive: true, force: true });
+      metaCache.delete(e.name);
+      exitCache.delete(e.name);
+      removed.push(e.name);
+    } catch {
+      // A folder that cannot be inspected or removed stays for the next attempt.
+    }
+  }
+  return removed;
 }

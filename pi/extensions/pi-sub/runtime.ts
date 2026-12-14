@@ -332,12 +332,19 @@ export class Watcher {
 
   /**
    * One owned agent's slice of a sweep: deliver its exit (writing one for a
-   * vanished wrapper first), flag idleness, or start the timeout stop.
-   * Returns whether anything changed. Errors propagate to the per-agent
-   * catch in `sweep`, so one bad agent never stops the others.
+   * vanished wrapper first), flag idleness, or start the timeout stop. `exit`
+   * is the one read at the start of the sweep. Returns whether anything
+   * changed, and the exit the agent has now (undefined while it runs). Errors
+   * propagate to the per-agent catch in `sweep`, so one bad agent never stops
+   * the others.
    */
-  private handleAgent(m: Meta, ordinal: number, now: number): boolean {
-    let x = readExit(m.id);
+  private handleAgent(
+    m: Meta,
+    ordinal: number,
+    now: number,
+    exit: Exit | undefined,
+  ): { changed: boolean; exit?: Exit } {
+    let x = exit;
     if (x === undefined && !this.stopping.has(m.id)) {
       if (this.isWrapperOurs(m, now)) {
         const limits = checkLimits(m, lastEventAt(m), now, this.flagged.get(m.id));
@@ -348,22 +355,22 @@ export class Watcher {
           stop(m.id, "timeout", { graceMs: this.graceMs, ps: this.ps })
             .catch((e) => this.report(e))
             .finally(() => this.stopping.delete(m.id));
-          return true;
+          return { changed: true };
         }
         if (limits.idle) {
           this.flagged.set(m.id, now);
           const minutes = Math.max(0, Math.floor((now - lastEventAt(m)) / 60_000));
           this.send(idleText(m, ordinal, minutes));
-          return true;
+          return { changed: true };
         }
-        return false;
+        return { changed: false };
       }
       x = recordWrapperVanished(m.id, new Date(now));
     }
-    if (x === undefined || isDelivered(m.id)) return false;
+    if (x === undefined || isDelivered(m.id)) return { changed: false, exit: x };
     this.send(wakeText(m, x, ordinal));
     markDelivered(m.id);
-    return true;
+    return { changed: true, exit: x };
   }
 
   private async sweep(): Promise<void> {
@@ -378,8 +385,12 @@ export class Watcher {
       // timeout must not count it.
       const gapMs = this.lastSweepAt === undefined ? 0 : now - this.lastSweepAt;
       this.lastSweepAt = now;
-      const mine = owned(listAgents(), this.session).map((m) => {
-        if (gapMs <= SLEEP_GAP_MS || readExit(m.id) !== undefined) return m;
+      const listed = owned(listAgents(), this.session);
+      // One exit read per agent per sweep: the sleep check, the limits and the
+      // UI signature below all use this snapshot.
+      const exits = new Map<string, Exit | undefined>(listed.map((m) => [m.id, readExit(m.id)]));
+      const mine = listed.map((m) => {
+        if (gapMs <= SLEEP_GAP_MS || exits.get(m.id) !== undefined) return m;
         try {
           const slept = addSleep(m, gapMs);
           writeMeta(slept);
@@ -394,7 +405,9 @@ export class Watcher {
         // One bad agent dir (corrupt files, a throwing send) must not stop
         // the others.
         try {
-          if (this.handleAgent(m, ordinals.get(m.id)!, now)) changed = true;
+          const result = this.handleAgent(m, ordinals.get(m.id)!, now, exits.get(m.id));
+          exits.set(m.id, result.exit);
+          if (result.changed) changed = true;
         } catch (e) {
           this.report(e);
         }
@@ -405,7 +418,7 @@ export class Watcher {
       for (const m of mine) {
         if (isDelivered(m.id)) continue;
         active.add(m.id);
-        const exit = readExit(m.id);
+        const exit = exits.get(m.id);
         if (exit === undefined) running++;
         const sig = `${lastEventAt(m)}|${exit?.how ?? "run"}`;
         if (this.seen.get(m.id) !== sig) {

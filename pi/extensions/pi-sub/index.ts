@@ -32,7 +32,17 @@ import { launch } from "./launch.ts";
 import { startSampler } from "./perf.ts";
 import { loadRole } from "./roles.ts";
 import { deliverPending, flagText, isPidAlive, stop, Watcher } from "./runtime.ts";
-import { isDelivered, listAgents, orphans, owned, readExit, writeMeta, type Meta } from "./state.ts";
+import {
+  DEFAULT_RETENTION_DAYS,
+  isDelivered,
+  listAgents,
+  orphans,
+  owned,
+  pruneAgents,
+  readExit,
+  writeMeta,
+  type Meta,
+} from "./state.ts";
 import { AgentsOverlay, footerText, panelToken, plain, visibleRows } from "./ui.ts";
 import { tokyoNightPaint } from "./tokyo.ts";
 import { liveModels } from "../session-models/index.ts";
@@ -84,6 +94,12 @@ function piSubSettings(): any {
   }
 }
 
+/** `piSub.retentionDays`: how long a finished run's folder is kept; 0 keeps all of them. */
+function retentionDays(): number {
+  const days = piSubSettings().retentionDays;
+  return typeof days === "number" && Number.isFinite(days) ? days : DEFAULT_RETENTION_DAYS;
+}
+
 /** `piSub.keys` from pi's settings: overlay key rebinds, { "<default>": "<yours>" }. */
 function rebinds(): Record<string, string> {
   try {
@@ -119,6 +135,13 @@ export default function piSub(pi: ExtensionAPI) {
       const paint = t ? { fg: (c: string, s: string) => t.fg(c, s), bg: (c: string, s: string) => t.bg(c, s), bold: (s: string) => t.bold(s) } : plain;
       ctx.ui.setStatus("pi-sub", footerText(mine, paint));
     };
+    // Finished runs past the retention window go before anything lists the
+    // state dir: that folder list is what every later scan pays for.
+    try {
+      pruneAgents(new Date(), retentionDays());
+    } catch {
+      // A session must start even when the state dir cannot be pruned.
+    }
     // A reload fires session_start again: stop and clear any watcher from a
     // previous start so its timers are never orphaned.
     stopWatching?.();
