@@ -41,7 +41,12 @@ export type ToolDefinition = {
   readonly executionMode?: "sequential" | "parallel";
   execute(
     toolCallId: string,
-    params: { readonly resource?: unknown; readonly target?: unknown },
+    params: {
+      readonly resource?: unknown;
+      readonly target?: unknown;
+      readonly largeFirm?: unknown;
+      readonly smallFirm?: unknown;
+    },
     signal: AbortSignal | undefined,
     onUpdate: unknown,
     ctx: ToolExecuteContext,

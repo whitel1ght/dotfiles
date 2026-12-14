@@ -14,6 +14,7 @@
 import { DUPLO_LOGIN_TOOL_NAME } from "./duplo-login.ts";
 import { blockReason } from "./guard.ts";
 import type { ExtensionApi } from "./host.ts";
+import { PLAN_TOOL_NAME } from "./plan-check.ts";
 import { PROD_TOOL_NAME } from "./workflow.ts";
 
 export const CHILD_BLOCK_MESSAGE =
@@ -21,7 +22,7 @@ export const CHILD_BLOCK_MESSAGE =
 
 export default function prodKubeChildGuard(pi: ExtensionApi): void {
   pi.on("tool_call", (event) => {
-    if (event.toolName === PROD_TOOL_NAME || event.toolName === DUPLO_LOGIN_TOOL_NAME) {
+    if (event.toolName === PROD_TOOL_NAME || event.toolName === DUPLO_LOGIN_TOOL_NAME || event.toolName === PLAN_TOOL_NAME) {
       return { block: true, reason: CHILD_BLOCK_MESSAGE };
     }
     const reason = blockReason(

@@ -27,6 +27,20 @@ import {
 import { blockReason } from "./guard.ts";
 import type { ExtensionApi, HostContext, ToolDefinition, ToolResult } from "./host.ts";
 import {
+  createPlanRunner,
+  createPlanWorkflow,
+  isFirmId,
+  isPlanTarget,
+  loadPlanSources,
+  matchPlanVector,
+  nodePlanSpawn,
+  PLAN_TOOL_NAME,
+  type PlanInput,
+  type PlanRunnerResult,
+  type PlanSources,
+  type PlanWorkflow,
+} from "./plan-check.ts";
+import {
   createOperations,
   nodeSpawn as nodeOperationSpawn,
   type ApprovedOutcome,
@@ -49,6 +63,8 @@ const INTERNAL_MESSAGE =
   "Stopped: the production read workflow failed unexpectedly. No further result is returned; check the deck before trying again.";
 const LOGIN_OWNER_MESSAGE =
   "Refused: Duplo sign-in is available only to the owner interactive model. Nothing ran.";
+const PLAN_OWNER_MESSAGE =
+  "Refused: the ECFX-20203 plan check is available only to the owner interactive model. Nothing ran.";
 
 // This is the JSON Schema shape TypeBox emits for an exact two-value enum; Pi validates
 // any JSON Schema from the tool definition.
@@ -70,11 +86,14 @@ export type ProdKubeGuardDeps = {
   readonly gate: ApprovalGate;
   /** Test seam; defaults to APPROVAL_TTL_MS. */
   readonly ttlMs?: number;
+  /** Test seam; defaults to the pinned repo copies of the reviewed SQL package. */
+  readonly planSources?: PlanSources;
 };
 
 export type ProdKubeGuardRegistration = {
   readonly workflow: ProdKubeWorkflow;
   readonly loginWorkflow: ReturnType<typeof createLoginWorkflow>;
+  readonly planWorkflow: PlanWorkflow;
 };
 
 /** Wire the real, inert adapters. Importing this module still starts nothing. */
@@ -86,7 +105,9 @@ export function realDeps(): ProdKubeGuardDeps {
     { spawn: nodeLoginSpawn },
   );
   const deck = createDecideAdapter({ decideBin: config.decidePath });
-  return { operations, gate: createGuardGate(operations, loginRunner, deck) };
+  const planSources = loadPlanSources();
+  const planRunner = createPlanRunner(config.commands, { spawn: nodePlanSpawn, sources: planSources });
+  return { operations, gate: createGuardGate(operations, loginRunner, deck, planRunner), planSources };
 }
 
 /** Share one approval gate while preserving the original read command dispatch. */
@@ -94,6 +115,7 @@ export function createGuardGate(
   operations: Operations,
   loginRunner: ReturnType<typeof createLoginRunner>,
   deck: DecideAdapter,
+  planRunner?: { runApproved(argv: readonly string[], signal: AbortSignal): Promise<PlanRunnerResult> },
 ): ApprovalGate {
   return createApprovalGate({
     now: () => Date.now(),
@@ -108,7 +130,9 @@ export function createGuardGate(
     run: (argv: readonly string[], signal: AbortSignal): Promise<unknown> =>
       matchLoginVector(argv)
         ? loginRunner.runApproved(argv, signal)
-        : operations.runApproved(argv, signal) as Promise<ApprovedOutcome>,
+        : matchPlanVector(argv)
+          ? (planRunner?.runApproved(argv, signal) ?? Promise.resolve(null))
+          : operations.runApproved(argv, signal) as Promise<ApprovedOutcome>,
   });
 }
 
@@ -130,8 +154,13 @@ export function registerProdKubeGuard(
     ttlMs: deps.ttlMs,
   });
   const loginWorkflow = createLoginWorkflow(deps.gate, deps.ttlMs);
+  const planWorkflow = createPlanWorkflow(deps.gate, {
+    sources: deps.planSources ?? loadPlanSources(),
+    ttlMs: deps.ttlMs,
+  });
   let toolRegistered = false;
   let loginRegistered = false;
+  let planRegistered = false;
 
   const productionCardPending = (): boolean => {
     try {
@@ -146,6 +175,12 @@ export function registerProdKubeGuard(
     if (event.toolName === DUPLO_LOGIN_TOOL_NAME) {
       if (!isOwnerTui(ctx) || ctx.hasUI !== true || event.parentToolCallId !== undefined) {
         return { block: true, reason: LOGIN_OWNER_MESSAGE };
+      }
+      return;
+    }
+    if (event.toolName === PLAN_TOOL_NAME) {
+      if (!isOwnerTui(ctx) || ctx.hasUI !== true || event.parentToolCallId !== undefined) {
+        return { block: true, reason: PLAN_OWNER_MESSAGE };
       }
       return;
     }
@@ -217,8 +252,8 @@ export function registerProdKubeGuard(
     const setActive = pi.setActiveTools?.bind(pi);
     if (getActive && setActive) {
       const active = getActive();
-      if (active.includes(PROD_TOOL_NAME) || active.includes(DUPLO_LOGIN_TOOL_NAME)) {
-        setActive(active.filter((name) => name !== PROD_TOOL_NAME && name !== DUPLO_LOGIN_TOOL_NAME));
+      if (active.includes(PROD_TOOL_NAME) || active.includes(DUPLO_LOGIN_TOOL_NAME) || active.includes(PLAN_TOOL_NAME)) {
+        setActive(active.filter((name) => name !== PROD_TOOL_NAME && name !== DUPLO_LOGIN_TOOL_NAME && name !== PLAN_TOOL_NAME));
       }
     }
   });
@@ -229,10 +264,14 @@ export function registerProdKubeGuard(
         loginRegistered = true;
         pi.registerTool(loginTool(loginWorkflow));
       }
+      if (!planRegistered) {
+        planRegistered = true;
+        pi.registerTool(planTool(planWorkflow));
+      }
     } else {
       const active = pi.getActiveTools?.();
-      if (active?.includes(DUPLO_LOGIN_TOOL_NAME)) {
-        pi.setActiveTools?.(active.filter((name) => name !== DUPLO_LOGIN_TOOL_NAME));
+      if (active?.includes(DUPLO_LOGIN_TOOL_NAME) || active?.includes(PLAN_TOOL_NAME)) {
+        pi.setActiveTools?.(active.filter((name) => name !== DUPLO_LOGIN_TOOL_NAME && name !== PLAN_TOOL_NAME));
       }
     }
   });
@@ -240,17 +279,20 @@ export function registerProdKubeGuard(
   pi.on("session_shutdown", () => {
     workflow.cancel("cancelled");
     loginWorkflow.cancel("cancelled");
+    planWorkflow.cancel("cancelled");
   });
   pi.on("session_before_switch", () => {
     workflow.cancel("switched");
     loginWorkflow.cancel("switched");
+    planWorkflow.cancel("switched");
   });
   pi.on("session_before_fork", () => {
     workflow.cancel("switched");
     loginWorkflow.cancel("switched");
+    planWorkflow.cancel("switched");
   });
 
-  return { workflow, loginWorkflow };
+  return { workflow, loginWorkflow, planWorkflow };
 }
 
 function loginTool(loginWorkflow: ReturnType<typeof createLoginWorkflow>): ToolDefinition {
@@ -292,6 +334,67 @@ function blockedToolResult(text: string, reason: string): ToolResult {
     content: [{ type: "text", text }],
     details: { kind: "blocked", reason },
     isError: true,
+  };
+}
+
+function planTool(planWorkflow: PlanWorkflow): ToolDefinition {
+  return {
+    name: PLAN_TOOL_NAME,
+    label: "ECFX-20203 dashboard plan check",
+    description:
+      "Capture the reviewed ECFX-20203 dashboard EXPLAIN plans on exactly prod01 (estimates only) or staging01 (ANALYZE only after the V1100 index guard passes), through a per-target Decisions approval that binds the firms, pinned windows and exact query digests. Trusted extension code discovers a running ecfx-admin pod and execs the pinned read-only python-stdin script; read-only transaction, rollback, 30s statement and 2s lock budgets. Returns server identity plus fenced untrusted plans. Owner interactive TUI only.",
+    promptSnippet: "Run the approval-gated ECFX-20203 plan check for prod01 or staging01",
+    promptGuidelines: [
+      "Use ecfx_plan_check only for a requested ECFX-20203 plan capture; it accepts target prod01 or staging01 plus verified integer largeFirm and smallFirm, and files its own exact-target approval card.",
+      "If ecfx_plan_check is denied, cancelled, times out or fails, stop and do not retry through bash, a child or another tool; confirm the returned identity block matches the target before comparing plans.",
+    ],
+    parameters: {
+      type: "object",
+      additionalProperties: false,
+      required: ["target", "largeFirm", "smallFirm"],
+      properties: {
+        target: {
+          type: "string",
+          enum: ["prod01", "staging01"],
+          description: "Exact target environment: prod01 (estimates only) or staging01 (ANALYZE after the index guard).",
+        },
+        largeFirm: {
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+          description: "Verified largest firm ID (positive integer; never discovered by scanning).",
+        },
+        smallFirm: {
+          type: "integer",
+          minimum: 1,
+          maximum: 2147483647,
+          description: "Verified small firm ID (positive integer; never discovered by scanning).",
+        },
+      },
+    },
+    exposure: "model-only",
+    executionMode: "sequential",
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      if (!isOwnerTui(ctx) || ctx.hasUI !== true) {
+        return blockedToolResult(PLAN_OWNER_MESSAGE, "owner-only");
+      }
+      if (!params || typeof params !== "object" || Array.isArray(params) ||
+          Object.keys(params).length !== 3 ||
+          !Object.hasOwn(params, "target") || !Object.hasOwn(params, "largeFirm") || !Object.hasOwn(params, "smallFirm") ||
+          !isPlanTarget(params.target) || !isFirmId(params.largeFirm) || !isFirmId(params.smallFirm)) {
+        return blockedToolResult(
+          "Refused: target must be exactly prod01 or staging01 and both firm ids must be positive integers, with no other arguments. Nothing ran.",
+          "bad-input",
+        );
+      }
+      const input: PlanInput = { target: params.target, largeFirm: params.largeFirm, smallFirm: params.smallFirm };
+      const result = await planWorkflow.run(input, signal);
+      if (result.kind === "blocked") return blockedToolResult(result.message, result.reason);
+      return {
+        content: [{ type: "text", text: result.content }],
+        details: { kind: "plans", target: result.target, cardId: result.cardId },
+      };
+    },
   };
 }
 

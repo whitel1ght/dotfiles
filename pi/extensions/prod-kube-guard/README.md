@@ -1,10 +1,14 @@
 # prod-kube-guard (pi extension)
 
-D-1712 owner-side production read path plus a separate standalone Duplo sign-in tool.
+D-1712 owner-side production read path plus a separate standalone Duplo sign-in tool
+and the approval-gated ECFX-20203 dashboard plan check.
 `prod_kube_read({ resource })` accepts exactly `pods` or `deployments` and keeps the
 existing read workflow. `duplo_login({ target })` accepts exactly `prod01` or `staging01`.
-Both are owner-TUI-only model tools; sign-in additionally requires `hasUI` and rejects
-nested calls. Other modes, subagents and codemode cannot invoke them.
+`ecfx_plan_check({ target, largeFirm, smallFirm })` captures the reviewed ECFX-20203
+EXPLAIN plans on exactly `prod01` or `staging01`.
+All three are owner-TUI-only model tools; sign-in and the plan check additionally
+require `hasUI` and reject nested calls. Other modes, subagents and codemode cannot
+invoke them.
 
 ## Production read flow, unchanged
 
@@ -50,6 +54,50 @@ This feature is on the `pi-duplo-login` branch, not live, and has only been test
 The existing `prod_kube_read` login still uses the preflight helper, whose kubeconfig exec
 validation checks argument shape rather than pinning host and tenant; this new tool does not
 change or validate that older path.
+
+## ECFX-20203 dashboard plan check (landed-pending-live-verification)
+
+`ecfx_plan_check` (branch `pi-plan-checks`, offline-tested only) captures the reviewed
+ECFX-20203 plan package. Inputs are exactly the target enum plus two verified positive
+integer firm ids; the date windows are pinned constants from the reviewed package
+(30-day `2026-12-02 → 2027-01-01`, 365-day `2026-01-01 → 2027-01-01`, all-time epoch
+`1970-01-01 00:00:00+00`, UTC midnight). No SQL, argv, path, host or pod name is model input.
+
+- The reviewed package is pinned byte-for-byte under `plan-check/sql/`
+  (`prod01.sql`, `staging01.sql`, `documents.sql`, `hourly.sql`, `saved.sql`, `README.md`)
+  and the read-only runner body under `plan-check/runner.py`; every file is bound by a
+  sha256 constant and re-verified on each build. Nothing ever executes from `/tmp`.
+- One distinct per-target Decisions card freezes a symbolic vector binding the target,
+  both firm ids, the pinned windows and the exact digests of the generated script and
+  every pinned source, before any remote action. Only the exact option-1 answer runs.
+- Trusted extension code then runs kubectl internally, exactly like `prod_kube_read`:
+  it discovers a running, fully ready `ecfx-admin` pod by prefix (first sorted name) in
+  the fixed mapping `prod01 → context prod01 / duploservices-prod01`,
+  `staging01 → context staging01 / duploservices-staging01`, and execs the decision-0028
+  shape `kubectl --context <ctx> -n <ns> exec -i <pod> -- env PYTHONPATH=/app python -`
+  with the generated script on stdin. No pod name is guessed.
+- The script opens `BEGIN READ ONLY`, sets `statement_timeout 30s`, `lock_timeout 2s`,
+  `idle_in_transaction_session_timeout 60s` and UTC, reports identity
+  (`current_database`, server address/port, `version()`, `current_user`,
+  `transaction_read_only`) for the owner to confirm — no expected DB name is assumed —
+  and always rolls back. Plan values are bound through psycopg2 parameters, never
+  composed into SQL.
+- prod01 is estimates only (`EXPLAIN (COSTS TRUE)`); any ANALYZE is refused before
+  connecting. staging01 runs `EXPLAIN (ANALYZE, BUFFERS, TIMING OFF)` only after an
+  in-execution catalog check that both private V1100 indexes on `private.court_envelope`
+  are `indisvalid` AND `indisready` with the exact canonical INCLUDE definitions;
+  otherwise it aborts before any plan.
+- Only a fully captured successful run returns, fenced as untrusted database output
+  with the identity block. Credentials, stderr and raw errors are suppressed; failures
+  return fixed sentences (a statement failure carries only its SQLSTATE). A timeout is
+  a finding, not a pass. Denial, cancellation, expiry, a missing ready pod, the index
+  guard, or an unretirable card stops the request with no fallback.
+- The exec child has a 540 s deadline (16 statements × 30 s plus overhead), discovery
+  20 s, a 256 KiB shared output cap, `shell:false`, the same sanitized env as the read
+  path, and a process-group kill on deadline/abort/overflow.
+
+The shell and child shell guards are unchanged; `child-guard.ts` additionally refuses
+the new tool name defensively. Live kubectl/DB verification has not run.
 
 ## Guards and coverage
 
@@ -108,7 +156,11 @@ npm test   # node --test --test-timeout=10000 *.test.ts
 `integration.test.ts` drives the existing read adapters with fake children.
 `duplo-login.test.ts` tests target isolation, gate decisions, cancellation, failure,
 contexts and suppression with fakes, including an offline subprocess that prints dummy
-output to verify the real spawn adapter discards it. No test invokes a real Duplo login,
+output to verify the real spawn adapter discards it. `plan-check.test.ts` covers the
+pinned digests, script generation, approval binding/tampering, target isolation, pod
+discovery, prod ANALYZE refusal, the staging index guard, cancellation, timeout, output
+suppression and firm-id validation with fake transports, plus offline python runs of the
+generated script against a fake psycopg2 (no DB). No test invokes a real Duplo login,
 cluster, database, credential, kubeconfig, cache, `decide`, `kubectl`, or preflight helper.
 
 ## Assumptions for review
