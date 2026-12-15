@@ -38,6 +38,8 @@ if mode.startswith('split'):
     sys.exit(0)
 if mode == 'hang': time.sleep(20)
 if mode == 'flood': print(' '*1000000)
+if mode == 'fallback' and '--model' not in sys.argv: sys.exit(1)
+if mode == 'fallback-correction' and ('--model' not in sys.argv or 'Correction instructions' not in (root/'prompt').read_text()): sys.exit(1)
 print((root/'reply').read_text())
 print('private diagnostic',file=sys.stderr)
 if mode == 'fail': sys.exit(1)
@@ -50,7 +52,7 @@ if mode == 'fail': sys.exit(1)
         (root/'apply file').write_text(json.dumps(batch))
         (root/'reply').write_text(reply if isinstance(reply,str) else json.dumps(reply))
         p = subprocess.run([classifier,root/'apply file'],cwd=root,env=dict(env,MODE=mode),
-                           capture_output=True,text=True,timeout=6)
+                           capture_output=True,text=True,timeout=12)
         assert 'private diagnostic' not in p.stderr
         if ok:
             assert p.returncode == 0 and json.loads(p.stdout)==reply, (p.stderr,reply)
@@ -103,6 +105,12 @@ if mode == 'fail': sys.exit(1)
         assert s in prompt and s not in str(args), s
     for s in ['FAKE','private-session','.jsonl','TOOLTAIL','b'*64]: assert s not in prompt,s
     assert not (root/'owned').exists()
+    run(reply,True,'fallback')
+    args = json.loads((root/'args').read_text())
+    assert args[-4:] == ['--provider','openai','--model','gpt-6.1-terra'], args
+    assert 'Correction instructions' not in (root/'prompt').read_text()
+    run(reply,True,'fallback-correction')
+    assert (root/'prompt').read_text().endswith('Return one JSON\nobject only.')
     for bad in ['{','{} {}','```json\n{}\n```','{"items":{},"items":'+json.dumps(reply['items'])+'}',
                 {},[],dict(reply,cards=[]),dict(reply,directions=None),dict(reply,items={'F-002':verdict}),
                 dict(reply,frustrations=[dict(frustration,origin='other')])]: run(bad)
