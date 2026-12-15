@@ -5,8 +5,8 @@
 #   laptop-watch start [--until HH:MM] [--every SECS] [--next-day] [--slots HH:MM,...] [--rehearse]
 #       copy this script to the laptop, update it there (dotfiles main, repos-sync,
 #       team-plugins-sync), check it can work, then start /watch-mrs in pi inside the
-#       laptop's tmux session "laptop-watch" (qwen3.8-max; subagents on qwen3.8-flash,
-#       both on Qwen's night discount). It stops itself at --until (default 23:00) once the
+#       laptop's tmux session "laptop-watch" (opencode-go/deepseek-v4.1-flash, the same model
+#       for the subagents). It stops itself at --until (default 23:00) once the
 #       round in flight is done, 45 minutes later at most. --every is the check
 #       interval (default 1800); --slots "18:00,19:00,..." sleeps to the next of those
 #       times instead, so checks land on the clock. --next-day makes --until the next
@@ -52,8 +52,8 @@ MRW_STATE="${MR_WATCH_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/mr-watch}"
 PROJECTS_DIR="${PROJECTS_DIR:-$HOME/projects}"
 DOTFILES="${LAPTOP_WATCH_DOTFILES:-$HOME/projects/dotfiles}"
 SESSION=laptop-watch
-MAIN_MODEL=qwen-token-plan/qwen3.8-max
-SUB_MODELS=qwen-token-plan/qwen3.8-flash
+MAIN_MODEL=opencode-go/deepseek-v4.1-flash
+SUB_MODELS=opencode-go/deepseek-v4.1-flash
 GRACE_MIN="${LAPTOP_WATCH_GRACE_MIN:-45}"
 REMOTE_PATH='.local/state/laptop-watch/laptop-watch'
 
@@ -212,13 +212,14 @@ laptop_update() {
 }
 
 laptop_preflight() {
-  local models m
+  local prov=${MAIN_MODEL%%/*} models m
   glab api user >/dev/null 2>&1 || die "preflight: glab cannot reach GitLab (glab auth status)"
   command -v mr-watch >/dev/null || die "preflight: mr-watch is not on PATH"
-  models=$(zsh -ic "pi --list-models qwen-token-plan </dev/null" 2>/dev/null)
-  for m in ${MAIN_MODEL##*/} ${SUB_MODELS//,/ }; do
-    m=${m##*/}
-    grep -qE "^qwen-token-plan +$m " <<<"$models" || die "preflight: pi does not list $m"
+  [ "$(zsh -ic "pi auth check --provider $prov </dev/null" 2>/dev/null)" = ready ] \
+    || die "preflight: $prov has no working sign-in (pi auth check --provider $prov)"
+  models=$(zsh -ic "pi --list-models $prov </dev/null" 2>/dev/null)
+  for m in $MAIN_MODEL ${SUB_MODELS//,/ }; do
+    grep -qE "^$prov +${m##*/} " <<<"$models" || die "preflight: pi does not list $m"
   done
   ! waiting || die "preflight: an mr-watch wait is already running outside the watch (pgrep -af 'mr-watch wait')"
 }
@@ -236,7 +237,7 @@ not retried.
 2. Say whether the tools bg_start, subagent and subagent_result exist.
 3. Run `~/.local/bin/mr-watch check` once. Exit 1 (nothing new) is fine. Note the exit code
    and the number of MRs it reported; do not read review.md, ack or reply.
-4. Launch one subagent: role "worker", model "qwen-token-plan/qwen3.8-flash",
+4. Launch one subagent: role "worker", model "opencode-go/deepseek-v4.1-flash",
    cwd "~/projects/dotfiles", label "rehearsal", task "Run `git log --oneline -1` and reply
    with its output only. Change nothing." Wait for its [pi-sub] wake-up and read its result.
 5. Start `sleep 5` with bg_start, end your turn, and continue when it wakes you.
@@ -300,7 +301,7 @@ laptop_start() {
   cmd="pi --no-mcp --append-system-prompt $STATE/unattended.md --model $MAIN_MODEL --models $SUB_MODELS --session-dir $STATE/sessions --name laptop-watch-$(date +%F) ${tpl[*]} \"$prompt\""
   tmux new-session -d -s "$SESSION" -n pi -c "$HOME" "zsh -ic '$cmd'" || die "tmux could not start the session"
   [ "$rehearse" = 1 ] || tmux new-window -d -t "$SESSION" -n stopper "bash '$HOME/$REMOTE_PATH' laptop-stopper"
-  echo "started $([ "$rehearse" = 1 ] && echo rehearsal || { [ -z "$slots" ] && echo "/watch-mrs every ${every}s" || echo "/watch-mrs at $slots"; }) on ${MAIN_MODEL##*/} (subagents: $(echo "$SUB_MODELS" | sed 's/qwen-token-plan\///g; s/,/, /g'))$([ "$rehearse" = 1 ] || echo ", until $until")"
+  echo "started $([ "$rehearse" = 1 ] && echo rehearsal || { [ -z "$slots" ] && echo "/watch-mrs every ${every}s" || echo "/watch-mrs at $slots"; }) on ${MAIN_MODEL##*/} (subagents: $(echo "$SUB_MODELS" | sed 's|[^ ,]*/||g; s/,/, /g'))$([ "$rehearse" = 1 ] || echo ", until $until")"
   [ -s "$MRW_STATE/skip" ] && echo "skip list: $(paste -sd ';' "$MRW_STATE/skip")"
   if [ "$rehearse" = 1 ]; then laptop_await_rehearsal; else laptop_await_first_check; fi
 }

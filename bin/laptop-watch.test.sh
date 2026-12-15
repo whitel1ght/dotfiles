@@ -140,7 +140,10 @@ esac"
 stub pgrep "[ -e '$SANDBOX/waiting' ]"
 stub pkill "rm -f '$SANDBOX/waiting'"
 stub glab "[ ! -e '$SANDBOX/glab-down' ]"
-stub zsh "printf 'qwen-token-plan  qwen4-max  1M\nqwen-token-plan  qwen3.8-max  1M\nqwen-token-plan  qwen3.8-flash  1M\n'"
+stub zsh "case \"\$2\" in
+  *'auth check'*) [ -e '$SANDBOX/pi-no-auth' ] || echo ready ;;
+  *) printf 'opencode-go  deepseek-v4.1-flash  1M\nopencode-go  qwen3.8-flash  1M\n' ;;
+esac"
 stub repos-sync "echo synced"
 stub team-plugins-sync "echo plugins"
 stub mr-watch "echo held-list"
@@ -150,7 +153,7 @@ lap() { ( HOME="$H" PATH="$STUBS:$PATH" LAPTOP_WATCH_DOTFILES="$SANDBOX/dot" \
   LAPTOP_WATCH_VERIFY_TRIES=2 LAPTOP_WATCH_VERIFY_SLEEP=0 LAPTOP_WATCH_STOPPER_SLEEP=0 "$CMD" "$@" ) 2>&1; }
 
 out=$(printf 'grp/api feat/ahead\n' | lap laptop-start --until 09:00 --next-day --every 3600 --slots "18:00,19:00")
-assert_contains "$out" "started /watch-mrs at 18:00,19:00 on qwen3.8-max" "it starts the watch at the slots"
+assert_contains "$out" "started /watch-mrs at 18:00,19:00 on deepseek-v4.1-flash" "it starts the watch at the slots"
 assert_contains "$(head -1 "$SANDBOX/tmux.log")" '"/watch-mrs 3600 --slots 18:00,19:00"' "with the slots passed to the wait"
 rm -f "$SANDBOX/tmux-up"; : > "$SANDBOX/tmux.log"
 
@@ -159,8 +162,8 @@ assert_contains "$out" "update: dotfiles main at" "start pulls the main dotfiles
 assert_eq "two" "$(git -C "$SANDBOX/dot" log -1 --format=%s)" "even when the branch had no upstream set"
 assert_contains "$out" "update: repos-sync ok" "it runs repos-sync"
 assert_contains "$out" "update: team plugins ok" "and team-plugins-sync"
-assert_contains "$out" "started /watch-mrs every 1800s on qwen3.8-max (subagents: qwen3.8-flash), until 23:59" "it starts the watch"
-assert_contains "$(head -1 "$SANDBOX/tmux.log")" "--model qwen-token-plan/qwen3.8-max --models qwen-token-plan/qwen3.8-flash" "pi gets the main model and the subagent scope"
+assert_contains "$out" "started /watch-mrs every 1800s on deepseek-v4.1-flash (subagents: deepseek-v4.1-flash), until 23:59" "it starts the watch"
+assert_contains "$(head -1 "$SANDBOX/tmux.log")" "--model opencode-go/deepseek-v4.1-flash --models opencode-go/deepseek-v4.1-flash" "pi gets the main model and the subagent scope"
 assert_contains "$(head -1 "$SANDBOX/tmux.log")" '"/watch-mrs 1800"' "with the watch prompt and interval"
 assert_contains "$(head -1 "$SANDBOX/tmux.log")" "pi --no-mcp --append-system-prompt $ST/unattended.md" "unattended: no MCP (no deck, no Slack) and the skip-what-needs-the-user instruction"
 assert_contains "$(cat "$ST/unattended.md")" "is skipped: no reply, no ack, no card" "the instruction says to skip, not ask"
@@ -191,6 +194,12 @@ assert_eq 1 "$rc" "a GitLab that does not answer stops the start"
 assert_contains "$out" "preflight: glab cannot reach GitLab" "with the reason"
 assert_eq "" "$(ls "$SANDBOX/tmux-up" 2>/dev/null)" "and nothing is started"
 rm -f "$SANDBOX/glab-down"
+
+touch "$SANDBOX/pi-no-auth"
+out=$(echo | lap laptop-start --until 23:59); rc=$?
+assert_eq 1 "$rc" "a model provider with no sign-in stops the start"
+assert_contains "$out" "preflight: opencode-go has no working sign-in" "with the reason"
+rm -f "$SANDBOX/pi-no-auth"
 
 # rounds since the start: one of each outcome, and one from before
 mkdir -p "$MRW/rounds/old" && touch_ago "$MRW/rounds/old" '2 days ago'
