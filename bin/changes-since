@@ -307,6 +307,9 @@ feed_gitlab_todos() {
   # anything else on it is marked reply-only.
   jq -c --arg since "$SINCE" --arg jp "$JIRA_PROJECT" --argjson approved "$approved" "$JQ_DEFS$TODO_DEFS"'
     .[] | (.created_at | utc) as $at | select($at >= $since)
+    # A to-do on a merged or closed MR is stale (2026-12-15): acting on it means reviewing
+    # what already landed. Same filter the start-day collector applies.
+    | select((.target.state // "opened") == "opened")
     | (.action_name | kind) as $kind
     | (mr_ref + ":" + (.target.iid | tostring)) as $k
     | (.target_type == "MergeRequest" and any($approved[]; . == $k)) as $approved_mr

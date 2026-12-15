@@ -224,6 +224,17 @@ assert_eq "null" "$(sed -n 3p <<<"$out" | jq -r .ticket)" "no key in branch or t
 assert_eq '{"kind":"mention","project":null,"ticket":null,"mr":null,"repo":"site","summary":"@x marked: Site copy","url":"https://gitlab.com/epicmax/site/-/issues/3","at":"2026-10-08T08:00:00Z"}' "$(sed -n 4p <<<"$out")" "an issue to-do: other namespace -> project null, mr null, unknown action -> mention"
 assert_contains "$(cat "$FIX/glab.log")" "todos?state=pending" "asks for pending to-dos"
 
+echo
+echo "changes-since — a to-do on a merged MR is stale"
+reset; cursor 2026-10-08T07:00:00Z
+cat > "$FIX/todos.json" <<'JSON'
+[{"id":1,"project":{"id":2,"path_with_namespace":"ecfx/ecfx-dashboard"},"author":{"username":"bkeeling"},"action_name":"review_submitted","target_type":"MergeRequest","target":{"iid":2348,"title":"ECFX-19471 retrieve v1 column","source_branch":"dmitry/ECFX-19471_retrieve","state":"merged","web_url":"u"},"target_url":"u#n","body":"lgtm","state":"pending","created_at":"2026-10-08T07:30:00.000Z"},
+ {"id":2,"project":{"id":2,"path_with_namespace":"ecfx/ecfx-dashboard"},"author":{"username":"bkeeling"},"action_name":"review_requested","target_type":"MergeRequest","target":{"iid":2350,"title":"ECFX-20188 theme","source_branch":"dmitry/ECFX-20188_theme","state":"opened","web_url":"u"},"target_url":"u","body":"theme","state":"pending","created_at":"2026-10-08T07:40:00.000Z"}]
+JSON
+out=$(run)
+assert_eq "1" "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "only the open MR's to-do survives"
+assert_eq "2350" "$(sed -n 1p <<<"$out" | jq -r .mr)" "the merged MR's to-do is dropped"
+
 echo "changes-since — my MRs"
 reset; cursor 2026-10-08T07:00:00Z
 echo '[{"id":10,"iid":2231,"project_id":2,"title":"ECFX-18169 majors","state":"opened","updated_at":"2026-10-08T08:00:00.000Z","references":{"full":"ecfx/ecfx-dashboard!2231"}},
