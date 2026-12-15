@@ -15,6 +15,7 @@ import prodKubeGuard, {
   OWNER_ONLY_MESSAGE,
   registerProdKubeGuard,
 } from "./index.ts";
+import { INDEX_BUILD_TOOL_NAME, PROD_INDEX_BUILD_TOOL_NAME } from "./index-build.ts";
 import type { ApprovedOutcome, CheckOutcome, Operations } from "./operations.ts";
 import { PROD_TOOL_NAME, RESOURCES } from "./workflow.ts";
 
@@ -248,6 +249,42 @@ test("the owner guard blocks known production shell forms and allows the fixed t
   );
   assert.equal(blocked(PROD_TOOL_NAME, { resource: "pods" }), undefined);
   assert.equal(decision(blocked(PROD_TOOL_NAME, { resource: "pods" }, "json"))?.block, true);
+  for (const name of [INDEX_BUILD_TOOL_NAME, PROD_INDEX_BUILD_TOOL_NAME]) {
+    assert.equal(decision(harness.invoke("tool_call", { toolName: name, input: { action: "inspect" } }, { mode: "tui", hasUI: true })), undefined, name);
+    assert.equal(decision(blocked(name, { action: "inspect" }, "json"))?.block, true, name);
+  }
+  } finally {
+    restore();
+  }
+});
+
+test("the owner guard registers both index tools and blocks them outside the owner TUI", () => {
+  const restore = clearSubagentEnv();
+  try {
+    const harness = stubPi();
+    const ops = makeOps();
+    const gate = makeGate();
+    registerProdKubeGuard(harness.pi, { operations: ops.operations, gate: gate.gate });
+    harness.invoke("session_start", {}, { mode: "tui", hasUI: true });
+
+    const staging = harness.tools.find((tool) => tool.name === INDEX_BUILD_TOOL_NAME);
+    const prod = harness.tools.find((tool) => tool.name === PROD_INDEX_BUILD_TOOL_NAME);
+    assert.ok(staging);
+    assert.ok(prod);
+    for (const tool of [staging!, prod!]) {
+      assert.equal(tool.exposure, "model-only");
+      assert.equal(tool.executionMode, "sequential");
+      const params = tool.parameters as any;
+      assert.equal(params.additionalProperties, false);
+      assert.deepEqual(params.required, ["action"]);
+      assert.deepEqual(params.properties.action.enum, ["inspect", "build", "rollback"]);
+    }
+
+    // A non-owner session_start strips both index tools from the active set.
+    harness.invoke("session_start", {}, { mode: "json" });
+    assert.equal(harness.active.has(INDEX_BUILD_TOOL_NAME), false);
+    assert.equal(harness.active.has(PROD_INDEX_BUILD_TOOL_NAME), false);
+    assert.equal(harness.active.has(PROD_TOOL_NAME), false);
   } finally {
     restore();
   }
@@ -369,6 +406,9 @@ test("the child guard registers no tool and blocks known forms, decide mutations
   // A nested call to the owner tool would still pass through tool_call, so the child
   // guard refuses it even if some other loadout made it visible.
   assert.equal(call(PROD_TOOL_NAME, { resource: "pods" })?.reason, CHILD_BLOCK_MESSAGE);
+  for (const name of [INDEX_BUILD_TOOL_NAME, PROD_INDEX_BUILD_TOOL_NAME]) {
+    assert.equal(call(name, { action: "build" })?.reason, CHILD_BLOCK_MESSAGE, name);
+  }
   for (const command of [
     "kubectl --context prod01 get pods",
     "prod-kube-preflight login prod01",

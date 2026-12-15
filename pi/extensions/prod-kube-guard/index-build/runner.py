@@ -1,31 +1,36 @@
-# Pinned staging01-only V1100 index builder.
-# index-build.ts replaces the GENERATED block below with the requested action;
-# nothing here is model input. The defaults are inert so this file is valid alone.
+# Pinned V1100 index builder for staging01 and prod01.
+# index-build.ts replaces the GENERATED block below with the requested action, the
+# fixed build budget and (prod only) the identity an inspect recorded; nothing here is
+# model input. The defaults are inert so this file is valid alone.
 #
-# This runner writes DDL and is the only writer in prod-kube-guard: it exists so the
-# two private.court_envelope covering indexes of migration V1100 can be built and
-# swapped on staging01 BY HAND, exactly as that migration's header describes, before
-# the staging01 ANALYZE plan check can run. It never touches prod01 (the extension
-# fixes the context to staging01), and every DDL statement below is a literal copy of
-# a statement from the V1100 migration header — no SQL text is ever composed at
-# runtime, so no identifier or value can reach a statement.
+# This runner writes DDL and exists so the two private.court_envelope covering indexes
+# of migration V1100 can be built and swapped BY HAND, exactly as that migration's
+# header describes. Every DDL statement below is a literal copy of a statement from
+# the V1100 migration header or the pre-V1100 migrations it reverses — no SQL text is
+# ever composed at runtime, so no identifier or value can reach a statement.
 #
 # Safety: autocommit (CREATE INDEX CONCURRENTLY cannot run inside a transaction),
-# lock_timeout 5s everywhere, per-phase statement budgets, both new indexes verified
-# (indisvalid, indisready AND canonical INCLUDE shape) before either old index is
-# dropped, and a reverse `rollback` action that rebuilds the narrow indexes and
-# renames them back. Credentials and raw server messages never reach stdout: only
-# fixed markers, the identity block and index metadata.
+# lock_timeout 5s everywhere, per-phase statement budgets, each new index verified
+# (indisvalid, indisready AND canonical INCLUDE shape) before its own old index is
+# dropped, a reverse `rollback` action that rebuilds the true pre-V1100 narrow
+# indexes and renames them back, an optional expected-identity equality guard and a
+# replica replay-lag ceiling before any DDL (a NULL replay_lag refuses rather than
+# reading as caught up). Credentials and raw server messages never
+# reach stdout: only fixed markers, the identity block and index metadata.
+import json
+import math
 import os
 import sys
 import time
 from contextlib import suppress
-from typing import NoReturn
+from typing import NoReturn, Tuple
 
 import psycopg2  # type: ignore[import-not-found]
 
 # BEGIN GENERATED (index-build.ts replaces this whole block; default is inert)
 ACTION = "inspect"
+BUILD_TIMEOUT = "1800s"
+EXPECTED_IDENTITY = None
 # END GENERATED
 
 ACTIONS = ("inspect", "build", "rollback")
@@ -38,19 +43,20 @@ RB_CREATED = "idx_court_envelope_firm_id_created_at_rollback"
 RB_ID = "idx_court_envelope_firm_id_id_rollback"
 CANDIDATES = (NEW_CREATED, NEW_ID, OLD_CREATED, OLD_ID, RB_CREATED, RB_ID)
 
-BUILD_TIMEOUT = "1800s"
 SWAP_TIMEOUT = "300s"
 LOCK_TIMEOUT = "5s"
+REPLICA_LAG_MAX_SECONDS = 60
 
 # Canonical shapes, copied from the V1100 DO block predicates: (indnatts, definition fragment).
 WIDENED = {
     NEW_CREATED: (7, "(firm_id, created_at) INCLUDE (ecfx_jurisdiction_id, name, notice_date, via_ecfx_track, via_ecfx_retrieve)"),
     NEW_ID: (5, "(firm_id, id) INCLUDE (case_id, via_ecfx_track, via_ecfx_retrieve)"),
 }
-# The pre-V1100 shape: same keys, no covering columns.
+# The true pre-V1100 shape: V1029 and V1042 each added a covering INCLUDE list, so
+# rollback must restore exactly those, not a bare two-column key.
 NARROW = {
-    OLD_CREATED: (2, "(firm_id, created_at)"),
-    OLD_ID: (2, "(firm_id, id)"),
+    OLD_CREATED: (5, "(firm_id, created_at) INCLUDE (ecfx_jurisdiction_id, name, notice_date)"),
+    OLD_ID: (3, "(firm_id, id) INCLUDE (case_id)"),
 }
 
 
@@ -116,13 +122,10 @@ def canonical(row, shape) -> bool:
 
 
 CREATE = {
-    NEW_CREATED: "CREATE INDEX CONCURRENTLY idx_court_envelope_firm_created_20203 ON private.court_envelope"
-    " (firm_id, created_at) INCLUDE (ecfx_jurisdiction_id, name, notice_date, via_ecfx_track, via_ecfx_retrieve)",
-    NEW_ID: "CREATE INDEX CONCURRENTLY idx_court_envelope_firm_id_id_20203 ON private.court_envelope"
-    " (firm_id, id) INCLUDE (case_id, via_ecfx_track, via_ecfx_retrieve)",
-    RB_CREATED: "CREATE INDEX CONCURRENTLY idx_court_envelope_firm_id_created_at_rollback ON private.court_envelope"
-    " (firm_id, created_at)",
-    RB_ID: "CREATE INDEX CONCURRENTLY idx_court_envelope_firm_id_id_rollback ON private.court_envelope (firm_id, id)",
+    NEW_CREATED: "CREATE INDEX CONCURRENTLY idx_court_envelope_firm_created_20203 ON private.court_envelope (firm_id, created_at) INCLUDE (ecfx_jurisdiction_id, name, notice_date, via_ecfx_track, via_ecfx_retrieve)",
+    NEW_ID: "CREATE INDEX CONCURRENTLY idx_court_envelope_firm_id_id_20203 ON private.court_envelope (firm_id, id) INCLUDE (case_id, via_ecfx_track, via_ecfx_retrieve)",
+    RB_CREATED: "CREATE INDEX CONCURRENTLY idx_court_envelope_firm_id_created_at_rollback ON private.court_envelope (firm_id, created_at) INCLUDE (ecfx_jurisdiction_id, name, notice_date)",
+    RB_ID: "CREATE INDEX CONCURRENTLY idx_court_envelope_firm_id_id_rollback ON private.court_envelope (firm_id, id) INCLUDE (case_id)",
 }
 DROP = {
     NEW_CREATED: "DROP INDEX CONCURRENTLY IF EXISTS private.idx_court_envelope_firm_created_20203",
@@ -187,7 +190,7 @@ def ensure(cur, transient: str, old: str, shape) -> None:
     swap_in(cur, transient, old)
 
 
-def print_identity(cur) -> None:
+def read_identity(cur) -> dict:
     cur.execute(
         "SELECT current_database(), inet_server_addr()::text, inet_server_port(),"
         " version(), current_user"
@@ -195,13 +198,52 @@ def print_identity(cur) -> None:
     ident = cur.fetchone()
     if ident is None:
         stop("STOP: runner-failed", 7)
+    identity = {
+        "current_database": ident[0],
+        "inet_server_addr": ident[1],
+        "current_user": ident[4],
+        "version": ident[3],
+    }
     print("== identity ==")
     print("current_database: %s" % ident[0])
     print("server_addr: %s" % ident[1])
     print("server_port: %s" % ident[2])
     print("version: %s" % ident[3])
     print("current_user: %s" % ident[4])
+    print("IDENTITY " + json.dumps(identity, sort_keys=True, ensure_ascii=True))
     sys.stdout.flush()
+    return identity
+
+
+def replica_lag(cur) -> Tuple[int, int]:
+    """Worst whole seconds of replay lag and how many replicas report it unknown.
+
+    An empty pg_stat_replication is (0, 0). A row whose replay_lag is NULL has no
+    observable lag, so it is counted instead of reading as caught up.
+    """
+    cur.execute(
+        "SELECT COALESCE(MAX(EXTRACT(EPOCH FROM replay_lag)), 0),"
+        " COUNT(*) FILTER (WHERE replay_lag IS NULL) FROM pg_stat_replication"
+    )
+    row = cur.fetchone()
+    if row is None:
+        return 0, 0
+    lag = 0 if row[0] is None else max(0, int(math.ceil(float(row[0]))))
+    return lag, int(row[1])
+
+
+def check_guards(cur, identity: dict) -> None:
+    """Refuse a changed server identity or a lagging/unknown replica before any DDL."""
+    lag, unknown = replica_lag(cur)
+    print("replica_lag_seconds: %d" % lag)
+    print("replica_lag_unknown: %d" % unknown)
+    sys.stdout.flush()
+    if EXPECTED_IDENTITY is not None and identity != EXPECTED_IDENTITY:
+        stop("STOP: identity-mismatch", 8)
+    if ACTION != "inspect" and unknown > 0:
+        stop("STOP: replica-lag-unknown", 10)
+    if ACTION != "inspect" and lag > REPLICA_LAG_MAX_SECONDS:
+        stop("STOP: replica-lag", 9)
 
 
 def print_table(cur) -> None:
@@ -283,9 +325,10 @@ def main() -> None:
     cur = conn.cursor()
     try:
         set_budget(cur, SWAP_TIMEOUT)
-        print_identity(cur)
+        identity = read_identity(cur)
         print("action: %s" % ACTION)
         sys.stdout.flush()
+        check_guards(cur, identity)
         if ACTION == "inspect":
             do_inspect(cur)
         elif ACTION == "build":

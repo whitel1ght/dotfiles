@@ -31,12 +31,15 @@ import {
   createIndexWorkflow,
   INDEX_ACTIONS,
   INDEX_BUILD_TOOL_NAME,
-  INDEX_TARGET,
+  INDEX_TARGETS,
   isIndexAction,
   loadIndexRunner,
   matchIndexVector,
+  PROD_INDEX_BUILD_TOOL_NAME,
+  PROD_INDEX_TARGET,
   type IndexAction,
   type IndexRunnerResult,
+  type IndexTargetConfig,
   type IndexWorkflow,
 } from "./index-build.ts";
 import {
@@ -80,6 +83,8 @@ const PLAN_OWNER_MESSAGE =
   "Refused: the ECFX-20203 plan check is available only to the owner interactive model. Nothing ran.";
 const INDEX_OWNER_MESSAGE =
   "Refused: the staging01 index build is available only to the owner interactive model. Nothing ran.";
+const PROD_INDEX_OWNER_MESSAGE =
+  "Refused: the prod01 index build is available only to the owner interactive model. Nothing ran.";
 
 // This is the JSON Schema shape TypeBox emits for an exact two-value enum; Pi validates
 // any JSON Schema from the tool definition.
@@ -112,7 +117,21 @@ export type ProdKubeGuardRegistration = {
   readonly loginWorkflow: ReturnType<typeof createLoginWorkflow>;
   readonly planWorkflow: PlanWorkflow;
   readonly indexWorkflow: IndexWorkflow;
+  readonly prodIndexWorkflow: IndexWorkflow;
 };
+
+/** Route a prod01 vector to the prod runner; every other frozen target stays staging. */
+export function createIndexDispatch(
+  staging: { runApproved(argv: readonly string[], signal: AbortSignal): Promise<IndexRunnerResult> },
+  prod: { runApproved(argv: readonly string[], signal: AbortSignal): Promise<IndexRunnerResult> },
+): { runApproved(argv: readonly string[], signal: AbortSignal): Promise<IndexRunnerResult> } {
+  return {
+    runApproved: (argv, signal) =>
+      argv[1] === PROD_INDEX_TARGET
+        ? prod.runApproved(argv, signal)
+        : staging.runApproved(argv, signal),
+  };
+}
 
 /** Wire the real, inert adapters. Importing this module still starts nothing. */
 export function realDeps(): ProdKubeGuardDeps {
@@ -126,7 +145,9 @@ export function realDeps(): ProdKubeGuardDeps {
   const planSources = loadPlanSources();
   const planRunner = createPlanRunner(config.commands, { spawn: nodePlanSpawn, sources: planSources });
   const indexRunnerText = loadIndexRunner();
-  const indexRunner = createIndexRunner(config.commands, { spawn: nodePlanSpawn, runner: indexRunnerText });
+  const stagingIndexRunner = createIndexRunner(config.commands, INDEX_TARGETS.staging01, { spawn: nodePlanSpawn, runner: indexRunnerText });
+  const prodIndexRunner = createIndexRunner(config.commands, INDEX_TARGETS.prod01, { spawn: nodePlanSpawn, runner: indexRunnerText });
+  const indexRunner = createIndexDispatch(stagingIndexRunner, prodIndexRunner);
   return {
     operations,
     gate: createGuardGate(operations, loginRunner, deck, planRunner, indexRunner),
@@ -186,14 +207,22 @@ export function registerProdKubeGuard(
     sources: deps.planSources ?? loadPlanSources(),
     ttlMs: deps.ttlMs,
   });
-  const indexWorkflow = createIndexWorkflow(deps.gate, {
-    runner: deps.indexRunnerText ?? loadIndexRunner(),
+  const indexRunnerText = deps.indexRunnerText ?? loadIndexRunner();
+  const indexWorkflow = createIndexWorkflow(deps.gate, INDEX_TARGETS.staging01, {
+    runner: indexRunnerText,
     ttlMs: deps.ttlMs,
+    operations: deps.operations,
+  });
+  const prodIndexWorkflow = createIndexWorkflow(deps.gate, INDEX_TARGETS.prod01, {
+    runner: indexRunnerText,
+    ttlMs: deps.ttlMs,
+    operations: deps.operations,
   });
   let toolRegistered = false;
   let loginRegistered = false;
   let planRegistered = false;
   let indexRegistered = false;
+  let prodIndexRegistered = false;
 
   const productionCardPending = (): boolean => {
     try {
@@ -220,6 +249,12 @@ export function registerProdKubeGuard(
     if (event.toolName === INDEX_BUILD_TOOL_NAME) {
       if (!isOwnerTui(ctx) || ctx.hasUI !== true || event.parentToolCallId !== undefined) {
         return { block: true, reason: INDEX_OWNER_MESSAGE };
+      }
+      return;
+    }
+    if (event.toolName === PROD_INDEX_BUILD_TOOL_NAME) {
+      if (!isOwnerTui(ctx) || ctx.hasUI !== true || event.parentToolCallId !== undefined) {
+        return { block: true, reason: PROD_INDEX_OWNER_MESSAGE };
       }
       return;
     }
@@ -291,8 +326,8 @@ export function registerProdKubeGuard(
     const setActive = pi.setActiveTools?.bind(pi);
     if (getActive && setActive) {
       const active = getActive();
-      if (active.includes(PROD_TOOL_NAME) || active.includes(DUPLO_LOGIN_TOOL_NAME) || active.includes(PLAN_TOOL_NAME) || active.includes(INDEX_BUILD_TOOL_NAME)) {
-        setActive(active.filter((name) => name !== PROD_TOOL_NAME && name !== DUPLO_LOGIN_TOOL_NAME && name !== PLAN_TOOL_NAME && name !== INDEX_BUILD_TOOL_NAME));
+      if (active.includes(PROD_TOOL_NAME) || active.includes(DUPLO_LOGIN_TOOL_NAME) || active.includes(PLAN_TOOL_NAME) || active.includes(INDEX_BUILD_TOOL_NAME) || active.includes(PROD_INDEX_BUILD_TOOL_NAME)) {
+        setActive(active.filter((name) => name !== PROD_TOOL_NAME && name !== DUPLO_LOGIN_TOOL_NAME && name !== PLAN_TOOL_NAME && name !== INDEX_BUILD_TOOL_NAME && name !== PROD_INDEX_BUILD_TOOL_NAME));
       }
     }
   });
@@ -309,12 +344,16 @@ export function registerProdKubeGuard(
       }
       if (!indexRegistered) {
         indexRegistered = true;
-        pi.registerTool(indexTool(indexWorkflow));
+        pi.registerTool(indexTool(indexWorkflow, INDEX_TARGETS.staging01));
+      }
+      if (!prodIndexRegistered) {
+        prodIndexRegistered = true;
+        pi.registerTool(indexTool(prodIndexWorkflow, INDEX_TARGETS.prod01));
       }
     } else {
       const active = pi.getActiveTools?.();
-      if (active?.includes(DUPLO_LOGIN_TOOL_NAME) || active?.includes(PLAN_TOOL_NAME) || active?.includes(INDEX_BUILD_TOOL_NAME)) {
-        pi.setActiveTools?.(active.filter((name) => name !== DUPLO_LOGIN_TOOL_NAME && name !== PLAN_TOOL_NAME && name !== INDEX_BUILD_TOOL_NAME));
+      if (active?.includes(DUPLO_LOGIN_TOOL_NAME) || active?.includes(PLAN_TOOL_NAME) || active?.includes(INDEX_BUILD_TOOL_NAME) || active?.includes(PROD_INDEX_BUILD_TOOL_NAME)) {
+        pi.setActiveTools?.(active.filter((name) => name !== DUPLO_LOGIN_TOOL_NAME && name !== PLAN_TOOL_NAME && name !== INDEX_BUILD_TOOL_NAME && name !== PROD_INDEX_BUILD_TOOL_NAME));
       }
     }
   });
@@ -324,21 +363,27 @@ export function registerProdKubeGuard(
     loginWorkflow.cancel("cancelled");
     planWorkflow.cancel("cancelled");
     indexWorkflow.cancel("cancelled");
+    prodIndexWorkflow.cancel("cancelled");
+    prodIndexWorkflow.forgetIdentity();
   });
   pi.on("session_before_switch", () => {
     workflow.cancel("switched");
     loginWorkflow.cancel("switched");
     planWorkflow.cancel("switched");
     indexWorkflow.cancel("switched");
+    prodIndexWorkflow.cancel("switched");
+    prodIndexWorkflow.forgetIdentity();
   });
   pi.on("session_before_fork", () => {
     workflow.cancel("switched");
     loginWorkflow.cancel("switched");
     planWorkflow.cancel("switched");
     indexWorkflow.cancel("switched");
+    prodIndexWorkflow.cancel("switched");
+    prodIndexWorkflow.forgetIdentity();
   });
 
-  return { workflow, loginWorkflow, planWorkflow, indexWorkflow };
+  return { workflow, loginWorkflow, planWorkflow, indexWorkflow, prodIndexWorkflow };
 }
 
 function loginTool(loginWorkflow: ReturnType<typeof createLoginWorkflow>): ToolDefinition {
@@ -444,17 +489,29 @@ function planTool(planWorkflow: PlanWorkflow): ToolDefinition {
   };
 }
 
-function indexTool(indexWorkflow: IndexWorkflow): ToolDefinition {
+function indexTool(indexWorkflow: IndexWorkflow, target: IndexTargetConfig): ToolDefinition {
+  const isProd = target.target === PROD_INDEX_TARGET;
+  const label = isProd ? "prod01 V1100 index build" : "staging01 V1100 index build";
+  const ownerMessage = isProd ? PROD_INDEX_OWNER_MESSAGE : INDEX_OWNER_MESSAGE;
+  const description = isProd
+    ? "Build, roll back or inspect the V1100 private.court_envelope covering indexes on exactly prod01, through a Decisions approval that binds the action, the recorded identity and the pinned runner digest. `inspect` reports identity, table size, index state and replica lag and records the identity; `build` and `rollback` refuse without that recorded inspect, then the runner aborts on an identity mismatch, replica lag above 60s or an unknown lag before running the reviewed DDL. A prod01 login card runs first when the cached sign-in is expired or missing; a stale cached credential stops before any card. Trusted extension code discovers a running ecfx-admin pod and execs the pinned python-stdin runner. Owner interactive TUI only."
+    : "Build, roll back or inspect the V1100 private.court_envelope covering indexes on exactly staging01, through a Decisions approval that binds the action and the pinned runner digest. `build` runs the two CREATE INDEX CONCURRENTLY statements from the V1100 header, building, verifying and swapping each index in turn; `rollback` rebuilds the true pre-V1100 narrow indexes and restores them the same way; `inspect` reports identity, table size, index state and replica lag and writes nothing. Trusted extension code discovers a running ecfx-admin pod and execs the pinned python-stdin runner. It cannot address prod01. Owner interactive TUI only.";
   return {
-    name: INDEX_BUILD_TOOL_NAME,
-    label: "staging01 V1100 index build",
-    description:
-      "Build, roll back or inspect the V1100 private.court_envelope covering indexes on exactly staging01, through a Decisions approval that binds the action and the pinned runner digest. `build` runs the two CREATE INDEX CONCURRENTLY statements from the V1100 header, verifies both are valid and canonical before dropping either old index, then renames the new ones into place; `rollback` rebuilds the narrow pre-V1100 indexes and restores them; `inspect` reports identity, table size and index state and writes nothing. Trusted extension code discovers a running ecfx-admin pod and execs the pinned python-stdin runner. It is the extension's only writer and cannot address prod01. Owner interactive TUI only.",
-    promptSnippet: "Build, roll back or inspect the staging01 V1100 covering indexes",
-    promptGuidelines: [
-      "Use staging_index_build only for a requested staging01 V1100 index action; it accepts action inspect, build or rollback, has no target argument, and files its own approval card.",
-      "If staging_index_build is denied, cancelled, times out or fails, stop and do not retry through bash, a child or another tool; after a build that did not verify, run action inspect before anything else.",
-    ],
+    name: target.toolName,
+    label,
+    description,
+    promptSnippet: isProd
+      ? "Inspect, build or roll back the prod01 V1100 covering indexes"
+      : "Build, roll back or inspect the staging01 V1100 covering indexes",
+    promptGuidelines: isProd
+      ? [
+          "Use prod_index_build only for a requested prod01 V1100 index action; it accepts action inspect, build or rollback, has no target argument, and files its own approval card after any required prod01 sign-in card.",
+          "Run prod_index_build inspect first: build and rollback refuse without a recorded identity from that same session. If denied, cancelled, timed out or failed, stop and do not retry through bash, a child or another tool.",
+        ]
+      : [
+          "Use staging_index_build only for a requested staging01 V1100 index action; it accepts action inspect, build or rollback, has no target argument, and files its own approval card.",
+          "If staging_index_build is denied, cancelled, times out or fails, stop and do not retry through bash, a child or another tool; after a build that did not verify, run action inspect before anything else.",
+        ],
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -471,7 +528,7 @@ function indexTool(indexWorkflow: IndexWorkflow): ToolDefinition {
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (!isOwnerTui(ctx) || ctx.hasUI !== true) {
-        return blockedToolResult(INDEX_OWNER_MESSAGE, "owner-only");
+        return blockedToolResult(ownerMessage, "owner-only");
       }
       if (!params || typeof params !== "object" || Array.isArray(params) ||
           Object.keys(params).length !== 1 || !Object.hasOwn(params, "action") || !isIndexAction(params.action)) {
@@ -485,7 +542,7 @@ function indexTool(indexWorkflow: IndexWorkflow): ToolDefinition {
       if (result.kind === "blocked") return blockedToolResult(result.message, result.reason);
       return {
         content: [{ type: "text", text: result.content }],
-        details: { kind: "index-build", target: INDEX_TARGET, action: result.action, cardId: result.cardId },
+        details: { kind: "index-build", target: target.target, action: result.action, cardId: result.cardId },
       };
     },
   };

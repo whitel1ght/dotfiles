@@ -9,27 +9,38 @@ import { APPROVAL_LINE, createApprovalGate, type Card } from "./approval.ts";
 import childGuard, { CHILD_BLOCK_MESSAGE } from "./child-guard.ts";
 import {
   buildIndexScript,
+  canonicalIndexIdentity,
   createIndexRunner,
   createIndexWorkflow,
   fenceIndexOutput,
   INDEX_BUILD_TOOL_NAME,
   INDEX_ACTIONS,
+  INDEX_EXEC_DEADLINE_MS,
   INDEX_TARGET,
+  INDEX_TARGETS,
   INDEX_VECTOR_TAG,
   indexDigests,
   indexVector,
   isIndexAction,
   loadIndexRunner,
   matchIndexVector,
+  parseIndexIdentityLine,
+  PINNED_INDEX_SQL,
   PINNED_RUNNER_SHA256,
+  pinnedIndexSql,
+  PROD_INDEX_BUILD_TOOL_NAME,
+  PROD_INDEX_EXEC_DEADLINE_MS,
+  PROD_INDEX_TARGET,
+  REPLICA_LAG_MAX_SECONDS,
   type IndexAction,
   type IndexDigests,
   type IndexRunOutcome,
+  type IndexTargetConfig,
 } from "./index-build.ts";
 import type { ExtensionApi } from "./host.ts";
-import { registerProdKubeGuard } from "./index.ts";
+import { registerProdKubeGuard, createIndexDispatch } from "./index.ts";
 import { sha256, type PlanChild, type PlanSpawn, type PlanSpawnSpec } from "./plan-check.ts";
-import type { TrustedCommandConfig } from "./operations.ts";
+import type { CheckOutcome, Operations, TrustedCommandConfig } from "./operations.ts";
 
 const RUNNER = loadIndexRunner();
 const CONFIG: TrustedCommandConfig = {
@@ -45,10 +56,17 @@ const CONFIG: TrustedCommandConfig = {
   },
 };
 const GOOD = `${APPROVAL_LINE}\n`;
+const FAKE_IDENTITY = canonicalIndexIdentity({
+  current_database: "fake_db",
+  inet_server_addr: "10.0.0.9",
+  current_user: "ecfx_admin",
+  version: "PostgreSQL 16.fake",
+})!;
+const FAKE_IDENTITY_LINE = `IDENTITY ${FAKE_IDENTITY}\n`;
 let nextId = 90000;
 
-function digestsFor(action: IndexAction): IndexDigests {
-  return indexDigests(buildIndexScript(action, RUNNER), RUNNER);
+function digestsFor(action: IndexAction, target: IndexTargetConfig = INDEX_TARGETS.staging01, identity: string | null = null): IndexDigests {
+  return indexDigests(buildIndexScript(action, RUNNER, { buildTimeout: target.buildTimeout, identity }), RUNNER);
 }
 
 function podsJson(pods: { name: string; phase?: string; ready?: boolean }[]): string {
@@ -74,7 +92,7 @@ function streamOf(text: string): AsyncIterable<Uint8Array> {
 
 type FakeScript = { stdout?: string; stderr?: string; code?: number | null; hang?: boolean };
 
-function fakeTransport(options: { discovery?: FakeScript; exec?: FakeScript } = {}) {
+function fakeTransport(options: { discovery?: FakeScript; exec?: FakeScript } = {}, target: IndexTargetConfig = INDEX_TARGETS.staging01) {
   const specs: PlanSpawnSpec[] = [];
   const stdin: string[] = [];
   const timers: { ms: number; fn: () => void }[] = [];
@@ -83,7 +101,7 @@ function fakeTransport(options: { discovery?: FakeScript; exec?: FakeScript } = 
     specs.push(spec);
     const isExec = spec.argv.includes("exec");
     const script = isExec
-      ? (options.exec ?? { code: 0, stdout: "== identity ==\nDONE\n" })
+      ? (options.exec ?? { code: 0, stdout: `== identity ==\n${FAKE_IDENTITY_LINE}DONE\n` })
       : (options.discovery ?? { code: 0, stdout: ONE_POD });
     let resolveExit!: (exit: { code: number | null; signal: string | null }) => void;
     const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => { resolveExit = resolve; });
@@ -105,7 +123,7 @@ function fakeTransport(options: { discovery?: FakeScript; exec?: FakeScript } = 
     };
     return child;
   };
-  const runner = createIndexRunner(CONFIG, {
+  const runner = createIndexRunner(CONFIG, target, {
     spawn,
     runner: RUNNER,
     setTimer(ms, fn) { timers.push({ ms, fn }); return () => {}; },
@@ -117,9 +135,13 @@ function gatedWorkflow(options: {
   line?: string;
   retireThrows?: boolean;
   transport?: ReturnType<typeof fakeTransport>;
+  prodTransport?: ReturnType<typeof fakeTransport>;
   runnerText?: string;
+  target?: "staging01" | "prod01";
+  operations?: Parameters<typeof createIndexWorkflow>[2]["operations"];
 } = {}) {
-  const transport = options.transport ?? fakeTransport();
+  const transport = options.transport ?? fakeTransport({}, INDEX_TARGETS.staging01);
+  const prodTransport = options.prodTransport ?? fakeTransport({}, INDEX_TARGETS.prod01);
   const cards: Card[] = [];
   const retired: { id: string; reason: string }[] = [];
   const gate = createApprovalGate({
@@ -127,10 +149,15 @@ function gatedWorkflow(options: {
     async fileCard(card) { cards.push(card); return { id: `D-${++nextId}` }; },
     wait: async (cardId) => ({ cardId, code: 0, stdout: options.line ?? GOOD }),
     async retire(id, reason) { retired.push({ id, reason }); if (options.retireThrows) throw new Error("token=retire-secret"); },
-    run: (argv, signal) => transport.runner.runApproved(argv, signal),
+    run: (argv, signal) => argv[1] === PROD_INDEX_TARGET
+      ? prodTransport.runner.runApproved(argv, signal)
+      : transport.runner.runApproved(argv, signal),
   });
-  const workflow = createIndexWorkflow(gate, { runner: options.runnerText ?? RUNNER });
-  return { ...transport, cards, retired, gate, workflow };
+  const workflow = createIndexWorkflow(gate, INDEX_TARGETS[options.target ?? "staging01"], {
+    runner: options.runnerText ?? RUNNER,
+    operations: options.operations,
+  });
+  return { ...transport, prodTransport, cards, retired, gate, workflow };
 }
 
 async function waitFor(predicate: () => boolean) {
@@ -152,28 +179,50 @@ test("the pinned index-build runner matches its reviewed digest", () => {
   assert.match(RUNNER, /INCLUDE \(case_id, via_ecfx_track, via_ecfx_retrieve\)/);
   assert.match(RUNNER, /DROP INDEX CONCURRENTLY IF EXISTS private\.idx_court_envelope_firm_id_created_at/);
   assert.match(RUNNER, /DROP INDEX CONCURRENTLY IF EXISTS private\.idx_court_envelope_firm_id_id/);
+  // Rollback restores the true pre-V1100 definitions, not bare two-column keys.
+  assert.match(RUNNER, /idx_court_envelope_firm_id_created_at_rollback ON private\.court_envelope \(firm_id, created_at\) INCLUDE \(ecfx_jurisdiction_id, name, notice_date\)/);
+  assert.match(RUNNER, /idx_court_envelope_firm_id_id_rollback ON private\.court_envelope \(firm_id, id\) INCLUDE \(case_id\)/);
+  assert.match(RUNNER, /REPLICA_LAG_MAX_SECONDS = 60/);
+  assert.match(RUNNER, /STOP: identity-mismatch/);
   // The only writer stays one: an autocommit connection and no read-only guard.
   assert.match(RUNNER, /conn\.autocommit = True/);
   assert.doesNotMatch(RUNNER, /BEGIN READ ONLY/);
+  for (const statement of [...PINNED_INDEX_SQL.build, ...PINNED_INDEX_SQL.rollback]) {
+    assert.ok(RUNNER.includes(statement), statement);
+  }
 });
 
 test("buildIndexScript replaces only the GENERATED block", () => {
   for (const action of ["inspect", "build", "rollback"] as const) {
-    const script = buildIndexScript(action, RUNNER);
+    const script = buildIndexScript(action, RUNNER, { buildTimeout: INDEX_TARGETS.staging01.buildTimeout });
     assert.match(script, new RegExp(`ACTION = "${action}"`));
+    assert.match(script, /BUILD_TIMEOUT = "1800s"/);
+    assert.match(script, /EXPECTED_IDENTITY = None/);
     assert.equal((script.match(/# BEGIN GENERATED/g) ?? []).length, 1);
     assert.equal((script.match(/# END GENERATED/g) ?? []).length, 1);
-     assert.equal((script.match(/^ACTION = "[a-z]+"$/gm) ?? []).length, 1);
+    assert.equal((script.match(/^ACTION = "[a-z]+"$/gm) ?? []).length, 1);
     const head = RUNNER.slice(0, RUNNER.indexOf("# BEGIN GENERATED"));
     assert.ok(script.startsWith(head));
     assert.match(script, /^main\(\)\n$/m);
   }
-  assert.throws(() => buildIndexScript("build", "no markers here"), /GENERATED/);
+  assert.throws(() => buildIndexScript("build", "no markers here", { buildTimeout: "1800s" }), /GENERATED/);
+});
+
+test("the prod script pins the longer budget and the recorded identity", () => {
+  const script = buildIndexScript("build", RUNNER, {
+    buildTimeout: INDEX_TARGETS.prod01.buildTimeout,
+    identity: FAKE_IDENTITY,
+  });
+  assert.match(script, /BUILD_TIMEOUT = "3600s"/);
+  assert.match(script, /EXPECTED_IDENTITY = json\.loads\("\{\\"current_database\\":\\"fake_db\\"/);
+  assert.equal(parseIndexIdentityLine(`IDENTITY ${FAKE_IDENTITY}\n`), FAKE_IDENTITY);
+  assert.equal(parseIndexIdentityLine("== identity ==\nDONE\n"), null);
+  assert.equal(canonicalIndexIdentity({ current_database: "x" }), null);
 });
 
 test("the frozen vector carries the fixed target, the action and both digests", () => {
   const digests = digestsFor("build");
-  const argv = indexVector("build", digests);
+  const argv = indexVector(INDEX_TARGETS.staging01, "build", digests);
   assert.equal(argv[0], INDEX_VECTOR_TAG);
   assert.equal(argv[1], INDEX_TARGET);
   assert.equal(argv[2], "build");
@@ -185,10 +234,27 @@ test("the frozen vector carries the fixed target, the action and both digests", 
   assert.equal(isIndexAction("drop"), false);
 });
 
+test("each target freezes its own vector and prod build/rollback carry the identity", () => {
+  assert.equal(INDEX_TARGETS.staging01.execDeadlineMs, INDEX_EXEC_DEADLINE_MS);
+  assert.equal(INDEX_TARGETS.staging01.buildTimeout, "1800s");
+  assert.equal(INDEX_TARGETS.prod01.execDeadlineMs, PROD_INDEX_EXEC_DEADLINE_MS);
+  assert.equal(INDEX_TARGETS.prod01.execDeadlineMs, 14_400_000);
+  assert.equal(INDEX_TARGETS.prod01.buildTimeout, "3600s");
+  assert.equal(INDEX_TARGETS.prod01.namespace, "duploservices-prod01");
+  assert.equal(REPLICA_LAG_MAX_SECONDS, 60);
+
+  const prodVector = indexVector(INDEX_TARGETS.prod01, "build", digestsFor("build", INDEX_TARGETS.prod01, FAKE_IDENTITY), FAKE_IDENTITY);
+  assert.deepEqual(prodVector.slice(0, 3), [INDEX_VECTOR_TAG, PROD_INDEX_TARGET, "build"]);
+  assert.equal(prodVector.length, 7);
+  assert.match(prodVector[5], /^sql=CREATE INDEX CONCURRENTLY idx_court_envelope_firm_created_20203/);
+  assert.equal(prodVector[6], `identity=${FAKE_IDENTITY}`);
+  assert.equal(indexVector(INDEX_TARGETS.staging01, "build", digestsFor("build")).length, 6);
+});
+
 test("the runner re-derives the script and refuses tampering or a foreign argv", async () => {
   const transport = fakeTransport();
   const digests = digestsFor("build");
-  const good = indexVector("build", digests);
+  const good = indexVector(INDEX_TARGETS.staging01, "build", digests);
 
   const foreign = await transport.runner.runApproved(["ecfx-plan-check", "prod01", "1", "2"]);
   assert.deepEqual(foreign, { kind: "refused", reason: "not-fixed-argv" });
@@ -197,13 +263,40 @@ test("the runner re-derives the script and refuses tampering or a foreign argv",
   tampered[3] = `script-sha256=${"0".repeat(64)}`;
   assert.deepEqual(await transport.runner.runApproved(tampered), { kind: "refused", reason: "tampered" });
 
-  const wrongAction = [...good];
-  wrongAction[2] = "rollback";
+  const wrongAction = indexVector(INDEX_TARGETS.staging01, "rollback", digests);
   assert.deepEqual(await transport.runner.runApproved(wrongAction), { kind: "refused", reason: "tampered" });
+
+  // One changed character in the sql= element no longer equals the pinned statements.
+  const sqlTampered = [...good];
+  sqlTampered[5] = good[5]!.replace("(firm_id", "(firm_ie");
+  assert.notEqual(sqlTampered[5], good[5]);
+  assert.deepEqual(await transport.runner.runApproved(sqlTampered), { kind: "refused", reason: "not-fixed-argv" });
 
   const prodTarget = [...good];
   prodTarget[1] = "prod01";
   assert.deepEqual(await transport.runner.runApproved(prodTarget), { kind: "refused", reason: "not-fixed-argv" });
+
+  const extraIdentity = [...good, `identity=${FAKE_IDENTITY}`];
+  assert.deepEqual(await transport.runner.runApproved(extraIdentity), { kind: "refused", reason: "not-fixed-argv" });
+});
+
+test("prod vectors require a canonical identity for build and rollback only", async () => {
+  const target = INDEX_TARGETS.prod01;
+  const buildDigests = digestsFor("build", target, FAKE_IDENTITY);
+  const transport = fakeTransport({}, target);
+  assert.deepEqual(
+    await transport.runner.runApproved(indexVector(target, "build", buildDigests)),
+    { kind: "refused", reason: "not-fixed-argv" },
+  );
+  assert.deepEqual(
+    await transport.runner.runApproved(indexVector(target, "build", buildDigests, "{\"current_database\":\"other\"}")),
+    { kind: "refused", reason: "not-fixed-argv" },
+  );
+  const inspectDigests = digestsFor("inspect", target);
+  assert.deepEqual(
+    await transport.runner.runApproved(indexVector(target, "inspect", inspectDigests, FAKE_IDENTITY)),
+    { kind: "refused", reason: "not-fixed-argv" },
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -213,7 +306,7 @@ test("the runner re-derives the script and refuses tampering or a foreign argv",
 test("a completed build returns sanitized stdout and execs only in the staging01 namespace", async () => {
   const exec = { code: 0, stdout: "== identity ==\r\n== build-created-at ok in 1.0s\nDONE\n" };
   const transport = fakeTransport({ exec });
-  const result = await transport.runner.runApproved(indexVector("build", digestsFor("build")));
+  const result = await transport.runner.runApproved(indexVector(INDEX_TARGETS.staging01, "build", digestsFor("build")));
   assert.equal(result.kind, "index-build");
   const outcome = result as IndexRunOutcome;
   assert.equal(outcome.status, "completed");
@@ -237,40 +330,53 @@ test("runner stop markers map to fixed statuses and never leak the server messag
     ["STOP: connect-failed\n", "connect-failed", undefined],
     ["STOP: statement-failed sqlstate=55P03\n", "statement-failed", "55P03"],
     ["STOP: runner-failed\n", "runner-failed", undefined],
+    ["STOP: identity-mismatch\n", "identity-mismatch", undefined],
+    ["STOP: replica-lag\n", "replica-lag", undefined],
+    ["STOP: replica-lag-unknown\n", "replica-lag-unknown", undefined],
     ["42P01 relation does not exist\n", "failed", undefined],
   ];
   for (const [stdout, status, sqlstate] of cases) {
     const transport = fakeTransport({ exec: { code: 1, stdout } });
-    const result = await transport.runner.runApproved(indexVector("inspect", digestsFor("inspect"))) as IndexRunOutcome;
+    const result = await transport.runner.runApproved(indexVector(INDEX_TARGETS.staging01, "inspect", digestsFor("inspect"))) as IndexRunOutcome;
     assert.equal(result.status, status, stdout);
     assert.equal(result.sqlstate, sqlstate, stdout);
   }
 });
 
+test("prod discovery and exec use the prod01 namespace and the longer deadline", async () => {
+  const transport = fakeTransport({}, INDEX_TARGETS.prod01);
+  const result = await transport.runner.runApproved(indexVector(INDEX_TARGETS.prod01, "inspect", digestsFor("inspect", INDEX_TARGETS.prod01))) as IndexRunOutcome;
+  assert.equal(result.status, "completed");
+  assert.equal(result.target, "prod01");
+  assert.match(transport.specs[0].argv.join(" "), /--context prod01 -n duploservices-prod01 get pods/);
+  assert.match(transport.specs[1].argv.join(" "), /--context prod01 -n duploservices-prod01 exec -i ecfx-admin-abc123/);
+  assert.equal(transport.timers[1].ms, PROD_INDEX_EXEC_DEADLINE_MS);
+});
+
 test("no ready pod, a failed discovery, a timeout and an output cap each stop the run", async () => {
   const noPod = fakeTransport({ discovery: { code: 0, stdout: podsJson([{ name: "ecfx-admin-abc", ready: false }]) } });
-  const noPodResult = await noPod.runner.runApproved(indexVector("inspect", digestsFor("inspect"))) as IndexRunOutcome;
+  const noPodResult = await noPod.runner.runApproved(indexVector(INDEX_TARGETS.staging01, "inspect", digestsFor("inspect"))) as IndexRunOutcome;
   assert.equal(noPodResult.status, "no-pod");
   assert.equal(noPod.specs.length, 1);
 
   const discoveryFail = fakeTransport({ discovery: { code: 1, stdout: "" } });
-  assert.equal((await discoveryFail.runner.runApproved(indexVector("inspect", digestsFor("inspect"))) as IndexRunOutcome).status, "failed");
+  assert.equal((await discoveryFail.runner.runApproved(indexVector(INDEX_TARGETS.staging01, "inspect", digestsFor("inspect"))) as IndexRunOutcome).status, "failed");
 
   const hang = fakeTransport({ exec: { hang: true } });
-  const pending = hang.runner.runApproved(indexVector("inspect", digestsFor("inspect")));
+  const pending = hang.runner.runApproved(indexVector(INDEX_TARGETS.staging01, "inspect", digestsFor("inspect")));
   await waitFor(() => hang.timers.length === 2);
   hang.timers[1].fn();
   assert.equal((await pending as IndexRunOutcome).status, "timeout");
   assert.ok(hang.kills() >= 1);
 
   const big = fakeTransport({ exec: { code: 0, stdout: `${"x".repeat(70 * 1024)}\nDONE\n` } });
-  assert.equal((await big.runner.runApproved(indexVector("inspect", digestsFor("inspect"))) as IndexRunOutcome).status, "output-limit");
+  assert.equal((await big.runner.runApproved(indexVector(INDEX_TARGETS.staging01, "inspect", digestsFor("inspect"))) as IndexRunOutcome).status, "output-limit");
 });
 
 test("an aborted run cancels instead of reporting a result", async () => {
   const transport = fakeTransport({ exec: { hang: true } });
   const controller = new AbortController();
-  const pending = transport.runner.runApproved(indexVector("build", digestsFor("build")), controller.signal);
+  const pending = transport.runner.runApproved(indexVector(INDEX_TARGETS.staging01, "build", digestsFor("build")), controller.signal);
   await waitFor(() => transport.specs.length === 2);
   controller.abort();
   assert.equal((await pending as IndexRunOutcome).status, "cancelled");
@@ -292,9 +398,15 @@ test("the card binds the action and only the exact option-1 answer runs", async 
   assert.equal(flow.cards.length, 1);
   const card = flow.cards[0] as Card & { argv?: readonly string[]; question?: string; note?: string };
   assert.match(String(card.question ?? ""), /staging01 V1100 index build/);
-  assert.match(String(card.context ?? ""), /CREATE INDEX CONCURRENTLY cannot be undone/);
+  assert.match(String(card.context ?? ""), /Run off-peak/);
   // The frozen argv appears verbatim in the card context as a JSON array.
-  assert.match(String(card.context ?? ""), /\["ecfx-index-build","staging01","build","script-sha256=[0-9a-f]{64}","runner-sha256=[0-9a-f]{64}"\]/);
+  assert.match(String(card.context ?? ""), /\["ecfx-index-build","staging01","build","script-sha256=[0-9a-f]{64}","runner-sha256=[0-9a-f]{64}","sql=CREATE INDEX CONCURRENTLY/);
+  // The pinned SQL for the chosen action appears in the card verbatim.
+  for (const statement of pinnedIndexSql("build")) {
+    assert.ok(String(card.context ?? "").includes(statement), statement);
+  }
+  assert.match(String(card.context ?? ""), /Lag above 60s or unknown aborts/);
+  assert.match(String(card.context ?? ""), /built, verified and swapped in turn/);
   assert.equal(flow.retired.length, 1);
 });
 
@@ -306,7 +418,7 @@ test("a refusal, an expiry and a retire failure never report success", async () 
     async retire() {},
     run: () => { throw new Error("must not run"); },
   });
-  const refusedFlow = createIndexWorkflow(refused, { runner: RUNNER });
+  const refusedFlow = createIndexWorkflow(refused, INDEX_TARGETS.staging01, { runner: RUNNER });
   const blocked = await refusedFlow.run("build");
   assert.equal(blocked.kind, "blocked");
   if (blocked.kind === "blocked") assert.equal(blocked.reason, "approval-refused");
@@ -320,7 +432,7 @@ test("a refusal, an expiry and a retire failure never report success", async () 
     async retire() {},
     run: () => { throw new Error("must not run"); },
   });
-  const expiredFlow = createIndexWorkflow(expired, { runner: RUNNER });
+  const expiredFlow = createIndexWorkflow(expired, INDEX_TARGETS.staging01, { runner: RUNNER });
   const expiredResult = await expiredFlow.run("rollback");
   assert.equal(expiredResult.kind, "blocked");
   if (expiredResult.kind === "blocked") assert.equal(expiredResult.reason, "approval-expired");
@@ -360,12 +472,168 @@ test("a tampered runner text refuses before any card or exec", async () => {
   assert.equal(flow.specs.length, 0);
 });
 
+test("prod build and rollback refuse before any card until inspect recorded an identity", async () => {
+  const flow = gatedWorkflow({ target: "prod01" });
+  for (const action of ["build", "rollback"] as const) {
+    const result = await flow.workflow.run(action);
+    assert.equal(result.kind, "blocked");
+    if (result.kind === "blocked") {
+      assert.equal(result.reason, "inspect-first");
+      assert.match(result.message, /Run prod_index_build inspect first/);
+    }
+  }
+  assert.equal(flow.cards.length, 0);
+  assert.equal(flow.prodTransport.specs.length, 0);
+});
+
+test("prod inspect records the identity and the build card freezes it with the pinned SQL", async () => {
+  const flow = gatedWorkflow({ target: "prod01", operations: readyOps });
+  const inspected = await flow.workflow.run("inspect");
+  assert.equal(inspected.kind, "built");
+  assert.equal(flow.prodTransport.specs.length, 2);
+
+  const built = await flow.workflow.run("build");
+  assert.equal(built.kind, "built");
+  assert.equal(flow.cards.length, 2);
+  const buildCard = flow.cards[1] as Card & { context?: string };
+  const argv = flow.cards.map((card) => (card as Card & { argv?: readonly string[] }).argv);
+  assert.match(String(buildCard.context ?? ""), /\["ecfx-index-build","prod01","build","script-sha256=[0-9a-f]{64}","runner-sha256=[0-9a-f]{64}","sql=CREATE INDEX CONCURRENTLY/);
+  const escapedIdentity = JSON.stringify(FAKE_IDENTITY).slice(1, -1);
+  assert.ok(String(buildCard.context ?? "").includes(`identity=${escapedIdentity}`));
+  for (const statement of pinnedIndexSql("build")) {
+    assert.ok(String(buildCard.context ?? "").includes(statement), statement);
+  }
+  assert.match(String(buildCard.question ?? ""), /prod01 V1100 index build/);
+  const shown = JSON.stringify(buildCard);
+  assert.ok(shown.length > 0);
+  assert.ok(argv.length === 2);
+});
+
+test("prod inspect without a parseable identity records nothing", async () => {
+  const flow = gatedWorkflow({
+    target: "prod01",
+    operations: readyOps,
+    prodTransport: fakeTransport({ exec: { code: 0, stdout: "== identity ==\nDONE\n" } }, INDEX_TARGETS.prod01),
+  });
+  const inspected = await flow.workflow.run("inspect");
+  assert.equal(inspected.kind, "blocked");
+  if (inspected.kind === "blocked") assert.equal(inspected.reason, "identity-missing");
+  const build = await flow.workflow.run("build");
+  assert.equal(build.kind, "blocked");
+  if (build.kind === "blocked") assert.equal(build.reason, "inspect-first");
+  assert.equal(flow.cards.length, 1);
+});
+
+test("a session boundary forgets the recorded prod identity", async () => {
+  const saved = process.env.PI_SUBAGENT;
+  delete process.env.PI_SUBAGENT;
+  try {
+    const flow = gatedWorkflow({ target: "prod01", operations: readyOps });
+    const p = host();
+    registerProdKubeGuard(p.pi, { operations: readyOps, gate: flow.gate });
+    p.call("session_start", {}, { mode: "tui", hasUI: true });
+    const prodTool = p.tools.find((tool) => tool.name === PROD_INDEX_BUILD_TOOL_NAME);
+    assert.ok(prodTool);
+    const invoke = (action: IndexAction) =>
+      prodTool!.execute("id", { action }, undefined, undefined, { mode: "tui", hasUI: true });
+    for (const event of ["session_shutdown", "session_before_switch", "session_before_fork"]) {
+      const inspected = await invoke("inspect");
+      assert.equal(inspected.isError, undefined, event);
+      p.call(event, {}, { mode: "tui", hasUI: true });
+      const build = await invoke("build");
+      assert.equal(build.isError, true, event);
+      assert.match(build.content[0].text, /Run prod_index_build inspect first/, event);
+    }
+    assert.equal(flow.cards.length, 3);
+  } finally {
+    if (saved === undefined) delete process.env.PI_SUBAGENT;
+    else process.env.PI_SUBAGENT = saved;
+  }
+});
+
+test("prod preflight stages the separate prod01 login card and then the action card", async () => {
+  const calls: string[] = [];
+  const checks: CheckOutcome[] = [
+    { kind: "login-required", message: "prod01 login required" },
+    { kind: "ready", message: "cached credentials are usable" },
+  ];
+  const operations = {
+    vectors: { check: ["check"], login: ["/trusted/prod-kube-preflight", "login", "prod01"], read: { pods: [], deployments: [] } },
+    classify: () => ({ kind: "not-fixed" }),
+    async check() { calls.push("check"); return checks.shift() ?? { kind: "failed", code: 1, message: "no" }; },
+    async runApproved() { return { kind: "refused", reason: "not-fixed-argv" }; },
+  } as unknown as Operations;
+  const transport = fakeTransport({}, INDEX_TARGETS.prod01);
+  const cards: Card[] = [];
+  const gate = createApprovalGate({
+    now: () => 10_000,
+    async fileCard(card) { cards.push(card); return { id: `D-${++nextId}` }; },
+    wait: async (cardId) => ({ cardId, code: 0, stdout: GOOD }),
+    async retire() {},
+    run: (argv, signal) => {
+      if (argv.join(" ") === operations.vectors.login.join(" ")) {
+        calls.push("login");
+        return { kind: "login", outcome: { kind: "signed-in", message: "signed in" } };
+      }
+      calls.push(`index:${argv[2]}`);
+      return transport.runner.runApproved(argv, signal);
+    },
+  });
+  const workflow = createIndexWorkflow(gate, INDEX_TARGETS.prod01, { runner: RUNNER, operations });
+  const result = await workflow.run("inspect");
+  assert.equal(result.kind, "built", JSON.stringify(result));
+  assert.deepEqual(calls, ["check", "login", "check", "index:inspect"]);
+  assert.equal(cards.length, 2);
+  assert.match(String(cards[0].context ?? ""), /\["\/trusted\/prod-kube-preflight","login","prod01"\]/);
+  assert.match(String(cards[1].question ?? ""), /prod01 V1100 index inspect/);
+});
+
+test("prod preflight stops when the login card is declined and when the first check is not ready", async () => {
+  const loginVector = ["/trusted/prod-kube-preflight", "login", "prod01"];
+  const makeGate = (stdout: string) => createApprovalGate({
+    now: () => 10_000,
+    async fileCard() { return { id: "D-77" }; },
+    wait: async (cardId) => ({ cardId, code: 0, stdout }),
+    async retire() {},
+    run: () => { throw new Error("must not run"); },
+  });
+  const loginRequired = {
+    vectors: { check: ["check"], login: loginVector, read: { pods: [], deployments: [] } },
+    classify: () => ({ kind: "not-fixed" }),
+    async check() { return { kind: "login-required", message: "prod01 login required" }; },
+    async runApproved() { return { kind: "refused", reason: "not-fixed-argv" }; },
+  } as unknown as Operations;
+  const denied = createIndexWorkflow(makeGate("answered: 2 — the agent does not run it\n"), INDEX_TARGETS.prod01, { runner: RUNNER, operations: loginRequired });
+  const deniedResult = await denied.run("inspect");
+  assert.equal(deniedResult.kind, "blocked");
+  if (deniedResult.kind === "blocked") assert.equal(deniedResult.reason, "approval-refused");
+
+  const notReady = { ...loginRequired, async check() { return { kind: "failed", code: 1, message: "no" }; } } as unknown as Operations;
+  const stopped = createIndexWorkflow(makeGate(GOOD), INDEX_TARGETS.prod01, { runner: RUNNER, operations: notReady });
+  const stoppedResult = await stopped.run("inspect");
+  assert.equal(stoppedResult.kind, "blocked");
+  if (stoppedResult.kind === "blocked") assert.equal(stoppedResult.reason, "check-failed");
+});
+
+test("every action card stays within the approval note and question limits for both targets", async () => {
+  for (const target of ["staging01", "prod01"] as const) {
+    const flow = gatedWorkflow({ target, operations: readyOps });
+    if (target === "prod01") {
+      assert.equal((await flow.workflow.run("inspect")).kind, "built");
+    }
+    for (const action of INDEX_ACTIONS) {
+      const result = await flow.workflow.run(action);
+      assert.equal(result.kind, "built", `${target}:${action}:${JSON.stringify(result)}`);
+    }
+  }
+});
+
 test("the fence widens past the longest backtick run in the payload", () => {
-  const fenced = fenceIndexOutput("inspect", "a ````` b\n");
+  const fenced = fenceIndexOutput("staging01", "inspect", "a ````` b\n");
   assert.match(fenced, /``````text/);
 });
 
-test("child guard refuses the index build tool explicitly", async () => {
+test("child guard refuses both index build tools explicitly", async () => {
   const handlers: ((event: { toolName: string; input: Record<string, unknown> }) => unknown)[] = [];
   const pi = {
     on(_event: string, handler: (event: { toolName: string; input: Record<string, unknown> }) => unknown) {
@@ -374,9 +642,11 @@ test("child guard refuses the index build tool explicitly", async () => {
   } as unknown as ExtensionApi;
   childGuard(pi);
   assert.equal(handlers.length, 1);
-  const result = handlers[0]({ toolName: INDEX_BUILD_TOOL_NAME, input: { action: "build" } }) as { block?: boolean; reason?: string };
-  assert.equal(result?.block, true);
-  assert.equal(result?.reason, CHILD_BLOCK_MESSAGE);
+  for (const name of [INDEX_BUILD_TOOL_NAME, PROD_INDEX_BUILD_TOOL_NAME]) {
+    const result = handlers[0]({ toolName: name, input: { action: "build" } }) as { block?: boolean; reason?: string };
+    assert.equal(result?.block, true, name);
+    assert.equal(result?.reason, CHILD_BLOCK_MESSAGE, name);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -412,29 +682,41 @@ const inertOps = {
   classify: () => ({ kind: "not-fixed" }),
 } as any;
 
-test("owner TUI registers staging_index_build model-only with action as its only input", async () => {
+const readyOps = {
+  ...inertOps,
+  check: async () => ({ kind: "ready", message: "cached credentials are usable" }),
+} as any;
+
+test("owner TUI registers both index tools model-only with action as their only input", async () => {
   const saved = process.env.PI_SUBAGENT;
   delete process.env.PI_SUBAGENT;
   try {
     const flow = gatedWorkflow({ transport: fakeTransport({ exec: { code: 0, stdout: "DONE\n" } }) });
     const p = host();
-    registerProdKubeGuard(p.pi, { operations: inertOps, gate: flow.gate });
+    registerProdKubeGuard(p.pi, { operations: readyOps, gate: flow.gate });
     for (const mode of ["json", "print", "rpc"]) p.call("session_start", {}, { mode, hasUI: true });
-    assert.equal(p.tools.some((t) => t.name === INDEX_BUILD_TOOL_NAME), false);
+    for (const name of [INDEX_BUILD_TOOL_NAME, PROD_INDEX_BUILD_TOOL_NAME]) {
+      assert.equal(p.tools.some((t) => t.name === name), false, name);
+    }
     p.call("session_start", {}, { mode: "tui", hasUI: false });
     assert.equal(p.tools.some((t) => t.name === INDEX_BUILD_TOOL_NAME), false);
     p.call("session_start", {}, { mode: "tui", hasUI: true });
     p.call("session_start", {}, { mode: "tui", hasUI: true });
     const tool = p.tools.find((t) => t.name === INDEX_BUILD_TOOL_NAME);
+    const prodTool = p.tools.find((t) => t.name === PROD_INDEX_BUILD_TOOL_NAME);
     assert.ok(tool);
+    assert.ok(prodTool);
     assert.equal(p.tools.filter((t) => t.name === INDEX_BUILD_TOOL_NAME).length, 1);
-    assert.equal(tool!.exposure, "model-only");
-    assert.equal(tool!.executionMode, "sequential");
-    const params = tool!.parameters as any;
-    assert.equal(params.additionalProperties, false);
-    assert.deepEqual(params.required, ["action"]);
-    assert.deepEqual(Object.keys(params.properties), ["action"]);
-    assert.deepEqual(params.properties.action.enum, ["inspect", "build", "rollback"]);
+    assert.equal(p.tools.filter((t) => t.name === PROD_INDEX_BUILD_TOOL_NAME).length, 1);
+    for (const candidate of [tool!, prodTool!]) {
+      assert.equal(candidate.exposure, "model-only");
+      assert.equal(candidate.executionMode, "sequential");
+      const params = candidate.parameters as any;
+      assert.equal(params.additionalProperties, false);
+      assert.deepEqual(params.required, ["action"]);
+      assert.deepEqual(Object.keys(params.properties), ["action"]);
+      assert.deepEqual(params.properties.action.enum, ["inspect", "build", "rollback"]);
+    }
 
     const invoke = (args: any, ctx: any = { mode: "tui", hasUI: true }) => tool!.execute("id", args, undefined, undefined, ctx);
     for (const bad of [{}, { action: "drop" }, { action: "build", target: "prod01" }]) {
@@ -453,22 +735,53 @@ test("owner TUI registers staging_index_build model-only with action as its only
     assert.equal(flow.cards.length, 1);
     assert.equal(ok.details.target, "staging01");
     assert.equal(ok.details.action, "inspect");
+
+    const invokeProd = (args: any, ctx: any = { mode: "tui", hasUI: true }) => prodTool!.execute("id", args, undefined, undefined, ctx);
+    assert.equal((await invokeProd({ action: "inspect" }, { mode: "json", hasUI: true })).isError, true);
+    const early = await invokeProd({ action: "build" });
+    assert.equal(early.isError, true);
+    assert.match(early.content[0].text, /Run prod_index_build inspect first/);
+    assert.equal(flow.cards.length, 1);
+
+    const prodInspect = await invokeProd({ action: "inspect" });
+    assert.equal(prodInspect.isError, undefined);
+    assert.equal(prodInspect.details.target, "prod01");
+    assert.equal(flow.cards.length, 2);
+
+    const prodBuild = await invokeProd({ action: "build" });
+    assert.equal(prodBuild.isError, undefined);
+    assert.equal(prodBuild.details.target, "prod01");
+    assert.equal(flow.cards.length, 3);
+    const prodBuildCard = flow.cards[2] as Card & { context?: string };
+    assert.match(String(prodBuildCard.context ?? ""), /"prod01","build"/);
+    for (const statement of pinnedIndexSql("build")) {
+      assert.ok(String(prodBuildCard.context ?? "").includes(statement), statement);
+    }
   } finally {
     if (saved === undefined) delete process.env.PI_SUBAGENT;
     else process.env.PI_SUBAGENT = saved;
   }
 });
 
-test("tool_call blocks the index build tool outside the owner TUI", () => {
-  const flow = gatedWorkflow();
-  const p = host();
-  registerProdKubeGuard(p.pi, { operations: inertOps, gate: flow.gate });
-  p.call("session_start", {}, { mode: "tui", hasUI: true });
-  const event = { toolName: INDEX_BUILD_TOOL_NAME, input: { action: "build" } };
-  assert.equal(p.call("tool_call", event, { mode: "tui", hasUI: true }), undefined);
-  assert.equal(p.call("tool_call", { ...event, parentToolCallId: "codemode/1" }, { mode: "tui", hasUI: true }).block, true);
-  assert.equal(p.call("tool_call", event, { mode: "json", hasUI: true }).block, true);
-  assert.equal(flow.cards.length, 0);
+test("tool_call blocks both index tools outside the owner TUI", () => {
+  const saved = process.env.PI_SUBAGENT;
+  delete process.env.PI_SUBAGENT;
+  try {
+    const flow = gatedWorkflow();
+    const p = host();
+    registerProdKubeGuard(p.pi, { operations: inertOps, gate: flow.gate });
+    p.call("session_start", {}, { mode: "tui", hasUI: true });
+    for (const name of [INDEX_BUILD_TOOL_NAME, PROD_INDEX_BUILD_TOOL_NAME]) {
+      const event = { toolName: name, input: { action: "build" } };
+      assert.equal(p.call("tool_call", event, { mode: "tui", hasUI: true }), undefined, name);
+      assert.equal(p.call("tool_call", { ...event, parentToolCallId: "codemode/1" }, { mode: "tui", hasUI: true }).block, true, name);
+      assert.equal(p.call("tool_call", event, { mode: "json", hasUI: true }).block, true, name);
+    }
+    assert.equal(flow.cards.length, 0);
+  } finally {
+    if (saved === undefined) delete process.env.PI_SUBAGENT;
+    else process.env.PI_SUBAGENT = saved;
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -493,10 +806,10 @@ WIDENED = {
     NEW_ID: ["firm_id", "id", "case_id", "via_ecfx_track", "via_ecfx_retrieve"],
 }
 NARROW = {
-    NARROW_CREATED: ["firm_id", "created_at"],
-    NARROW_ID: ["firm_id", "id"],
-    RB_CREATED: ["firm_id", "created_at"],
-    RB_ID: ["firm_id", "id"],
+    NARROW_CREATED: ["firm_id", "created_at", "ecfx_jurisdiction_id", "name", "notice_date"],
+    NARROW_ID: ["firm_id", "id", "case_id"],
+    RB_CREATED: ["firm_id", "created_at", "ecfx_jurisdiction_id", "name", "notice_date"],
+    RB_ID: ["firm_id", "id", "case_id"],
 }
 
 
@@ -585,6 +898,11 @@ class Cursor:
             raise Error("secret server detail", pgcode=fail)
         if sql.startswith("SELECT current_database()"):
             self.rows = [("fake_db", "10.0.0.9", 5432, "PostgreSQL 16.fake", "ecfx_admin")]
+        elif sql.startswith("SELECT COALESCE(MAX(EXTRACT(EPOCH FROM replay_lag)), 0)"):
+            self.rows = [(
+                float(os.environ.get("FAKE_REPLICA_LAG", "0")),
+                int(os.environ.get("FAKE_REPLICA_LAG_UNKNOWN", "0")),
+            )]
         elif sql.startswith("SELECT set_config"):
             self.rows = [(params[0],)]
         elif sql.startswith("SELECT pg_size_pretty(pg_total_relation_size"):
@@ -636,13 +954,18 @@ def connect(url):
     return Connection(store)
 `;
 
-function runIndexScriptOffline(action: IndexAction, env: Record<string, string> = {}) {
+function runIndexScriptOffline(
+  action: IndexAction,
+  env: Record<string, string> = {},
+  options: { target?: IndexTargetConfig; identity?: string | null } = {},
+) {
+  const target = options.target ?? INDEX_TARGETS.staging01;
   const dir = mkdtempSync(join(tmpdir(), "index-build-test-"));
   try {
     writeFileSync(join(dir, "psycopg2.py"), FAKE_PSYCOPG2);
     const logPath = join(dir, "db.json");
     const result = spawnSync("python3", ["-"], {
-      input: buildIndexScript(action, RUNNER),
+      input: buildIndexScript(action, RUNNER, { buildTimeout: target.buildTimeout, identity: options.identity ?? null }),
       encoding: "utf8",
       timeout: 20_000,
       env: {
@@ -654,7 +977,7 @@ function runIndexScriptOffline(action: IndexAction, env: Record<string, string> 
       },
     });
     const parsed = JSON.parse(readFileSync(logPath, "utf8")) as {
-      log: { sql?: string; closed?: boolean }[];
+      log: { sql?: string; params?: unknown[]; closed?: boolean }[];
       state: Record<string, [string, boolean, boolean, boolean, number, number, string]>;
     };
     return { status: result.status, stdout: result.stdout, stderr: result.stderr, log: parsed.log, state: parsed.state };
@@ -729,15 +1052,15 @@ test("offline inspect writes nothing", () => {
   assert.match(run.stdout, /DONE\n?$/);
 });
 
-test("offline rollback restores the narrow pair under the production names", () => {
+test("offline rollback restores the true pre-V1100 pair under the production names", () => {
   const run = runIndexScriptOffline("rollback", { FAKE_STATE: "built" });
   assert.equal(run.status, 0, `${run.stderr}\n${run.stdout}`);
   const created = run.state["idx_court_envelope_firm_id_created_at"]!;
   const id = run.state["idx_court_envelope_firm_id_id"]!;
-  assert.equal(created[5], 2);
-  assert.equal(id[5], 2);
-  assert.doesNotMatch(created[6], /INCLUDE/);
-  assert.doesNotMatch(id[6], /INCLUDE/);
+  assert.equal(created[5], 5);
+  assert.equal(id[5], 3);
+  assert.match(created[6], /INCLUDE \(ecfx_jurisdiction_id, name, notice_date\)/);
+  assert.match(id[6], /INCLUDE \(case_id\)/);
   assert.equal(run.state["idx_court_envelope_firm_created_20203"], undefined);
   assert.match(run.stdout, /DONE\n?$/);
 });
@@ -797,14 +1120,86 @@ test("offline build replaces a valid transient index that has the wrong definiti
 test("offline rollback resumes from a half-finished rollback", () => {
   const run = runIndexScriptOffline("rollback", { FAKE_STATE: "built-partial-rb" });
   assert.equal(run.status, 0, `${run.stderr}\n${run.stdout}`);
-  assert.equal(run.state["idx_court_envelope_firm_id_created_at"]![5], 2);
-  assert.equal(run.state["idx_court_envelope_firm_id_id"]![5], 2);
+  assert.equal(run.state["idx_court_envelope_firm_id_created_at"]![5], 5);
+  assert.equal(run.state["idx_court_envelope_firm_id_id"]![5], 3);
+});
+
+test("offline prod build accepts the recorded identity and uses the 3600s budget", () => {
+  const run = runIndexScriptOffline("build", {}, { target: INDEX_TARGETS.prod01, identity: FAKE_IDENTITY });
+  assert.equal(run.status, 0, `${run.stderr}\n${run.stdout}`);
+  const timeouts = run.log.filter((entry) => Array.isArray(entry.params) && entry.params[0] === "3600s");
+  assert.ok(timeouts.length > 0, "the generated block carries the prod build budget");
+  assert.match(run.stdout, /IDENTITY \{"current_database": "fake_db"/);
+  assert.match(run.stdout, /DONE\n?$/);
+});
+
+test("offline prod build stops on an identity mismatch before any DDL", () => {
+  const other = canonicalIndexIdentity({
+    current_database: "other_db",
+    inet_server_addr: "10.0.0.9",
+    current_user: "ecfx_admin",
+    version: "PostgreSQL 16.fake",
+  })!;
+  const run = runIndexScriptOffline("build", {}, { target: INDEX_TARGETS.prod01, identity: other });
+  assert.equal(run.status, 8);
+  assert.match(run.stdout, /STOP: identity-mismatch/);
+  assert.equal(run.log.filter((entry) => /^(CREATE|DROP|ALTER)/.test(entry.sql ?? "")).length, 0);
+});
+
+test("offline replica lag stops build and rollback but inspect only reports it", () => {
+  for (const action of ["build", "rollback"] as const) {
+    const run = runIndexScriptOffline(action, { FAKE_REPLICA_LAG: "61", FAKE_STATE: action === "rollback" ? "built" : "pre" }, { target: INDEX_TARGETS.prod01, identity: FAKE_IDENTITY });
+    assert.equal(run.status, 9, action);
+    assert.match(run.stdout, /STOP: replica-lag/);
+    assert.equal(run.log.filter((entry) => /^(CREATE|DROP|ALTER)/.test(entry.sql ?? "")).length, 0, action);
+  }
+  const inspect = runIndexScriptOffline("inspect", { FAKE_REPLICA_LAG: "61" }, { target: INDEX_TARGETS.prod01 });
+  assert.equal(inspect.status, 0, `${inspect.stderr}\n${inspect.stdout}`);
+  assert.match(inspect.stdout, /replica_lag_seconds: 61/);
+  assert.match(inspect.stdout, /DONE\n?$/);
+});
+
+test("production dispatch sends only a prod01 vector to the prod runner", async () => {
+  const calls: string[] = [];
+  const fake = (label: string) => ({
+    runApproved: async (argv: readonly string[]) => {
+      calls.push(`${label}:${argv[1]}`);
+      return { kind: "refused" as const, reason: "not-fixed-argv" as const };
+    },
+  });
+  const dispatch = createIndexDispatch(fake("staging"), fake("prod"));
+  const signal = new AbortController().signal;
+  await dispatch.runApproved([INDEX_VECTOR_TAG, INDEX_TARGET, "inspect"], signal);
+  await dispatch.runApproved([INDEX_VECTOR_TAG, PROD_INDEX_TARGET, "inspect"], signal);
+  assert.deepEqual(calls, ["staging:staging01", "prod:prod01"]);
+});
+
+test("offline unknown replica lag stops build and rollback but inspect reports it", () => {
+  for (const action of ["build", "rollback"] as const) {
+    const run = runIndexScriptOffline(action, { FAKE_REPLICA_LAG_UNKNOWN: "1", FAKE_STATE: action === "rollback" ? "built" : "pre" }, { target: INDEX_TARGETS.prod01, identity: FAKE_IDENTITY });
+    assert.equal(run.status, 10, action);
+    assert.match(run.stdout, /STOP: replica-lag-unknown/);
+    assert.equal(run.log.filter((entry) => /^(CREATE|DROP|ALTER)/.test(entry.sql ?? "")).length, 0, action);
+  }
+  const inspect = runIndexScriptOffline("inspect", { FAKE_REPLICA_LAG_UNKNOWN: "1" }, { target: INDEX_TARGETS.prod01 });
+  assert.equal(inspect.status, 0, `${inspect.stderr}\n${inspect.stdout}`);
+  assert.match(inspect.stdout, /replica_lag_unknown: 1/);
+  assert.match(inspect.stdout, /DONE\n?$/);
+  // No replica row at all stays caught up, not unknown.
+  const empty = runIndexScriptOffline("inspect", {}, { target: INDEX_TARGETS.prod01 });
+  assert.match(empty.stdout, /replica_lag_seconds: 0/);
+  assert.match(empty.stdout, /replica_lag_unknown: 0/);
 });
 
 test("the shared gate dispatches an index vector to the index runner, never to operations", async () => {
   const { createGuardGate } = await import("./index.ts");
   const calls: string[] = [];
-  const indexRunner = { runApproved: async (argv: readonly string[]) => { calls.push(`index:${argv[2]}`); return { kind: "index-build", target: INDEX_TARGET, status: "completed", stdout: "DONE\n" }; } };
+  const indexRunner = {
+    runApproved: async (argv: readonly string[]) => {
+      calls.push(`${argv[1]}:${argv[2]}`);
+      return { kind: "index-build", target: argv[1], status: "completed", stdout: "DONE\n" };
+    },
+  };
   const planRunner = { runApproved: async () => { calls.push("plan"); return null; } };
   const loginRunner = { runApproved: async () => { calls.push("login"); return {}; } };
   const operations = { ...inertOps, runApproved: async () => { calls.push("operations"); return {}; } } as any;
@@ -818,10 +1213,18 @@ test("the shared gate dispatches an index vector to the index runner, never to o
 
   const runner = loadIndexRunner();
   for (const action of INDEX_ACTIONS) {
-    const vector = indexVector(action, indexDigests(buildIndexScript(action, runner), runner));
+    const staging = INDEX_TARGETS.staging01;
+    const vector = indexVector(staging, action, indexDigests(buildIndexScript(action, runner, { buildTimeout: staging.buildTimeout }), runner));
     const outcome = await gate.request({ argv: vector, ttlMs: 60_000 });
     assert.equal(outcome.kind, "ran", JSON.stringify(outcome));
   }
-  assert.deepEqual(calls, ["index:inspect", "index:build", "index:rollback"]);
+  const prod = INDEX_TARGETS.prod01;
+  const prodInspect = indexVector(prod, "inspect", indexDigests(buildIndexScript("inspect", runner, { buildTimeout: prod.buildTimeout }), runner));
+  assert.equal((await gate.request({ argv: prodInspect, ttlMs: 60_000 })).kind, "ran");
+  const prodBuild = indexVector(prod, "build", indexDigests(buildIndexScript("build", runner, { buildTimeout: prod.buildTimeout, identity: FAKE_IDENTITY }), runner), FAKE_IDENTITY);
+  assert.equal((await gate.request({ argv: prodBuild, ttlMs: 60_000 })).kind, "ran");
+  assert.deepEqual(calls, [
+    "staging01:inspect", "staging01:build", "staging01:rollback", "prod01:inspect", "prod01:build",
+  ]);
   assert.equal(calls.includes("operations"), false);
 });

@@ -1,12 +1,15 @@
 # prod-kube-guard (pi extension)
 
-D-1712 owner-side production read path plus a separate standalone Duplo sign-in tool
-and the approval-gated ECFX-20203 dashboard plan check.
+D-1712 owner-side production read path plus a separate standalone Duplo sign-in tool,
+the approval-gated ECFX-20203 dashboard plan check, and the two approval-gated V1100
+index builders.
 `prod_kube_read({ resource })` accepts exactly `pods` or `deployments` and keeps the
 existing read workflow. `duplo_login({ target })` accepts exactly `prod01` or `staging01`.
 `ecfx_plan_check({ target, largeFirm, smallFirm })` captures the reviewed ECFX-20203
-EXPLAIN plans on exactly `prod01` or `staging01`.
-All three are owner-TUI-only model tools; sign-in and the plan check additionally
+EXPLAIN plans on exactly `prod01` or `staging01`. `staging_index_build({ action })` and
+`prod_index_build({ action })` accept exactly `inspect`, `build` or `rollback` for their
+fixed target.
+The read is owner-TUI-only; sign-in, the plan check and both index builders additionally
 require `hasUI` and reject nested calls. Other modes, subagents and codemode cannot
 invoke them.
 
@@ -99,16 +102,66 @@ integer firm ids; the date windows are pinned constants from the reviewed packag
 The shell and child shell guards are unchanged; `child-guard.ts` additionally refuses
 the new tool name defensively. Live kubectl/DB verification has not run.
 
+## ECFX-20203 V1100 index build (`staging_index_build`, `prod_index_build`)
+
+Two tools share one pinned runner, `index-build/runner.py`, but each has a fixed target:
+`staging_index_build` is `staging01` / `duploservices-staging01`; `prod_index_build` is
+`prod01` / `duploservices-prod01`. Their only input is `action` (`inspect`, `build`,
+`rollback`). No target, namespace, pod, path, argv or SQL is model input, and the
+runner's DDL statements are literals — nothing is composed at runtime. The runner sha256
+and every pinned SQL statement are re-verified before a card and again before exec.
+
+Each action files one Decisions card that freezes the target, action, script and runner
+digests, a `sql=` argv element carrying every pinned statement the action may execute,
+verbatim (including the conditional transient-cleanup DROPs), and (for prod
+build/rollback) the recorded identity. Only the exact option-1 answer runs the frozen
+argv; a decline, expiry, cancellation or unretirable card stops with no fallback.
+
+- Prod flow: a dry `prod-kube-preflight check prod01` runs first. Exit 3 for an expired
+  or missing credential stages a separate login card for the fixed
+  `prod-kube-preflight login prod01`, then the check repeats, and only then does the
+  action card appear. A stale cached k8s credential stops as `check-login-stale` with
+  no card (delete the stale `k8s-creds.json`, then log in). Staging keeps its
+  prior-sign-in requirement, with no preflight in this workflow.
+- Inspect first (prod only): `inspect` prints `IDENTITY {json}` with `current_database`,
+  `inet_server_addr`, `current_user` and `version`, and the extension records it for the
+  current session. Session shutdown, switch or fork drops that record, so a later
+  `build` or `rollback` needs a fresh inspect in the new session. Without a recorded
+  identity it is refused with a "run prod_index_build inspect first" message and no
+  card. The identity travels as a frozen argv element and the runner stops with
+  `STOP: identity-mismatch` when the live server differs.
+- Replica lag: `inspect` reports whole seconds of the worst `pg_stat_replication`
+  replay lag (empty → 0) and how many replicas report a NULL lag. `build` and `rollback`
+  stop with `STOP: replica-lag-unknown` while any lag is unobservable, and with
+  `STOP: replica-lag` above the pinned 60s ceiling, both before any DDL.
+- Budgets: staging builds at 1800s per statement, prod at 3600s; swaps at 300s and
+  locks at 5s everywhere. The exec deadline is 7,200,000 ms on staging and 14,400,000 ms
+  on prod; discovery is 20s and the shared output cap 64 KiB.
+- Rollback restores the true pre-V1100 definitions, not bare two-column keys: V1029's
+  `(firm_id, created_at) INCLUDE (ecfx_jurisdiction_id, name, notice_date)` (indnatts 5)
+  and V1042's `(firm_id, id) INCLUDE (case_id)` (indnatts 3). The resume-by-rename and
+  leftover-drop recovery rules are unchanged.
+- Each new index is built and verified (`indisvalid`, `indisready` and canonical INCLUDE
+  shape) on its own, then its old index is dropped and the new one renamed into place
+  before the next index is built; a stopped swap resumes with one rename. The
+  transport discovers a running, fully ready `ecfx-admin` pod by prefix and execs
+  `kubectl --context <target> -n <ns> exec -i <pod> -- env PYTHONPATH=/app python -`
+  with the generated script on stdin.
+
+Both tools are owner-TUI-only and `model-only`; `child-guard.ts` refuses both names
+for subagents, and the owner `tool_call` hook blocks them outside the owner TUI or from
+a nested call.
+
 ## Guards and coverage
 
 - Owner `tool_call`: refuses the known `bash`/`bg_start` forms recognized by `guard.ts`
   (prod/default kubectl, preflight, duplo, pending deck mutations, every `kubectl exec`
   except the one shape below) and the tools outside the owner TUI.
 - `child-guard.ts`: loaded explicitly by pi-sub as a child guard. It registers no tool and
-  refuses the same known forms plus both owner tool names.
+  refuses the same known forms plus the owner tool names.
 - This is a lexical guard for recognized direct invocations. It is **not** a shell parser
   and not a sandbox. Arbitrary wrappers, nested shells, other tools, MCP servers, and
-  codemode are outside its promise. Both tools use `exposure: "model-only"` so
+  codemode are outside its promise. The owner tools use `exposure: "model-only"` so
   codemode scripts cannot call them.
 
 ### The one permitted production exec
@@ -160,7 +213,10 @@ output to verify the real spawn adapter discards it. `plan-check.test.ts` covers
 pinned digests, script generation, approval binding/tampering, target isolation, pod
 discovery, prod ANALYZE refusal, the staging index guard, cancellation, timeout, output
 suppression and firm-id validation with fake transports, plus offline python runs of the
-generated script against a fake psycopg2 (no DB). No test invokes a real Duplo login,
+generated script against a fake psycopg2 (no DB). `index-build.test.ts` covers both
+index targets' vectors, budgets, identity and replica-lag guards, inspect-first gating,
+the prod login preflight, the corrected rollback definitions, the shared gate dispatch
+and offline python runs against the fake psycopg2. No test invokes a real Duplo login,
 cluster, database, credential, kubeconfig, cache, `decide`, `kubectl`, or preflight helper.
 
 ## Assumptions for review
