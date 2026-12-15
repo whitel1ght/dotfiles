@@ -11,6 +11,8 @@ const WORKING_DAYS = 3;
 const ARCHIVE_DAYS = 30;
 /** Loose files at the top of the state dir that nothing reads back. */
 const LOOSE = /^(card-.*\.txt|.*\.reply-watched)$/;
+/** One per day, read only on that day. */
+const DATED = /^\d{4}-\d{2}-\d{2}\.(seen|playbook|pi-playbook|slack|agents|owner)$/;
 
 const DAY_MS = 86_400_000;
 
@@ -48,9 +50,11 @@ export function pruneDayState(stateDir: string, now = Date.now()): number {
   if (existsSync(archive)) gone += sweep(archive, now - ARCHIVE_DAYS * DAY_MS);
   if (!existsSync(stateDir)) return gone;
   for (const name of readdirSync(stateDir)) {
-    if (!LOOSE.test(name)) continue;
     const path = join(stateDir, name);
-    if (olderThan(path, now - WORKING_DAYS * DAY_MS)) {
+    if (LOOSE.test(name) && olderThan(path, now - WORKING_DAYS * DAY_MS)) {
+      rmSync(path, { force: true });
+      gone += 1;
+    } else if (DATED.test(name) && olderThan(path, now - ARCHIVE_DAYS * DAY_MS)) {
       rmSync(path, { force: true });
       gone += 1;
     }

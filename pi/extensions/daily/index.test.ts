@@ -176,6 +176,23 @@ test("injects the run state on every request, and stays silent with no run", () 
   cleanup(root);
 });
 
+test("names an agent that finished with no report handled, so a compaction cannot dispatch it again", () => {
+  const { root, runState, stateDir } = sandbox();
+  const sub = join(root, "pi-sub", "20260101-090000-5b24");
+  mkdirSync(sub, { recursive: true });
+  process.env.PI_SUB_STATE_DIR = join(root, "pi-sub");
+  writeFileSync(runState, RUN_STATE.replace("- ecfx-1001 | class=auto | agent=-", "- ecfx-1001 | class=auto | agent=20260101-090000-5b24"));
+  assert.doesNotMatch(runStateSection()!, /Finished, no report handled yet/, "still running: nothing to say");
+
+  writeFileSync(join(sub, "result.md"), "# result\n");
+  const section = runStateSection()!;
+  assert.match(section, /## Finished, no report handled yet \(read these before dispatching\)\n- ecfx-1001 \(agent 20260101-090000-5b24\) — /);
+  assert.ok(section.length <= 6000);
+
+  delete process.env.PI_SUB_STATE_DIR;
+  cleanup(root);
+});
+
 test("trims the diary block before the run state", () => {
   const { root, diary, runState } = sandbox();
   writeFileSync(diary, PLAN.replace("**Today**", `**Today**\n${"- [ ] filler line to make the plan block huge\n".repeat(200)}`));

@@ -14,6 +14,7 @@ import { parseRunState } from "./mod/runstate.ts";
 import { acquireLock, DayWatcher, INBOX_MS, releaseLock, WATCH_MS, type Exec } from "./watch.ts";
 import { slackPath } from "./mod/slack.ts";
 import { IdeasNudger } from "./ideas.ts";
+import { pruneDayState } from "./prune.ts";
 import { AskBackstop, piSubRunning } from "./ask.ts";
 import { FollowupDelivery, decideList, decisionsSession } from "./followup.ts";
 import { FOLLOWUP_MS } from "./mod/followup.ts";
@@ -62,6 +63,7 @@ type Paths = {
   playbook: string;
   resumeMarker: string;
   slack: string;
+  seen: string;
 };
 
 function paths(): Paths {
@@ -81,6 +83,8 @@ function paths(): Paths {
     playbook: join(stateDir, `${today}.pi-playbook`),
     resumeMarker: join(stateDir, `${today}.pi-resume`),
     slack: slackPath(stateDir, today),
+    // what this session already announced, so a reload does not announce it twice
+    seen: join(stateDir, `${today}.seen`),
   };
 }
 
@@ -159,6 +163,24 @@ function readIfExists(path: string): string {
   return existsSync(path) ? readFileSync(path, "utf8") : "";
 }
 
+/**
+ * Agents whose run finished with no report handled yet. Rebuilt every request like the run state,
+ * so a /compact that dropped the wake still shows what is already done and must not be dispatched
+ * again.
+ */
+export function finishedSection(): string {
+  const p = paths();
+  if (!existsSync(p.runState)) return "";
+  const dir = process.env.PI_SUB_STATE_DIR ?? join(homedir(), ".local/state/pi-sub");
+  const lines = parseRunState(readIfExists(p.runState)).flatMap((item) => {
+    if (!item.agent) return [];
+    const result = join(dir, item.agent, "result.md");
+    return existsSync(result) ? [`- ${item.key} (agent ${item.agent}) — ${result}`] : [];
+  });
+  if (lines.length === 0) return "";
+  return `\n\n## Finished, no report handled yet (read these before dispatching)\n${lines.join("\n")}`;
+}
+
 /** The run-state context, rebuilt every request so a compaction cannot lose the day. */
 export function runStateSection(): string | null {
   const p = paths();
@@ -171,7 +193,8 @@ export function runStateSection(): string | null {
   const head =
     `A /run-day session is active for ${p.today}. Playbook: ~/.pi/agent/prompts/run-day.md (re-read it before acting on events).\n` +
     `Write rules: subagents never write ~/wiki, except ~/wiki/work/system/ and ~/wiki/tools/ when they change a system repo (dotfiles, decisions, articles), committed with wiki-commit; only this session writes diary markers, ~/wiki/work/projects/<p>/log entries and decisions; /end-day consolidates state.md.\n` +
-    `owner=external:KEY in the run state means that item is in a side session: never dispatch it or start a review round for it.${inboxLine}`;
+    `owner=external:KEY in the run state means that item is in a side session: never dispatch it or start a review round for it.${inboxLine}` +
+    finishedSection();
 
   const blockHead = `\n\n## Diary plan block (${p.diary})\n`;
   let stateText = `\n\n## Run state (${p.runState})\n${readFileSync(p.runState, "utf8")}`;
@@ -557,6 +580,7 @@ export default function daily(pi: ExtensionAPI) {
     ui = ctx?.ui as Ui;
     session = ctx?.sessionManager?.getSessionId?.() ?? session;
     nameSession(pi.getSessionName?.());
+    pruneDayState(paths().stateDir);
     // The fresh copy after /daily-update's reload resumes the day with the new playbook, once.
     if ((event as { reason?: string })?.reason !== "reload") return;
     const marker = paths().resumeMarker;

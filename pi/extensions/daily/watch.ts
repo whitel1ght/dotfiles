@@ -29,7 +29,7 @@ const EVENT_BACKOFF_MS = 300_000;
 export type Exec = { code: number; stdout: string; stderr: string };
 
 export type WatchDeps = {
-  paths: () => { runState: string; diary: string; playbook: string; slack: string };
+  paths: () => { runState: string; diary: string; playbook: string; slack: string; seen: string };
   /** changes-since --cursor run-day */
   changes: () => Promise<Exec>;
   listInbox: () => string[];
@@ -52,6 +52,7 @@ export class DayWatcher {
   private checking = false;
   private failed = false;
   private seen: string[] = [];
+  private seenLoaded = false;
   private prevTickAt: number | null = null;
   private pendingSince: number | null = null;
   private nextProbeAt = 0;
@@ -66,6 +67,27 @@ export class DayWatcher {
 
   constructor(deps: WatchDeps) {
     this.deps = deps;
+  }
+
+  /** What this session already announced, read back from disk: a reload starts empty otherwise. */
+  private ensureSeen(): void {
+    if (this.seenLoaded) return;
+    this.seenLoaded = true;
+    for (const line of readOr(this.deps.paths().seen).split("\n")) {
+      const [kind, ...rest] = line.split(" ");
+      const entry = rest.join(" ");
+      if (!entry) continue;
+      if (kind === "i") this.seen.push(entry);
+      else if (kind === "p") this.planSeen.push(entry);
+    }
+  }
+
+  private saveSeen(): void {
+    try {
+      writeFileSync(this.deps.paths().seen, [...this.seen.map((s) => `i ${s}`), ...this.planSeen.map((s) => `p ${s}`)].join("\n"));
+    } catch {
+      // the next tick retries; announcement state is not worth failing a day over
+    }
   }
 
   active(): boolean {
@@ -177,8 +199,10 @@ export class DayWatcher {
     const p = this.deps.paths();
     const diary = readOr(p.diary);
     if (diary.includes(REPORT_MARK)) return null;
+    this.ensureSeen();
     const { fresh, seen } = nextPlanLines(untracked(parseItems(diary), parseRunState(readOr(p.runState))), this.planSeen);
     this.planSeen = seen;
+    this.saveSeen();
     return fresh.length > 0 ? piPlanPrompt(fresh.length) : null;
   }
 
@@ -255,8 +279,10 @@ export class DayWatcher {
   /** True when it sent an `inbox: N new` prompt. */
   checkInbox(): boolean {
     if (!this.active()) return false;
+    this.ensureSeen();
     const { fresh, state } = nextInbox(this.deps.listInbox(), this.seen);
     this.seen = state.seen;
+    this.saveSeen();
     if (fresh.length > 0) this.deps.wake(inboxPrompt(fresh.length));
     return fresh.length > 0;
   }

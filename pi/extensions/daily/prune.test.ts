@@ -15,6 +15,8 @@ function sandbox() {
   }
   writeFileSync(join(root, "briefs/x.md"), "x");
   writeFileSync(join(root, "card-1.txt"), "x");
+  writeFileSync(join(root, "2026-09-01.seen"), "i x\n");
+  writeFileSync(join(root, "2026-12-14.seen"), "i x\n");
   writeFileSync(join(root, "2026-12-14.reply-watched"), "x");
   writeFileSync(join(root, "2026-12-14.md"), "# run-day 2026-12-14\n");
   writeFileSync(join(root, "inbox/done/2026-10-15/a.md"), "x");
@@ -32,14 +34,14 @@ test("working state past its window goes, the day's own state stays", () => {
   for (const p of ["scratch/qa-20261015", "briefs/x.md", "card-1.txt", "2026-12-14.reply-watched"]) {
     utimesSync(join(root, p), old, old);
   }
-  for (const p of ["inbox/done/2026-10-15/a.md", "inbox/done/2026-10-15"]) {
+  for (const p of ["inbox/done/2026-10-15/a.md", "inbox/done/2026-10-15", "2026-09-01.seen"]) {
     utimesSync(join(root, p), ancient, ancient);
   }
   for (const p of ["scratch/fresh", "inbox/done/2026-12-14/b.md", "decisions/done/D-1.md", "2026-12-14.md"]) {
     utimesSync(join(root, p), fresh, fresh);
   }
   const gone = pruneDayState(root, now);
-  assert.equal(gone, 5);
+  assert.equal(gone, 6);
   assert.equal(existsSync(join(root, "scratch/qa-20261015")), false);
   assert.equal(existsSync(join(root, "briefs")), true, "the folder stays, only its old entries go");
   assert.equal(existsSync(join(root, "card-1.txt")), false);
@@ -49,6 +51,8 @@ test("working state past its window goes, the day's own state stays", () => {
   assert.equal(existsSync(join(root, "inbox/done/2026-12-14/b.md")), true);
   assert.equal(existsSync(join(root, "decisions/done/D-1.md")), true, "the deck's archive is not ours to prune");
   assert.equal(existsSync(join(root, "2026-12-14.md")), true, "run states are kept; end-day archives them");
+  assert.equal(existsSync(join(root, "2026-09-01.seen")), false);
+  assert.equal(existsSync(join(root, "2026-12-14.seen")), true, "yesterday's announcement list may still be read");
   rmSync(root, { recursive: true });
 });
 

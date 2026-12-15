@@ -29,9 +29,9 @@ const BLIND = { lid: "", systemstate: "" };
 type Probe = { lid: string; systemstate: string };
 
 function setup(
-  opts: { runState?: boolean; state?: string; changes?: Exec[]; inbox?: string[][]; held?: boolean; probes?: Probe[]; report?: boolean } = {},
+  opts: { runState?: boolean; state?: string; changes?: Exec[]; inbox?: string[][]; held?: boolean; probes?: Probe[]; report?: boolean; root?: string } = {},
 ) {
-  const root = mkdtempSync(join(tmpdir(), "daily-watch-"));
+  const root = opts.root ?? mkdtempSync(join(tmpdir(), "daily-watch-"));
   const stateDir = join(root, "state");
   mkdirSync(join(stateDir, "inbox"), { recursive: true });
   mkdirSync(join(root, "diary"), { recursive: true });
@@ -48,6 +48,7 @@ function setup(
       diary: join(root, "diary", `${DAY}.md`),
       playbook: join(stateDir, `${DAY}.playbook`),
       slack: join(stateDir, `${DAY}.slack`),
+      seen: join(stateDir, `${DAY}.seen`),
     }),
     changes: async () => {
       calls.runs += 1;
@@ -363,6 +364,18 @@ test("no plan prompt outside the watching session, or after the daily report", a
     assert.equal(watcher.checkPlan(false), null, JSON.stringify(opts));
     rmSync(root, { recursive: true });
   }
+});
+
+test("a reload reads back what it already announced instead of saying it again", () => {
+  const name = "20260101T090000-ecfx-1002-ab12.md";
+  const { root, calls, watcher } = setup({ inbox: [[name], [name]] });
+  watcher.checkInbox();
+  // the extension reloaded: a new watcher, same state folder, nothing announced to it in memory
+  const { watcher: again, calls: reloaded } = setup({ root, inbox: [[name]] });
+  assert.equal(calls.wakes.length, 1);
+  again.checkInbox();
+  assert.deepEqual(reloaded.wakes, []);
+  rmSync(root, { recursive: true });
 });
 
 test("checkInbox says whether it sent a prompt, so the tick sends one turn at most", async () => {
