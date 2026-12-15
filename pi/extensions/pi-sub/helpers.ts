@@ -2,7 +2,7 @@
 // result tails, and the small state operations the tools perform. Kept apart
 // from the entry point so index.ts stays wiring-only.
 
-import { readFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
 
 import type { TSchema } from "typebox";
@@ -61,17 +61,43 @@ export function tailLines(text: string, lines: number): string {
   return all.slice(Math.max(0, all.length - lines)).join("\n");
 }
 
+/** How much of events.jsonl a reader takes: the newest records are the ones that matter. */
+const EVENTS_TAIL_BYTES = 256 * 1024;
+
 /**
- * The events.jsonl records of an agent, or [] when there are none yet. The
- * wrapper appends mid-record, so a partial (or otherwise bad) line is
- * expected: only that line is skipped, the rest are kept.
+ * The newest events.jsonl records of an agent, or [] when there are none yet.
+ * Reads only the last EVENTS_TAIL_BYTES rather than the whole file (which can
+ * reach tens of megabytes, on every subagent_result call): a tail read starts
+ * mid-record, so that partial first line is dropped. The wrapper also appends
+ * mid-record, so a partial (or otherwise bad) last line is expected: only that
+ * line is skipped, the rest are kept.
  */
 export function readEvents(id: string): object[] {
   let raw: string;
+  let from = 0;
   try {
-    raw = readFileSync(join(agentFolder(id), "events.jsonl"), "utf8");
+    const fd = openSync(join(agentFolder(id), "events.jsonl"), "r");
+    try {
+      const size = fstatSync(fd).size;
+      from = Math.max(0, size - EVENTS_TAIL_BYTES);
+      const buf = Buffer.alloc(size - from);
+      let got = 0;
+      while (got < buf.length) {
+        const n = readSync(fd, buf, got, buf.length - got, from + got);
+        if (n === 0) break;
+        got += n;
+      }
+      raw = buf.subarray(0, got).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return [];
+  }
+  // The byte offset cut a record in half; its remainder parses as nothing.
+  if (from > 0) {
+    const nl = raw.indexOf("\n");
+    raw = nl === -1 ? "" : raw.slice(nl + 1);
   }
   const events: object[] = [];
   for (const line of raw.split("\n")) {

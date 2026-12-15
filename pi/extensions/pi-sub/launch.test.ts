@@ -32,6 +32,7 @@ function cleanup(root: string) {
   delete process.env.FAKE_SLEEP;
   delete process.env.FAKE_EXIT;
   delete process.env.FAKE_HEADER_ONLY;
+  delete process.env.FAKE_DELTAS;
 }
 
 async function waitFor(what: string, ok: () => boolean, ms = 10000): Promise<void> {
@@ -207,6 +208,26 @@ test("wrapper writes exit.json and result.md", async () => {
     assert.equal(echoed.argv[echoed.argv.length - 1], "do the thing");
     assert.ok(existsSync(join(dir, "events.jsonl")));
     assert.ok(existsSync(join(dir, "stderr.log")));
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("streaming deltas never reach events.jsonl; result.md is unchanged", async () => {
+  const root = sandbox();
+  process.env.FAKE_DELTAS = "20000";
+  try {
+    const { meta, dir, exit, result } = await runChild();
+    assert.equal(exit.how, "done");
+    const events = readFileSync(join(dir, "events.jsonl"), "utf8");
+    // 20k deltas would be ~1.5 MB of one-chunk-per-line records; only the
+    // real steps (the two message_end records) are kept.
+    assert.ok(!events.includes("message_update"), "no streaming record is appended");
+    assert.ok(events.length < 4096, `events.jsonl is ${events.length} bytes`);
+    // result.md still carries the final assistant text, byte for byte.
+    const echoed = JSON.parse(result!);
+    assert.deepEqual(echoed.argv, meta.argv.slice(1));
+    assert.equal(echoed.env.PI_SUB_ID, meta.id);
   } finally {
     cleanup(root);
   }

@@ -15,6 +15,11 @@ if (process.env.FAKE_HEADER_ONLY === "1") {
 
 const argv = process.argv.slice(2);
 const echoed = JSON.stringify({ argv, env: { PI_SUBAGENT: process.env.PI_SUBAGENT, PI_SUB_ID: process.env.PI_SUB_ID } });
+// FAKE_DELTAS: a stream of message_update deltas before the final message, so
+// tests can check that pure streaming never bloats events.jsonl.
+for (let i = 0; i < Number(process.env.FAKE_DELTAS ?? 0); i++) {
+  console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: `chunk ${i} ` } }));
+}
 const events = [
   { type: "message_end", message: { role: "user", content: argv.join(" ") } },
   { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: echoed }] } },

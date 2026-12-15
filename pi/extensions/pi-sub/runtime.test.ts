@@ -219,6 +219,40 @@ test("wakeText formats done, failed, and stopped", () => {
   }
 });
 
+test("wakeText carries the last lines of result.md, capped at 2500 chars", () => {
+  const root = sandbox();
+  try {
+    const m = meta();
+    const dir = join(stateDir(), m.id);
+    writeMeta(m);
+    const exit: Exit = { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" };
+    const paths = `result: ${dir}/result.md   activity: ${dir}/events.jsonl`;
+    // Only the last 30 lines ride along.
+    const hundred = Array.from({ length: 100 }, (_, i) => `line ${i + 1}`);
+    writeFileSync(join(dir, "result.md"), `${hundred.join("\n")}\n`);
+    assert.equal(
+      wakeText(m, exit, 1),
+      `[pi-sub] #1 worker (prov/model) done in 4m12s · implement runtime\n` +
+        `${hundred.slice(70).join("\n")}\n${paths}`,
+    );
+    // A long tail is cut to 2500 chars and says so.
+    writeFileSync(join(dir, "result.md"), "y".repeat(5000));
+    const cut = wakeText(m, exit, 1);
+    const body = cut.slice(cut.indexOf("\n") + 1, cut.indexOf(`\n${paths}`));
+    assert.ok(cut.includes("… (truncated)"), cut);
+    assert.equal(body.length, 2500);
+    assert.equal(body, `${"y".repeat(2500 - "\n… (truncated)".length)}\n… (truncated)`);
+    // The failure keeps its error line, the tail follows it.
+    writeFileSync(join(dir, "result.md"), "the answer\n");
+    assert.equal(
+      wakeText(m, { code: 1, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "failed", error: "boom" }, 1),
+      `[pi-sub] #1 worker (prov/model) failed (exit 1) in 4m12s · implement runtime\nerror: boom\nthe answer\n${paths}`,
+    );
+  } finally {
+    cleanup(root);
+  }
+});
+
 test("flagText and idleText formats", () => {
   const root = sandbox();
   try {
@@ -324,7 +358,7 @@ test("deliverPending: exit recorded while owner was down, delivered once", () =>
   }
 });
 
-test("deliverPending: several exits queued in order, oldest first", () => {
+test("deliverPending: several exits queued in order, oldest first, in one wake", () => {
   const root = sandbox();
   try {
     for (const id of ["20261014-101500-01aa", "20261014-101500-02bb", "20261014-101500-03cc"]) {
@@ -332,15 +366,51 @@ test("deliverPending: several exits queued in order, oldest first", () => {
       writeExit(id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
     }
     const sent: string[] = [];
-    deliverPending("sess-a", (t) => sent.push(t));
+    const delivered = deliverPending("sess-a", (t) => sent.push(t));
+    assert.equal(sent.length, 1);
+    assert.equal(delivered.length, 1);
+    assert.equal(sent[0], delivered[0]);
+    assert.match(sent[0], /^\[pi-sub\] 3 subagents finished:/);
+    // Blocks are in started_at order and each names its own agent.
     assert.deepEqual(
-      sent.map((t) => t.match(/#(\d)/)![1]),
+      [...sent[0].matchAll(/\[pi-sub\] #(\d)/g)].map((x) => x[1]),
       ["1", "2", "3"],
     );
-    assert.deepEqual(
-      sent.map((t) => t.includes("01aa")),
-      [true, false, false],
+    for (const id of ["01aa", "02bb", "03cc"]) assert.ok(sent[0].includes(id), `${id} is listed`);
+    assert.equal(
+      sent[0].indexOf("01aa") < sent[0].indexOf("02bb") && sent[0].indexOf("02bb") < sent[0].indexOf("03cc"),
+      true,
     );
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("deliverPending: three pending exits are exactly one sendMessage call", () => {
+  const root = sandbox();
+  try {
+    const ids = ["20261014-101500-01aa", "20261014-101500-02bb", "20261014-101500-03cc"];
+    ids.forEach((id, i) => {
+      writeMeta(meta({ id, label: `job ${i + 1}` }));
+      writeExit(id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
+      writeFileSync(join(stateDir(), id, "result.md"), `answer from job ${i + 1}\n`);
+    });
+    let calls = 0;
+    const sent: string[] = [];
+    deliverPending("sess-a", (t) => {
+      calls++;
+      sent.push(t);
+    });
+    assert.equal(calls, 1, "three finishes cost one wake");
+    for (const n of [1, 2, 3]) {
+      assert.ok(sent[0].includes(`#${n} worker`), `#${n} is listed`);
+      assert.ok(sent[0].includes(`job ${n}`), `job ${n} label is listed`);
+      assert.ok(sent[0].includes(`answer from job ${n}`), `job ${n} result tail is listed`);
+    }
+    for (const id of ids) assert.ok(isDelivered(id));
+    // Nothing is pending afterwards: a later sweep sends nothing.
+    assert.deepEqual(deliverPending("sess-a", () => calls++), []);
+    assert.equal(calls, 1);
   } finally {
     cleanup(root);
   }
@@ -357,10 +427,10 @@ test("deliverPending ordinals follow started_at, not id order", () => {
     }
     const sent: string[] = [];
     deliverPending("sess-a", (t) => sent.push(t));
-    assert.match(sent[0], /#1 worker/);
-    assert.ok(sent[0].includes("02bb"), "the earlier-started agent is #1");
-    assert.match(sent[1], /#2 worker/);
-    assert.ok(sent[1].includes("01aa"), "the later-started agent is #2");
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /#1 worker[\s\S]*02bb/);
+    assert.match(sent[0], /#2 worker[\s\S]*01aa/);
+    assert.ok(sent[0].indexOf("02bb") < sent[0].indexOf("01aa"), "the earlier-started agent is #1");
   } finally {
     cleanup(root);
   }
@@ -429,19 +499,22 @@ test("deliverPending is at-least-once: an already-marked agent is never re-sent"
     assert.throws(() =>
       deliverPending("sess-a", () => {
         calls++;
-        if (calls === 2) throw new Error("crash mid-loop");
+        throw new Error("crash mid-send");
       }),
     );
-    assert.equal(calls, 2);
-    // The first message went out and was marked; the second was sent but not
-    // marked — a crash between send and mark can send that one message twice.
-    assert.ok(isDelivered(first.id));
+    assert.equal(calls, 1);
+    // The batch was never sent, so nothing is marked: it is pending again.
+    assert.ok(!isDelivered(first.id));
     assert.ok(!isDelivered(second.id));
-    // After the crash the second (and only the second) is pending again.
+    // The retry is one message for both, and only this once.
     const sent: string[] = [];
     deliverPending("sess-a", (t) => sent.push(t));
     assert.equal(sent.length, 1);
-    assert.ok(sent[0].includes("02bb"));
+    assert.ok(sent[0].includes("01aa") && sent[0].includes("02bb"));
+    assert.ok(isDelivered(first.id));
+    assert.ok(isDelivered(second.id));
+    assert.deepEqual(deliverPending("sess-a", (t) => sent.push(t)), []);
+    assert.equal(sent.length, 1);
   } finally {
     cleanup(root);
   }

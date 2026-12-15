@@ -34,6 +34,17 @@ test("holds an incomplete last line", () => {
   assert.deepEqual(buffer.push("no newline"), []);
 });
 
+test("flush returns the record still held at end of stream, once", () => {
+  const buffer = new LineBuffer();
+  assert.deepEqual(buffer.push('{"type":"message_end"}'), []);
+  // A child that exits without a final LF must not lose its last record.
+  assert.deepEqual(buffer.flush(), ['{"type":"message_end"}']);
+  assert.deepEqual(buffer.flush(), []);
+  const blank = new LineBuffer();
+  blank.push("  ");
+  assert.deepEqual(blank.flush(), []);
+});
+
 test("splits on LF only (CR kept in text)", () => {
   const buffer = new LineBuffer();
   assert.deepEqual(buffer.push("one\rtwo\r\nthree\r\nlast"), ["one\rtwo\r", "three\r"]);

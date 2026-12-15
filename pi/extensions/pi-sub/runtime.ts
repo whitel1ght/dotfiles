@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, statSync, watch } from "node:fs";
 import { join } from "node:path";
 
-import { byStartedAt } from "./helpers.ts";
+import { byStartedAt, tailLines } from "./helpers.ts";
 import {
   atomicWrite,
   isDelivered,
@@ -23,6 +23,10 @@ import {
 } from "./state.ts";
 
 const STDERR_CHARS = 200;
+/** The result tail the wake carries: enough to act on without a tool call. */
+const WAKE_TAIL_LINES = 30;
+const WAKE_TAIL_CHARS = 2500;
+const TRUNCATED = "\n… (truncated)";
 
 export type Send = (text: string) => void;
 
@@ -79,6 +83,19 @@ function pathsLine(m: Meta): string {
   return `result: ${join(agentDir(m.id), "result.md")}   activity: ${join(agentDir(m.id), "events.jsonl")}`;
 }
 
+/** The last lines of result.md, capped; empty when there is no result yet. */
+function resultTail(m: Meta): string {
+  let text: string;
+  try {
+    text = readFileSync(join(agentDir(m.id), "result.md"), "utf8");
+  } catch {
+    // No result.md (a vanished wrapper writes none): nothing to carry.
+    return "";
+  }
+  const tail = tailLines(text, WAKE_TAIL_LINES);
+  return tail.length > WAKE_TAIL_CHARS ? `${tail.slice(0, WAKE_TAIL_CHARS - TRUNCATED.length)}${TRUNCATED}` : tail;
+}
+
 /** Last non-empty stderr.log line, capped; undefined when there is none. */
 function lastStderrLine(id: string): string | undefined {
   try {
@@ -95,21 +112,25 @@ function lastStderrLine(id: string): string | undefined {
 
 /**
  * The wake message for a finished run: the head line, an `error:` line for a
- * failure, then the result and activity paths on their own line.
+ * failure, the last lines of the result (so the parent need not read it), then
+ * the result and activity paths on their own line.
  */
 export function wakeText(m: Meta, x: Exit, ordinal: number): string {
   const dur = formatDur(elapsed(m, x.ended_at));
+  let head: string;
   if (x.how === "done") {
-    return `[pi-sub] #${ordinal} ${m.role} (${m.model}) done in ${dur} · ${m.label}\n${pathsLine(m)}`;
+    head = `[pi-sub] #${ordinal} ${m.role} (${m.model}) done in ${dur} · ${m.label}`;
+  } else if (x.how === "stopped") {
+    head = `[pi-sub] #${ordinal} ${m.role} (${m.model}) stopped by ${x.by ?? "unknown"} after ${dur} · ${m.label}`;
+  } else {
+    const exit = x.code !== null ? x.code : x.signal ?? "unknown";
+    // A wrapper that vanished (SIGKILL'd) has no exit code and maybe stale
+    // stderr: its own error text is the real reason.
+    const detail = x.error ?? lastStderrLine(m.id) ?? "no stderr output";
+    head = `[pi-sub] #${ordinal} ${m.role} (${m.model}) failed (exit ${exit}) in ${dur} · ${m.label}\nerror: ${detail}`;
   }
-  if (x.how === "stopped") {
-    return `[pi-sub] #${ordinal} ${m.role} (${m.model}) stopped by ${x.by ?? "unknown"} after ${dur} · ${m.label}\n${pathsLine(m)}`;
-  }
-  const exit = x.code !== null ? x.code : x.signal ?? "unknown";
-  // A wrapper that vanished (SIGKILL'd) has no exit code and maybe stale
-  // stderr: its own error text is the real reason.
-  const detail = x.error ?? lastStderrLine(m.id) ?? "no stderr output";
-  return `[pi-sub] #${ordinal} ${m.role} (${m.model}) failed (exit ${exit}) in ${dur} · ${m.label}\nerror: ${detail}\n${pathsLine(m)}`;
+  const body = resultTail(m);
+  return `${head}${body ? `\n${body}` : ""}\n${pathsLine(m)}`;
 }
 
 /** A user flag forwarded to the main session, with how long the agent ran. */
@@ -189,25 +210,40 @@ export async function stop(id: string, by: "user" | "main" | "timeout", opts: St
   }
 }
 
+/** One finished agent as `deliverPending` collects it: meta, exit, #N. */
+type Pending = { m: Meta; x: Exit; ordinal: number };
+
 /**
- * Deliver every owned, exited, undelivered agent, oldest first: `send` the
- * wake message, then mark delivered — at-least-once: an already-marked agent
- * is never re-sent, but a crash between send and mark can send that one
- * message twice. Returns the messages that were sent.
+ * One wake for several finished agents: each keeps its own wake block (number,
+ * label, result tail, paths), so nothing is lost against separate wakes.
+ */
+function batchWakeText(pending: Pending[]): string {
+  const blocks = pending.map(({ m, x, ordinal }) => wakeText(m, x, ordinal));
+  return `[pi-sub] ${pending.length} subagents finished:\n\n${blocks.join("\n\n")}`;
+}
+
+/**
+ * Deliver every owned, exited, undelivered agent, oldest first, in ONE wake
+ * message: N finishes collected in a sweep must cost the parent one turn, not
+ * N. Marks them all delivered after the send — at-least-once: an already-marked
+ * agent is never re-sent, but a crash between the send and the last mark can
+ * send that batch twice. Returns the messages that were sent (at most one).
  */
 export function deliverPending(session: string, send: Send): string[] {
   const mine = owned(listAgents(), session).sort(byStartedAt);
-  const sent: string[] = [];
+  const pending: Pending[] = [];
   mine.forEach((m, index) => {
     if (isDelivered(m.id)) return;
     const x = readExit(m.id);
     if (x === undefined) return;
-    const text = wakeText(m, x, index + 1);
-    send(text);
-    markDelivered(m.id);
-    sent.push(text);
+    pending.push({ m, x, ordinal: index + 1 });
   });
-  return sent;
+  if (pending.length === 0) return [];
+  // The single-finish wake is exactly wakeText, so nothing changes for one run.
+  const text = pending.length === 1 ? wakeText(pending[0].m, pending[0].x, pending[0].ordinal) : batchWakeText(pending);
+  send(text);
+  for (const { m } of pending) markDelivered(m.id);
+  return [text];
 }
 
 /**

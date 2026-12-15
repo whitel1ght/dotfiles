@@ -25,6 +25,13 @@ export class LineBuffer {
     this.pending = lines.pop() ?? "";
     return lines.filter((l) => l.trim() !== "");
   }
+
+  /** The held record at end of stream, where no final LF is coming. */
+  flush(): string[] {
+    const rest = this.pending;
+    this.pending = "";
+    return rest.trim() === "" ? [] : [rest];
+  }
 }
 
 /** Live display line for one event, or undefined when it changes nothing. */

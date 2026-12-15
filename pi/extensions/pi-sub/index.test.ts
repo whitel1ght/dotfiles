@@ -355,6 +355,42 @@ test("readEvents skips only unparseable lines, keeping the rest", (t) => {
   );
 });
 
+test("readEvents reads only a bounded tail of a large events.jsonl", (t) => {
+  const root = sandbox(t);
+  const m = meta({ id: "20261014-100000-21big", pid: DEAD_PID });
+  writeMeta(m);
+  const ev = (txt: string) =>
+    JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: txt }] } });
+  // ~450 KB: the oldest record is far outside the last 256 KB.
+  const lines = [ev("oldest")];
+  for (let i = 0; i < 400; i++) lines.push(ev(`${i} ${"p".repeat(1000)}`));
+  lines.push(ev("newest"));
+  const path = join(stateDir(), m.id, "events.jsonl");
+  writeFileSync(path, lines.join("\n") + "\n");
+  assert.ok(readFileSync(path).length > 400_000);
+
+  const original = fs.readSync;
+  let bytes = 0;
+  fs.readSync = ((...args: any[]) => {
+    const n = (original as any)(...args);
+    bytes += n;
+    return n;
+  }) as typeof fs.readSync;
+  syncBuiltinESMExports();
+  try {
+    const evts = readEvents(m.id) as any[];
+    assert.equal(evts[evts.length - 1].message.content[0].text, "newest", "the newest record is there");
+    assert.ok(
+      !evts.some((e) => e.message.content[0].text === "oldest"),
+      "the head of the file is never read",
+    );
+    assert.ok(bytes <= 256 * 1024, `read ${bytes} bytes of a ${readFileSync(path).length}-byte file`);
+  } finally {
+    fs.readSync = original;
+    syncBuiltinESMExports();
+  }
+});
+
 test("result tails result.md when exited and activity when running", async (t) => {
   const root = sandbox(t);
   const { pi, tools } = stubPi();

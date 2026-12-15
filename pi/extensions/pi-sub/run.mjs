@@ -6,10 +6,10 @@
 // binary comes from PI_SUB_PI_BIN (default "pi").
 
 import { spawn } from "node:child_process";
-import { existsSync, openSync, readFileSync } from "node:fs";
+import { existsSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
-import { finalText } from "./events.ts";
+import { finalText, LineBuffer } from "./events.ts";
 import { atomicWrite } from "./state.ts";
 
 const dir = process.argv[2];
@@ -33,8 +33,30 @@ const err = openSync(join(dir, "stderr.log"), "w");
 
 const child = spawn(piBin, meta.argv.slice(1), {
   cwd: meta.cwd,
-  stdio: ["ignore", out, err],
+  stdio: ["ignore", "pipe", err],
 });
+
+// events.jsonl keeps one record per real step, never the streaming deltas:
+// message_update carries every text/thinking chunk (45 MB for one agent),
+// while message_end already has the assembled text, which is all result.md
+// and the live activity need. Everything else is teed verbatim, line by line.
+const lines = new LineBuffer();
+child.stdout.setEncoding("utf8");
+// A stream error here (the child never came up) must not be unhandled: the
+// 'error'/'close' handlers below still write result.md and exit.json.
+child.stdout.on("error", () => {});
+child.stdout.on("data", (chunk) => {
+  for (const line of lines.push(chunk)) writeEvent(line);
+});
+
+function writeEvent(line) {
+  try {
+    if (JSON.parse(line).type === "message_update") return;
+  } catch {
+    // Not parseable, so not known to be a delta: keep it exactly as it came.
+  }
+  writeSync(out, `${line}\n`);
+}
 
 // A SIGTERM to the process group reaches the child too; we forward nothing
 // extra and stay alive so the close handler below can still record the exit.
@@ -59,6 +81,8 @@ child.on("error", (err) => {
 child.on("close", (code, signal) => {
   if (ended) return;
   ended = true;
+  // A last record without its LF still belongs to the run.
+  for (const line of lines.flush()) writeEvent(line);
   const events = readEvents(join(dir, "events.jsonl"));
   const hasAssistant = events.some((ev) => ev.type === "message_end" && ev.message?.role === "assistant");
   atomicWrite(join(dir, "result.md"), finalText(events));
