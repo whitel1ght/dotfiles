@@ -266,25 +266,21 @@ under a **Coach** line in the closing message to me, never in the diary report.
 Do not wait for the land or read its log: it writes each result to the ledger, `wiki-sync`'s next
 run commits it, and tomorrow's /start-day reports what landed or why it failed.
 
-## Start the laptop watch
+## Offer the laptop watch
 
-After the coach's land. The review Mac answers review notes on my MRs tonight, with no one
-watching and nothing sent to me. Start it:
+Do not start it: the laptop watch is the user's to run by hand, so nothing happens on the review Mac
+unless they decide to. After the coach's land, put these two lines under a **Laptop watch** line in the
+closing message to me, never in the diary report, and run nothing:
 
 ```bash
 ~/.local/bin/laptop-watch start --every 3600 --until 03:00 --next-day \
   --slots "17:00,18:00,19:00,20:00,21:00,22:00,23:00,00:00,01:00,02:00"
 ```
 
-It brings the laptop's code up to date, checks GitLab and the models, and starts `/watch-mrs`
-at those times: hourly from 17:00 to 02:00, stopping at 03:00. That whole span sits inside
-Qwen's night discount window (22:00–08:00 UTC+8, which is 17:00–03:00 here), and the watch
-runs on `qwen3.8-max` with `qwen3.8-flash` subagents, the models that discount covers. It
-refuses when the laptop is unreachable; say so in one line and go on. Put its lines under a
-**Laptop watch** line in the closing message to me, never in the diary report. A `skipped
-tonight` line names an MR whose branch has unpushed or uncommitted work on this Mac: the
-laptop leaves it alone, and I can push it and run the start again. To end the watch early and
-bring its results here, I run `laptop-watch finish`; otherwise tomorrow's /start-day does it.
+Say in one short line what it would do (hourly `/watch-mrs` on the laptop from 17:00 to 02:00,
+stopping at 03:00, inside Qwen's night discount), so I can copy the command and start it when I want
+it. To end a watch early and bring its results here, I run `laptop-watch finish`; otherwise tomorrow's
+/start-day does it.
 
 ## Offer reviews
 
