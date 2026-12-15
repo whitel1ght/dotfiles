@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Offline metrics for the main Pi /run-day session on a local calendar day.
+
+Reads ~/.pi/agent/sessions/*.jsonl, picks the largest /run-day session on the
+day, and prints turn, batching, latency and token metrics. No conversation
+text is printed; only the session id prefix and numeric measurements.
+"""
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import re
+import statistics
+from pathlib import Path
+
+RUN_DAY = re.compile(r'(?m)^\s*# /run-day\b|/daily:run-day')
+
+
+def records(path):
+    try:
+        with path.open(encoding='utf-8', errors='replace') as source:
+            for line in source:
+                try:
+                    value = json.loads(line)
+                    if isinstance(value, dict):
+                        yield value
+                except (ValueError, RecursionError):
+                    continue
+    except OSError:
+        return
+
+
+def number(value):
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def moment(value):
+    try:
+        if number(value):
+            return dt.datetime.fromtimestamp(value / 1000, dt.timezone.utc)
+        if isinstance(value, str):
+            parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+            return parsed if parsed.tzinfo else None
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def on_day(value, day):
+    stamp = moment(value)
+    return stamp is not None and stamp.astimezone().date() == day
+
+
+def text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return '\n'.join(part.get('text', '') for part in content
+                         if isinstance(part, dict) and isinstance(part.get('text'), str))
+    return ''
+
+
+def session_metrics(path, day):
+    session_id = None
+    first_user = None
+    assistants = []
+    tool_results = []
+    all_stamps = []
+    for row in records(path):
+        if row.get('type') == 'session':
+            if isinstance(row.get('id'), str) and row['id']:
+                session_id = row['id']
+            continue
+        if row.get('type') != 'message':
+            continue
+        message = row.get('message')
+        if not isinstance(message, dict):
+            continue
+        stamp = message.get('timestamp')
+        if stamp is not None and on_day(stamp, day):
+            all_stamps.append(stamp)
+        role = message.get('role')
+        if role == 'user' and first_user is None:
+            first_user = text(message.get('content'))
+        elif role == 'assistant' and on_day(stamp, day):
+            assistants.append(message)
+        elif role == 'toolResult' and on_day(stamp, day):
+            tool_results.append(message)
+    if first_user is None or not RUN_DAY.search(first_user) or not assistants:
+        return None
+    return {
+        'id': session_id or path.name,
+        'path': str(path),
+        'assistants': assistants,
+        'tool_results': tool_results,
+        'stamps': all_stamps,
+    }
+
+
+def pick_session(day, sessions_dir):
+    found = []
+    for path in sorted(sessions_dir.rglob('*.jsonl')):
+        data = session_metrics(path, day)
+        if data:
+            found.append(data)
+    if not found:
+        return None
+    return max(found, key=lambda item: (len(item['assistants']), len(item['stamps'])))
+
+
+def fmt(value, digits=1):
+    return f'{value:.{digits}f}'
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Offline turn/batching/latency metrics for the main Pi /run-day session.')
+    parser.add_argument('day', nargs='?', help='local date YYYY-MM-DD (default: today)')
+    args = parser.parse_args()
+    try:
+        day = dt.date.fromisoformat(args.day) if args.day else dt.date.today()
+        if args.day and day.isoformat() != args.day:
+            raise ValueError()
+    except ValueError:
+        parser.error('day must be YYYY-MM-DD')
+
+    sessions_dir = Path.home() / '.pi/agent/sessions'
+    selected = pick_session(day, sessions_dir)
+    print('Pi day-session metrics:', day.isoformat())
+    if not selected:
+        print('No /run-day session with assistant messages on that day.')
+        return 1
+
+    assistants = selected['assistants']
+    calls = len(assistants)
+    tool_calls = 0
+    tool_use_turns = single_tool_turns = multi_tool_turns = 0
+    for message in assistants:
+        content = message.get('content')
+        count = sum(1 for part in content if isinstance(part, dict) and part.get('type') == 'toolCall') if isinstance(content, list) else 0
+        tool_calls += count
+        if count:
+            tool_use_turns += 1
+            if count == 1:
+                single_tool_turns += 1
+            else:
+                multi_tool_turns += 1
+
+    durations = []
+    outputs = []
+    input_tokens = cache_tokens = output_tokens = reasoning_tokens = 0
+    errors = 0
+    for message in assistants:
+        duration = message.get('durationMs')
+        if number(duration):
+            durations.append(duration)
+        usage = message.get('usage') if isinstance(message.get('usage'), dict) else {}
+        value = usage.get('output')
+        outputs.append(value if number(value) else 0)
+        for field in ('input', 'cacheRead', 'output', 'reasoning'):
+            value = usage.get(field)
+            if number(value):
+                if field == 'input':
+                    input_tokens += value
+                elif field == 'cacheRead':
+                    cache_tokens += value
+                elif field == 'output':
+                    output_tokens += value
+                else:
+                    reasoning_tokens += value
+        if message.get('stopReason') == 'error':
+            errors += 1
+
+    model_time = sum(durations) / 1000
+    tool_time = sum(message.get('durationMs', 0) for message in selected['tool_results']
+                    if number(message.get('durationMs'))) / 1000
+    stamps = [moment(stamp) for stamp in selected['stamps']]
+    stamps = [stamp for stamp in stamps if stamp]
+    span_hours = (max(stamps) - min(stamps)).total_seconds() / 3600 if len(stamps) > 1 else 0
+
+    fit_fixed = fit_rate = None
+    if len(durations) >= 20 and len(outputs) == len(durations):
+        xs = outputs
+        ys = [value / 1000 for value in durations]
+        mx = sum(xs) / len(xs)
+        my = sum(ys) / len(ys)
+        den = sum((x - mx) ** 2 for x in xs)
+        if den > 0:
+            slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+            if slope > 0:
+                fit_fixed = my - slope * mx
+                fit_rate = 1 / slope
+
+    print('session:', selected['id'][:8])
+    print('assistant_calls:', calls)
+    print('tool_calls:', tool_calls)
+    print('tool_use_turns:', tool_use_turns)
+    print('single_tool_turns:', single_tool_turns)
+    print('multi_tool_turns:', multi_tool_turns)
+    print('single_tool_turn_pct:', fmt(single_tool_turns / tool_use_turns * 100) if tool_use_turns else 'n/a')
+    print('multi_tool_turn_pct:', fmt(multi_tool_turns / tool_use_turns * 100) if tool_use_turns else 'n/a')
+    print('tool_calls_per_tool_use_turn:', fmt(tool_calls / tool_use_turns, 2) if tool_use_turns else 'n/a')
+    print('assistant_calls_per_tool_call:', fmt(calls / tool_calls, 2) if tool_calls else 'n/a')
+    print('model_time_s:', fmt(model_time, 0))
+    print('model_seconds_per_tool_call:', fmt(model_time / tool_calls) if tool_calls else 'n/a')
+    if durations:
+        ordered = sorted(durations)
+        print('avg_duration_s:', fmt(statistics.mean(durations) / 1000))
+        print('median_duration_s:', fmt(statistics.median(durations) / 1000))
+        print('p90_duration_s:', fmt(ordered[min(len(ordered) - 1, int(0.9 * len(ordered)))] / 1000))
+        print('max_duration_s:', fmt(max(durations) / 1000))
+    else:
+        for key in ('avg_duration_s', 'median_duration_s', 'p90_duration_s', 'max_duration_s'):
+            print(key + ': n/a')
+    print('output_tokens:', output_tokens)
+    print('reasoning_tokens:', reasoning_tokens)
+    print('reasoning_share_pct:', fmt(reasoning_tokens / output_tokens * 100) if output_tokens else 'n/a')
+    print('avg_output_tokens:', fmt(output_tokens / calls))
+    print('cache_hit_pct:', fmt(cache_tokens / (input_tokens + cache_tokens) * 100) if input_tokens + cache_tokens else 'n/a')
+    print('tool_time_s:', fmt(tool_time, 0))
+    print('errors:', errors)
+    print('span_hours:', fmt(span_hours))
+    if fit_fixed is not None:
+        print('fit_fixed_s:', fmt(fit_fixed, 2))
+        print('fit_tok_per_s:', fmt(fit_rate))
+        print('fixed_overhead_s:', fmt(max(0, fit_fixed) * calls, 0))
+    else:
+        for key in ('fit_fixed_s', 'fit_tok_per_s', 'fixed_overhead_s'):
+            print(key + ': n/a')
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

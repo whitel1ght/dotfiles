@@ -122,6 +122,11 @@ written.
   item's key) instead of asking them to type it.
 - Each `bash` call is a new shell: set the variables a block uses (`T=$(date +%F)`, …) in that same
   call, or write literal values. Nothing set in an earlier call is still there.
+- Batch independent work: when a turn needs several reads, status checks or shell commands
+  that do not depend on each other, make them as multiple tool calls in the same assistant
+  message (Pi runs sibling calls concurrently) or combine them into one bash call. Do not
+  spend separate turns on independent checks. Keep dependent steps and edits to the same
+  file sequential.
 
 ## 0. Start or resume
 

@@ -618,6 +618,10 @@ if [ -f "$DOTFILES_DIR/bin/pi-perf" ]; then
     create_symlink "$DOTFILES_DIR/bin/pi-perf" "$HOME/.local/bin/pi-perf"
 fi
 
+if [ -f "$DOTFILES_DIR/bin/pi-day-metrics" ]; then
+    create_symlink "$DOTFILES_DIR/bin/pi-day-metrics" "$HOME/.local/bin/pi-day-metrics"
+fi
+
 # ideas keeps the memory copy of ~/wiki/IDEA.md for the system session's idle review (/daily:ideas).
 if [ -f "$DOTFILES_DIR/bin/ideas" ]; then
     create_symlink "$DOTFILES_DIR/bin/ideas" "$HOME/.local/bin/ideas"

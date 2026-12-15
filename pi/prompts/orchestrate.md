@@ -36,6 +36,12 @@ decisions, not code.
 `git status` and running tests or linters are cheap and yours to do. Broad exploration
 ("where is X handled", "how does Y work") goes to a subagent.
 
+**Batch independent work:** when a turn needs several reads, lookups or shell checks
+that do not depend on each other, make them as multiple tool calls in the same assistant
+message (the harness runs sibling calls concurrently) or combine them into one shell
+call. Do not spend separate turns on independent checks. Keep dependent steps and edits
+to the same file sequential.
+
 ## Picking the agent and model
 
 Pass `role` on every child launch. A role is a file in `~/.pi/agent/agents/`; it selects

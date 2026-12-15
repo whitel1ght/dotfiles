@@ -94,6 +94,9 @@ echo "pi-perf"
 [ "$(readlink "$SANDBOX/.local/bin/pi-perf")" = "$TEST_DIR/bin/pi-perf" ] \
     && pass "pi-perf is linked into ~/.local/bin" \
     || fail "pi-perf is linked into ~/.local/bin" "missing or incorrect link"
+[ "$(readlink "$SANDBOX/.local/bin/pi-day-metrics")" = "$TEST_DIR/bin/pi-day-metrics" ] \
+    && pass "pi-day-metrics is linked into ~/.local/bin" \
+    || fail "pi-day-metrics is linked into ~/.local/bin" "missing or incorrect link"
 
 # --- gradle ------------------------------------------------------------------
 echo "gradle"
@@ -167,6 +170,9 @@ out2="$(run_install)"
 [ "$(readlink "$SANDBOX/.local/bin/pi-perf")" = "$TEST_DIR/bin/pi-perf" ] \
     && pass "re-run keeps the pi-perf link" \
     || fail "re-run keeps the pi-perf link" "missing or incorrect link"
+[ "$(readlink "$SANDBOX/.local/bin/pi-day-metrics")" = "$TEST_DIR/bin/pi-day-metrics" ] \
+    && pass "re-run keeps the pi-day-metrics link" \
+    || fail "re-run keeps the pi-day-metrics link" "missing or incorrect link"
 after="$(shasum -a 256 < "$SANDBOX/.zshrc.local")"
 [ "$before" = "$after" ] && pass "re-run leaves an existing file untouched" \
     || fail "re-run leaves an existing file untouched" "checksum changed"
