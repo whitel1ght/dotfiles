@@ -394,6 +394,15 @@ reset
 echo '{"message":"401 Unauthorized"}' > "$FIX/todos.json"
 assert_eq "(none)" "$(todos "$(run collect --since 2026-09-20T00:00:00Z)")" "an unexpected non-array body is treated as none, not a crash"
 
+echo "start-day — GitLab to-dos on MRs already merged or closed (F-131)"
+reset
+cat > "$FIX/todos.json" <<'JSON'
+[{"id":1,"project":{"id":3,"path_with_namespace":"ecfx/ecfx-backend"},"author":{"username":"ejjung"},"action_name":"review_requested","target_type":"MergeRequest","target":{"iid":7393,"title":"Merged already","state":"merged","web_url":"w7393"},"target_url":"w7393","body":"b","created_at":"2026-12-14T23:00:00.000Z"},
+ {"id":2,"project":{"id":9,"path_with_namespace":"epicmax/site"},"author":{"username":"x"},"action_name":"assigned","target_type":"Issue","target":{"iid":4,"title":"Closed issue","state":"closed","web_url":"w4"},"target_url":"w4","body":"b","created_at":"2026-12-14T23:10:00.000Z"},
+ {"id":3,"project":{"id":3,"path_with_namespace":"ecfx/ecfx-backend"},"author":{"username":"dan"},"action_name":"review_requested","target_type":"MergeRequest","target":{"iid":6612,"title":"Still open","state":"opened","web_url":"w6612"},"target_url":"w6612","body":"b","created_at":"2026-12-14T23:20:00.000Z"}]
+JSON
+assert_eq "- [review requested] ecfx/ecfx-backend!6612 Still open — @dan — w6612" "$(todos "$(run collect --since 2026-09-20T00:00:00Z)")" "a to-do on a merged MR or a closed issue is dropped; an open one stays"
+
 echo "start-day — GitLab to-dos on MRs I already approved (D-011)"
 reset
 cat > "$FIX/todos.json" <<'JSON'

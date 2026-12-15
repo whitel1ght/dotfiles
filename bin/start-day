@@ -360,7 +360,11 @@ collect_gitlab_todos() {
   section "GitLab to-dos (pending)"
   local todos
   glab_held && { echo "(GitLab unavailable)"; return; }
-  todos=$(glab_retry api --paginate 'todos?state=pending&per_page=100' | jq -s 'add // []') || { glab_down start-day "GitLab unavailable"; echo "(GitLab unavailable)"; return; }
+  # GitLab leaves a to-do pending when its MR merges or its issue closes, so the backlog fills
+  # with reviews nobody can do any more: keep only targets still open.
+  todos=$(glab_retry api --paginate 'todos?state=pending&per_page=100' \
+    | jq -s 'add // [] | if type == "array" then [.[] | select((.target.state // "opened") == "opened")] else . end') \
+    || { glab_down start-day "GitLab unavailable"; echo "(GitLab unavailable)"; return; }
   # D-011: mark others' MRs I already approved; a failed lookup leaves them unmarked.
   local me approved='[]' ref iid
   me="${ME_USERNAME:-$(glab api user 2>/dev/null | jq -r '.username // empty' 2>/dev/null || true)}"

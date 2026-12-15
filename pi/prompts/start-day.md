@@ -201,6 +201,9 @@ reviewer even if its thread is still unresolved. Also leave out MRs that are idl
 waiting on their author or already approved.
 Someone else's MR whose last review from me is unaddressed stays out wherever it shows
 up (a to-do marked "waiting on author", Slack, Jira) until its author pushes or replies.
+An MR only a Slack message or a Jira mention names is checked before it lands on the plan:
+`glab api "projects/ecfx%2F<repo>/merge_requests/<iid>" | jq -r .state`. Merged or closed, the
+request is over; it is no plan item.
 
 `## My draft MRs` lists every open draft of mine, however old. A draft means unfinished work
 and nothing else, so decide each one from its ticket and the carry-over:
