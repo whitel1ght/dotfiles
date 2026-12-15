@@ -167,7 +167,8 @@ function promptRow(view: View, rows: Row[], events: object[] | undefined, now: n
   return [[prompt, view.mode === "confirm" ? "warning" : "accent"]];
 }
 
-const LIST_KEYS = "j/k move · l open · x stop · m flag to main · / filter · zf finished · zr running · q close";
+const LIST_KEYS = "j/k move · l open · x stop · m flag to main · / filter · zf finished · ";
+const filterKeys = (view: View) => `${LIST_KEYS}zr ${view.runningOnly ? "all" : "running"} · q close`;
 
 export function renderList(
   view: View,
@@ -223,14 +224,16 @@ export function renderList(
   if (rows.length === 0) {
     const [head, hint] = view.filter
       ? [`No agents match "${view.filter}"`, "press / to change the filter"]
-      : ["No agents active", "agents launched with the subagent tool show up here"];
+      : view.runningOnly
+        ? ["No agents running", "zr shows finished agents"]
+        : ["No agents active", "agents launched with the subagent tool show up here"];
     body.push({ segs: [] }, { segs: centered(head, "text", width, true) }, { segs: centered(hint, "dim", width) }, { segs: [] });
   }
   const room = Math.max(1, height - 5);
   const start = Math.max(0, Math.min(cursorLine - room + 1, body.length - room));
   for (const b of body.slice(start, start + room)) out.push(line(b.segs, width, p, b.cursor ? "selectedBg" : undefined));
   out.push(rule(width, p));
-  out.push(line(promptRow(view, rows, events, now, LIST_KEYS), width, p));
+  out.push(line(promptRow(view, rows, events, now, filterKeys(view)), width, p));
   out.push(bottom(width, p));
   return out.map((l) => shade(l, p));
 }

@@ -91,9 +91,11 @@ test("list: / filters live, esc clears, enter keeps", () => {
 
 test("list: zf toggles finished, zr toggles running only; q and esc close", () => {
   assert.equal(run(["z", "f"]).view.showFinished, true);
+  assert.equal(run(["z", "f"]).view.runningOnly, false, "earlier days need the finished ones shown");
   assert.equal(run(["z", "f", "z", "f"]).view.showFinished, false);
-  assert.equal(run(["z", "r"]).view.runningOnly, true);
-  assert.equal(run(["z", "r", "z", "r"]).view.runningOnly, false);
+  assert.equal(initialView().runningOnly, true, "opens on running agents only");
+  assert.equal(run(["z", "r"]).view.runningOnly, false);
+  assert.equal(run(["z", "r", "z", "r"]).view.runningOnly, true);
   assert.deepEqual(run(["q"]).actions, [{ close: true }]);
   assert.deepEqual(run(["esc"]).actions, [{ close: true }]);
 });

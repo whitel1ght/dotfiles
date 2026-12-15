@@ -124,7 +124,9 @@ test("renderList: themed lines keep the exact width once colour codes are stripp
 
 test("renderList: empty list says so without a column header; prompts replace the help line", () => {
   const empty = renderList(initialView(), [], 80, 10, NOW, "s").join("\n");
-  assert.match(empty, /No agents active/);
+  assert.match(empty, /No agents running/);
+  assert.match(empty, /zr shows finished agents/);
+  assert.match(renderList({ ...initialView(), runningOnly: false }, [], 80, 10, NOW, "s").join("\n"), /No agents active/);
   assert.doesNotMatch(empty, /state +role/);
   assert.doesNotMatch(empty, /0 running/);
   assert.match(renderList({ ...initialView(), filter: "zz" }, [], 80, 10, NOW, "s").join("\n"), /No agents match "zz"/);

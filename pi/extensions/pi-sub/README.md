@@ -36,7 +36,8 @@ once and re-read only when the file changes, which keeps listing the folder chea
 history grows; every sweep and redraw lists it at most once.
 
 `ctrl+space` toggles the window and `/agents [id]` opens it: `j/k` move, `l` open, `x` stop,
-`m` flag to main, `/` filter, `zf` show finished, `zr` only running, `q` close. Rebind keys under
+`m` flag to main, `/` filter, `zf` earlier days' finished, `zr` finished too (the window opens
+on running agents only), `q` close. Rebind keys under
 `piSub.keys` in settings. The popup is shaded with the `userMessageBg` theme
 colour; set `piSub.panelBg` to another bg token, or `"none"`. The popup is painted with
 the Tokyo Night Storm palette (`tokyo.ts`), not pi's current theme. `/agents adopt <session>` adopts from the command line.

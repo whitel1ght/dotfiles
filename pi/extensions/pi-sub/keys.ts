@@ -16,7 +16,7 @@ export type View = {
   follow: boolean;
   /** Show finished agents of earlier days too (today's are always shown). */
   showFinished: boolean;
-  /** Hide finished agents entirely, leaving only the running ones. */
+  /** Hide finished agents, leaving only the running ones (the default view; zr shows them). */
   runningOnly: boolean;
   /** List filter on role/model/label. */
   filter: string;
@@ -54,7 +54,7 @@ export type ReduceOpts = {
 };
 
 export function initialView(): View {
-  return { mode: "list", cursor: 0, scroll: 0, follow: true, showFinished: false, runningOnly: false, filter: "" };
+  return { mode: "list", cursor: 0, scroll: 0, follow: true, showFinished: false, runningOnly: true, filter: "" };
 }
 
 const clamp = (n: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, n));
@@ -84,7 +84,11 @@ function listKey(view: View, key: string, rows: Row[], opts: ReduceOpts): { view
   const v: View = { ...view, pending: undefined };
   const row = rows[clamp(view.cursor, 0, last)];
   if (view.pending === "g" && key === "g") return { view: { ...v, cursor: 0 } };
-  if (view.pending === "z" && key === "f") return { view: { ...v, showFinished: !view.showFinished, cursor: 0 } };
+  if (view.pending === "z" && key === "f") {
+    // Finished from earlier days needs the finished ones shown, so the running-only filter comes off.
+    const showFinished = !view.showFinished;
+    return { view: { ...v, showFinished, runningOnly: showFinished ? false : view.runningOnly, cursor: 0 } };
+  }
   if (view.pending === "z" && key === "r") return { view: { ...v, runningOnly: !view.runningOnly, cursor: 0 } };
   switch (key) {
     case "j":
