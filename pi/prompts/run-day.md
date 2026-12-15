@@ -37,6 +37,27 @@ The `daily` pi extension injects the plan block and run state as a system sectio
 every turn, so a compaction cannot lose the day. Re-read the real files before acting on them —
 the user edits the diary too. `day-plan` opens today's diary in a tmux popup when you want it side by side.
 
+## The plan is the user's
+
+The diary plan block is the user's document, not yours: they reviewed and tweaked it after
+`/start-day`, and it is the accepted spec for the day — the queue (step 2) and the work, exactly as
+written.
+
+- Follow it as written. Never re-plan it: no reordering, no regrouping, no rewording of a line's
+  free text (step 3 changes the marker and the few words the marker needs), no dropping a line, no
+  narrowing or widening what a line asks for.
+- Your own reading never overrides a line. When an item looks low priority, ineligible, already
+  merged or better done another way, say so in one line in the chat or file a decision (step 9) and
+  leave the line as the user wrote it. Do not quietly hold it, reword it or class it away, and do
+  not apply a playbook rule as a downgrade to their line: a conflict between this text and what the
+  user wrote is a decision for them.
+- Adapt on the fly. On every wake and before every dispatch, re-read the plan block and diff it
+  against the run state: a new or moved line above running work goes next, a removed line stops
+  future dispatch of that item (nothing already running is stopped), an edited line changes the
+  brief of work not yet dispatched, and a marker the user ticked themselves wins over the run state.
+  Name the change in one line and continue. The one addition that is yours is the sprint fill
+  (step 11 item 4), named in one line when it happens.
+
 ## Write rules
 
 - Subagents never write `~/wiki`, except `~/wiki/work/system/` and `~/wiki/tools/` when they change one of
@@ -183,6 +204,9 @@ lock (step 11) holds all other work.
 Get what you need for each auto item from the plan line (the ticket key), the repo from `day-agent mrs` or the run state's `mr=` (no agent file: from the
 MR links on the plan line), and `jira-issue <KEY>` (summary, status, assignee, description). If an item needs code work and you cannot tell the repo, class it `wait` and
 file a decision (step 9) asking which one; the answer queues it as `auto`.
+
+Triage classifies; it does not re-plan. A line the user wrote keeps its content and its place, and a
+row that disagrees with it says why in one line instead of changing the plan.
 
 Then wait for the user's go-ahead or edits.
 

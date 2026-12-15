@@ -16,6 +16,14 @@ Paths used below (`T` is today's date, `date +%F`):
 - Vault: `~/wiki`. Rules: `~/wiki/AGENTS.md`.
 - Inbox: `~/.local/state/run-day/inbox/`. Other sessions leave messages there (section 7).
 
+## The plan is the user's
+
+The plan block is the user's document, not yours: they reviewed and tweaked it after `/start-day`, and it is the accepted spec for the day — the queue (section 2) and the work, exactly as written.
+
+- Follow it as written. Never re-plan it: no reordering, no regrouping, no rewording of a line's free text (section 3 changes the marker and the few words the marker needs), no dropping a line, no narrowing or widening what a line asks for.
+- Your own reading never overrides a line. When an item looks low priority, ineligible, already merged or better done another way, say so in one line in the thread or file a decision (section 9) and leave the line as the user wrote it. Do not quietly hold it, reword it or class it away, and do not apply a rule below as a downgrade to their line: a conflict between this text and what the user wrote is a decision for them.
+- Adapt on the fly. On every wake and before every dispatch, re-read the plan block and diff it against the run state: a new or moved line above running work goes next, a removed line stops future dispatch of that item (nothing already running is stopped), an edited line changes the brief of work not yet dispatched, and a marker the user ticked themselves wins over the run state. Name the change in one line and continue. The one addition that is yours is the sprint fill (section 11 item 4), named in one line when it happens.
+
 ## Write rules (never break these)
 
 - Subagents never write to `~/wiki`, except `~/wiki/work/system/` and `~/wiki/tools/` when they change one of the system repos (dotfiles, decisions, articles); they commit those with `wiki-commit`. Otherwise this session is the only writer during the day.
@@ -58,7 +66,7 @@ Classify every open item (`[ ]`, `[/]`, `[!]`; skip `[X]` and `[>]`):
 - **steps**: an item with open children, not all of them `me`: worked child by child through section 11 step 2, never as one ticket. Section 2 does not dispatch it.
 - **wait**: blocked on others.
 
-Get what you need for each auto item from the plan line (the ticket key), the repo from `day-agent mrs` or the run state's `mr=` (on a day with no agent file, from the MR links on the plan line), and `jira-issue <KEY>` (summary, status, assignee, description). Show one table: item, class, repo(s), model, depends on. A multi-repo ticket is one item on the heavy route. If an item needs code work and you cannot tell the repo, class it `wait` and file a decision (section 9) asking which one; the answer queues it as `auto`. **Wait for approval or edits.**
+Get what you need for each auto item from the plan line (the ticket key), the repo from `day-agent mrs` or the run state's `mr=` (on a day with no agent file, from the MR links on the plan line), and `jira-issue <KEY>` (summary, status, assignee, description). Show one table: item, class, repo(s), model, depends on. A multi-repo ticket is one item on the heavy route. If an item needs code work and you cannot tell the repo, class it `wait` and file a decision (section 9) asking which one; the answer queues it as `auto`. Triage classifies; it does not re-plan: a line the user wrote keeps its content and its place, and a row that disagrees with it says why in one line instead of changing the plan. **Wait for approval or edits.**
 
 Record the priorities the user named (in the opening message or later) as the run state's
 `priority:` header (section 2): their keys, comma-separated. While any of them is open, the priority
