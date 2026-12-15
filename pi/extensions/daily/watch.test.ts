@@ -124,13 +124,16 @@ test("other events are added as info without a wake, prompts are joined into one
 
 test("a failing check is reported once, a timeout logged as friction, and recovery said", async () => {
   const fail: Exec = { code: 124, stdout: "", stderr: "changes-since: timed out\nmore" };
-  const { root, calls, watcher } = setup({ changes: [fail, fail, { code: 0, stdout: "", stderr: "" }] });
+  const { root, calls, watcher } = setup({ changes: [fail, { code: 0, stdout: "", stderr: "" }] });
   await watcher.checkEvents();
   await watcher.checkEvents();
+  assert.equal(calls.runs, 1);
   assert.equal(calls.notices.length, 1);
   assert.match(calls.notices[0], /changes-since failed \(exit 124\): changes-since: timed out/);
   assert.equal(calls.frictions.length, 1);
   assert.match(calls.frictions[0], /^timeout: /);
+  // the backoff skips the retry, so recovery is only reached once it is lifted
+  (watcher as unknown as { eventsUntil: number }).eventsUntil = 0;
   await watcher.checkEvents();
   assert.equal(calls.notices.length, 2);
   assert.match(calls.notices[1], /working again/);
@@ -213,11 +216,13 @@ test("no probe runs while no gap is pending", async () => {
   rmSync(root, { recursive: true });
 });
 
-test("a dark wake gives nothing, and the next full-wake tick still nudges", async () => {
-  const { root, watcher } = setup({ state: WORKING, probes: [DARK, OPEN] });
+test("a dark wake gives nothing, and the next full-wake probe (after the backoff) nudges", async () => {
+  const { root, calls, watcher } = setup({ state: WORKING, probes: [DARK, OPEN] });
   await watcher.checkWake(T0);
   assert.equal(await watcher.checkWake(T0 + 10 * MIN), null);
-  assert.equal(await watcher.checkWake(T0 + 10 * MIN + 30_000), "[daily-wake] woke after 11 min: run the Wake check of /run-day (section 10).");
+  assert.equal(await watcher.checkWake(T0 + 10 * MIN + 30_000), null);
+  assert.equal(calls.probes, 1);
+  assert.equal(await watcher.checkWake(T0 + 15 * MIN), "[daily-wake] woke after 15 min: run the Wake check of /run-day (section 10).");
   rmSync(root, { recursive: true });
 });
 
@@ -432,4 +437,15 @@ test("no update outside the watching session or after the daily report", async (
     assert.equal(watcher.checkUpdate("bbbb2222"), false, JSON.stringify(opts));
     rmSync(root, { recursive: true });
   }
+});
+
+test("a failing changes-since backs off instead of running every 3 min", async () => {
+  const fail = { code: 1, stdout: "", stderr: "boom" };
+  const { root, calls, watcher } = setup({ changes: [fail, fail, fail] });
+  await watcher.checkEvents();
+  assert.equal(calls.runs, 1);
+  await watcher.checkEvents();
+  await watcher.checkEvents();
+  assert.equal(calls.runs, 1);
+  rmSync(root, { recursive: true });
 });

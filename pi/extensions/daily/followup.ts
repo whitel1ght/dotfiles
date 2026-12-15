@@ -22,6 +22,10 @@ export function decideList(): Promise<string> {
   });
 }
 
+// A session with no card of its own gets one slow poll (5 min): cards asked before a reload still
+// come back, and every other session stops paying a `decide list` subprocess every 15 s.
+const SLOW_EVERY = 20;
+
 export type FollowupDeps = {
   list: () => Promise<string>;
   session: string;
@@ -31,14 +35,24 @@ export type FollowupDeps = {
 export class FollowupDelivery {
   private delivered = new Map<string, number>();
   private isChecking = false;
+  private asked = false;
+  private skipped = 0;
   private deps: FollowupDeps;
 
   constructor(deps: FollowupDeps) {
     this.deps = deps;
   }
 
+  /** A card was asked or answered here: poll at full rate from now on. */
+  noteCard(): void {
+    this.asked = true;
+    this.skipped = 0;
+  }
+
   async tick() {
     if (this.isChecking) return;
+    if (!this.asked && ++this.skipped < SLOW_EVERY) return;
+    this.skipped = 0;
     this.isChecking = true;
     try {
       const due = pendingFollowups(parseCards(await this.deps.list()), this.deps.session, this.delivered);

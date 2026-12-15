@@ -21,6 +21,7 @@ test("the session id is the one the decisions MCP server stamps: DECISIONS_OWNER
 test("a follow-up on this session's answer card is sent once, a newer one again", async () => {
   let cards = [CARD];
   const { f, sent } = setup(() => JSON.stringify(cards));
+  f.noteCard();
   await f.tick();
   await f.tick();
   assert.deepEqual(sent, [followupPrompt([CARD])]);
@@ -41,6 +42,7 @@ test("a follow-up whose send failed is sent again on the next tick", async () =>
       sent.push(text);
     },
   });
+  f.noteCard();
   await assert.rejects(f.tick());
   fail = false;
   await f.tick();
@@ -50,7 +52,29 @@ test("a follow-up whose send failed is sent again on the next tick", async () =>
 test("another session's card or a failed list sends nothing", async () => {
   for (const stdout of [JSON.stringify([{ ...CARD, session: "pid:7" }]), ""]) {
     const { f, sent } = setup(() => stdout);
+    f.noteCard();
     await f.tick();
     assert.deepEqual(sent, []);
   }
+});
+
+test("a session with no card polls once every 20 ticks, and at full rate after noteCard", async () => {
+  let lists = 0;
+  const f = new FollowupDelivery({
+    list: async () => {
+      lists += 1;
+      return "[]";
+    },
+    session: "pid:42",
+    send: () => {},
+  });
+  for (let i = 0; i < 19; i++) await f.tick();
+  assert.equal(lists, 0);
+  await f.tick();
+  assert.equal(lists, 1);
+  for (let i = 0; i < 19; i++) await f.tick();
+  assert.equal(lists, 1);
+  f.noteCard();
+  await f.tick();
+  assert.equal(lists, 2);
 });

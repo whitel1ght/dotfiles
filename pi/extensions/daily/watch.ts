@@ -20,6 +20,11 @@ export const WATCH_MS = 180_000;
 export const INBOX_MS = 30_000;
 
 const BLIND_PROBES = 3;
+// A dark wake leaves the sleep pending, so without a backoff the lid/display probe runs every
+// tick all night; 5 min is soon enough to catch the display coming on.
+const PROBE_BACKOFF_MS = 300_000;
+// changes-since drives Jira and GitLab on every tick; a failure repeats for a while.
+const EVENT_BACKOFF_MS = 300_000;
 
 export type Exec = { code: number; stdout: string; stderr: string };
 
@@ -49,6 +54,8 @@ export class DayWatcher {
   private seen: string[] = [];
   private prevTickAt: number | null = null;
   private pendingSince: number | null = null;
+  private nextProbeAt = 0;
+  private eventsUntil = 0;
   private blindProbes = 0;
   private busyNudged = false;
   private busyAgentAt = 0;
@@ -66,7 +73,7 @@ export class DayWatcher {
   }
 
   async checkEvents(): Promise<void> {
-    if (this.checking || !this.active()) return;
+    if (this.checking || !this.active() || Date.now() < this.eventsUntil) return;
     this.checking = true;
     try {
       const ran = await this.deps.changes();
@@ -78,6 +85,7 @@ export class DayWatcher {
           if (ran.code === 124 || /timed? ?out/i.test(ran.stderr)) this.deps.friction("timeout", why, "changes-since");
         }
         this.failed = true;
+        this.eventsUntil = Date.now() + EVENT_BACKOFF_MS;
         return;
       }
       if (this.failed) this.deps.notify("run-day: changes-since is working again", "info");
@@ -113,6 +121,7 @@ export class DayWatcher {
         this.deps.friction(/timed? ?out/i.test(why) ? "timeout" : "tool_error", `daily watcher: ${why}`, "changes-since");
       }
       this.failed = true;
+      this.eventsUntil = Date.now() + EVENT_BACKOFF_MS;
     } finally {
       this.checking = false;
     }
@@ -132,8 +141,11 @@ export class DayWatcher {
       this.blindProbes = 0;
       return null;
     }
-    if (prev !== null && sleptBetween(prev, now)) this.pendingSince ??= prev;
-    if (this.pendingSince === null) return null;
+    if (prev !== null && sleptBetween(prev, now)) {
+      this.pendingSince ??= prev;
+      this.nextProbeAt = 0;
+    }
+    if (this.pendingSince === null || now < this.nextProbeAt) return null;
 
     const probed = await this.deps.lidAndGraphics();
     const lid = parseLid(probed.lid);
@@ -146,7 +158,10 @@ export class DayWatcher {
       return null;
     }
     this.blindProbes = 0;
-    if (!isFullWake(lid, graphics)) return null;
+    if (!isFullWake(lid, graphics)) {
+      this.nextProbeAt = now + PROBE_BACKOFF_MS;
+      return null;
+    }
     // Another tick may have taken this wake while the probe ran.
     const since = this.pendingSince;
     if (since === null) return null;

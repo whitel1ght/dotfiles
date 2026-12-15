@@ -86,11 +86,14 @@ function paths(): Paths {
 
 // The pi playbook, the briefs and this extension's code as the dotfiles checkout holds them now
 // (mod/update.ts): a change to any of them means the day should reload and resume.
-function piPrint(): string {
-  const top = process.env.DOTFILES_DIR ?? join(homedir(), "projects", "dotfiles");
+function dotfilesTop(): string {
+  return process.env.DOTFILES_DIR ?? join(homedir(), "projects", "dotfiles");
+}
+
+function piPrintFiles(): string[] {
   const code = ["pi/extensions/daily", "claude/daily/mod"].flatMap((dir) => {
     try {
-      return readdirSync(join(top, dir))
+      return readdirSync(join(dotfilesTop(), dir))
         .filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))
         .sort()
         .map((f) => `${dir}/${f}`);
@@ -98,6 +101,11 @@ function piPrint(): string {
       return [];
     }
   });
+  return [...PI_PLAYBOOK, ...code];
+}
+
+function piPrint(): string {
+  const top = dotfilesTop();
   const read = (p: string) => {
     try {
       return readFileSync(join(top, p), "utf8");
@@ -105,7 +113,22 @@ function piPrint(): string {
       return "";
     }
   };
-  return fingerprint([...PI_PLAYBOOK, ...code].map(read));
+  return fingerprint(piPrintFiles().map(read));
+}
+
+/** The cheap change signal for the 30 s tick: sizes and mtimes, no reads (the print itself hashes ~300 KB). */
+function piPrintStamp(): string {
+  const top = dotfilesTop();
+  return piPrintFiles()
+    .map((p) => {
+      try {
+        const s = statSync(join(top, p));
+        return `${s.size}:${s.mtimeMs}`;
+      } catch {
+        return "";
+      }
+    })
+    .join("|");
 }
 
 /** Fire-and-forget: tells the decisions deck whether this pi session is working; a missing `decide` is ignored. */
@@ -439,6 +462,8 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     } catch {
       // without a record no update is ever detected; the day itself runs on
     }
+    // the print is hashed only when a size or mtime moved, not on every 30 s tick
+    let stamp = piPrintStamp();
     const every = (ms: number, fn: () => unknown) => {
       const t = setInterval(tick(fn), ms);
       t.unref?.();
@@ -458,7 +483,11 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
       if (slack) send(slack, true);
       if (busy) send(busy, true);
       // a merge changed the playbook or this extension: reload and resume the day with it
-      if (watcher.checkUpdate(piPrint())) void pi.sendUserMessage("/daily-update", { expandPromptTemplates: true, deliverAs: "followUp" });
+      const print = piPrintStamp();
+      if (print !== stamp) {
+        stamp = print;
+        if (watcher.checkUpdate(piPrint())) void pi.sendUserMessage("/daily-update", { expandPromptTemplates: true, deliverAs: "followUp" });
+      }
     });
     every(WATCH_MS, () => watcher.checkEvents());
     return (
@@ -614,6 +643,7 @@ export default function daily(pi: ExtensionAPI) {
     }
     pi.on("tool_execution_start", (event) => {
       if (event.toolName === ASK || event.toolName === WAIT) waiting.add(event.toolCallId);
+      if (event.toolName === ASK || event.toolName.toLowerCase().includes("decide")) followups?.noteCard();
     });
     pi.on("tool_execution_end", (event) => {
       waiting.delete(event.toolCallId);
@@ -659,12 +689,15 @@ export default function daily(pi: ExtensionAPI) {
     });
 
     // and the user's follow-ups on its answer cards come back to it (followup.ts, mod/followup.ts)
-    const followups = new FollowupDelivery({
+    // declared here so the card-creating tool calls below can raise its poll rate
+    let followups: FollowupDelivery | null = null;
+    const followupDelivery = new FollowupDelivery({
       list: decideList,
       session: decisionsSession(),
       send: (content) => pi.sendMessage({ customType: "decisions", content, display: true }, { triggerTurn: true, deliverAs: "followUp" }),
     });
-    followupTimer = setInterval(() => void followups.tick().catch(() => {}), FOLLOWUP_MS);
+    followups = followupDelivery;
+    followupTimer = setInterval(() => void followupDelivery.tick().catch(() => {}), FOLLOWUP_MS);
     followupTimer.unref?.();
   }
 
