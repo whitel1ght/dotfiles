@@ -6,6 +6,7 @@ import {
   formatReset,
   loadUsage,
   openAiAccountId,
+  parseClaudeUsage,
   parseOpenAiUsage,
   parseOpenCodeUsage,
   parseQwenUsage,
@@ -90,6 +91,31 @@ test("parseOpenCodeUsage renders rolling, weekly and monthly windows", () => {
   assert.equal(section.bars[2].detail, "2% used · resets Jan 15, 2027, 09:43 UTC");
 });
 
+test("parseClaudeUsage reads subscription windows from claude /usage", () => {
+  const section = parseClaudeUsage(
+    {
+      is_error: false,
+      local_command: "usage",
+      result:
+        "You are currently using your subscription to power your Claude Code usage\n\nCurrent session: 22% used · 4h 58m of 5h · resets Dec 16 at 2:40pm (Europe/Minsk)\nCurrent week (all models): 73% used · day 6 of 7 · resets Dec 17 at 7pm (Europe/Minsk)\n\nWhat's contributing to your usage?",
+    },
+    NOW,
+  );
+  assert.equal(section.name, "Claude Code");
+  assert.deepEqual(section.bars.map((bar) => bar.label), ["5-hour", "Weekly"]);
+  assert.equal(section.bars[0].usedPercent, 22);
+  assert.equal(section.bars[0].detail, "22% used · resets Dec 16 at 2:40pm");
+  assert.equal(section.bars[1].detail, "73% used · resets Dec 17 at 7pm");
+
+  const sonnet = parseClaudeUsage(
+    { result: "Current week (Sonnet only): 5% used · resets Dec 17 at 7pm" },
+    NOW,
+  );
+  assert.equal(sonnet.bars[0].label, "Weekly (Sonnet)");
+  assert.throws(() => parseClaudeUsage({ is_error: true, result: "nope" }, NOW));
+  assert.throws(() => parseClaudeUsage({ result: "nothing here" }, NOW));
+});
+
 test("parseQwenUsage renders the active token plan", () => {
   const section = parseQwenUsage(
     {
@@ -116,6 +142,12 @@ test("loadUsage isolates a failing provider", async () => {
     if (cmd === "pi" && args.includes("print-bearer-token")) return `h.${tokenPayload}.s`;
     if (cmd === "pi" && args.includes("print-api-key")) return "sk-test";
     if (cmd === "qwencloud") throw new Error("not logged in");
+    if (cmd === "claude") {
+      return JSON.stringify({
+        is_error: false,
+        result: "Current session: 22% used · resets Dec 16 at 2:40pm\nCurrent week (all models): 73% used · resets Dec 17 at 7pm",
+      });
+    }
     throw new Error("unexpected command");
   };
   const fetchFn: FetchLike = async (url) => {
@@ -135,11 +167,14 @@ test("loadUsage isolates a failing provider", async () => {
       json: async () => ({ usage: { rolling: { percent: 10, resetsAt: "2026-12-16T12:23:43.000Z" } } }),
     };
   };
-  const sections = await loadUsage({ run, fetch: fetchFn, now: () => NOW });
-  assert.equal(sections.length, 3);
+  const seen: string[] = [];
+  const sections = await loadUsage({ run, fetch: fetchFn, now: () => NOW }, (section) => seen.push(section.id));
+  assert.deepEqual(seen.sort(), ["claude", "openai", "opencode", "qwen"]);
+  assert.equal(sections.length, 4);
   assert.equal(sections[0].bars[0].usedPercent, 50);
   assert.equal(sections[1].bars[0].usedPercent, 10);
   assert.equal(sections[2].error, "not logged in");
+  assert.equal(sections[3].bars[0].usedPercent, 22);
 });
 
 test("buildUsageLines lays out provider headers, bars and errors within width", () => {

@@ -78,7 +78,10 @@ export function buildUsageLines(options: RenderOptions): string[] {
     return lines;
   }
 
-  const labelWidth = 8;
+  const labelWidth = Math.max(
+    8,
+    ...sections.flatMap((section) => section.bars.map((bar) => [...bar.label].length)),
+  );
   const maxDetail = Math.max(
     0,
     ...sections.flatMap((section) => section.bars.map((bar) => [...bar.detail].length)),

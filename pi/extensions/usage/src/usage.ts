@@ -178,6 +178,33 @@ export function parseOpenCodeUsage(data: unknown, nowMs: number): ProviderSectio
   return { id: "opencode", name: "OpenCode Go", bars };
 }
 
+export function parseClaudeUsage(data: unknown, _nowMs: number): ProviderSection {
+  if (!isObject(data)) throw new Error("claude returned unreadable output");
+  if (data.is_error === true) throw new Error("claude returned an error");
+  const result = str(data.result);
+  if (!result) throw new Error("claude returned no usage");
+  const bars: UsageBar[] = [];
+  for (const line of result.split(/\r?\n/)) {
+    const match = line.match(/^Current (session|week(?: \(([^)]+)\))?):\s*([\d.]+)% used(?:\s*·\s*(.*))?$/);
+    if (!match) continue;
+    const [, kind, qualifier, percentText, rest] = match;
+    const used = Number(percentText);
+    if (!Number.isFinite(used)) continue;
+    const label =
+      kind === "session"
+        ? "5-hour"
+        : qualifier && qualifier !== "all models"
+          ? `Weekly (${qualifier.replace(/\s+only$/i, "")})`
+          : "Weekly";
+    const reset = rest?.match(/resets\s+([^()]+?)\s*(?:\([^)]*\))?$/)?.[1]?.trim();
+    const parts = [`${formatPercent(used)} used`];
+    if (reset) parts.push(`resets ${reset}`);
+    bars.push({ label, usedPercent: used, detail: parts.join(" · ") });
+  }
+  if (bars.length === 0) throw new Error("claude returned no usage windows");
+  return { id: "claude", name: "Claude Code", bars };
+}
+
 export function parseQwenUsage(data: unknown, nowMs: number): ProviderSection {
   const plan = isObject(data) && isObject(data.individual) ? data.individual : undefined;
   if (!plan) throw new Error("no individual token plan");
@@ -242,6 +269,17 @@ async function fetchOpenCode(deps: UsageDeps): Promise<ProviderSection> {
   return parseOpenCodeUsage(data, deps.now());
 }
 
+async function fetchClaude(deps: UsageDeps): Promise<ProviderSection> {
+  const stdout = await deps.run("claude", ["-p", "/usage", "--output-format", "json", "--no-session-persistence"]);
+  let data: unknown;
+  try {
+    data = JSON.parse(stdout.slice(Math.max(0, stdout.indexOf("{"))));
+  } catch {
+    throw new Error("claude returned unreadable output");
+  }
+  return parseClaudeUsage(data, deps.now());
+}
+
 async function fetchQwen(deps: UsageDeps): Promise<ProviderSection> {
   const stdout = await deps.run("qwencloud", ["subscription", "tokenplan", "status", "--edition", "individual", "--format", "json"]);
   let data: unknown;
@@ -257,21 +295,28 @@ const PROVIDERS: { id: string; name: string; load: (deps: UsageDeps) => Promise<
   { id: "openai", name: "OpenAI", load: fetchOpenAi },
   { id: "opencode", name: "OpenCode Go", load: fetchOpenCode },
   { id: "qwen", name: "Qwen Token Plan", load: fetchQwen },
+  { id: "claude", name: "Claude Code", load: fetchClaude },
 ];
 
 function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).trim().split("\n")[0] || "unavailable";
 }
 
-export async function loadUsage(overrides: Partial<UsageDeps> = {}): Promise<ProviderSection[]> {
+export async function loadUsage(
+  overrides: Partial<UsageDeps> = {},
+  onSection?: (section: ProviderSection) => void,
+): Promise<ProviderSection[]> {
   const deps = { ...defaultDeps, ...overrides };
   return Promise.all(
     PROVIDERS.map(async (provider) => {
+      let section: ProviderSection;
       try {
-        return await provider.load(deps);
+        section = await provider.load(deps);
       } catch (error) {
-        return { id: provider.id, name: provider.name, bars: [], error: errorMessage(error) };
+        section = { id: provider.id, name: provider.name, bars: [], error: errorMessage(error) };
       }
+      onSection?.(section);
+      return section;
     }),
   );
 }

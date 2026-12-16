@@ -40,14 +40,23 @@ export class UsageView {
     this.loading = true;
     this.tui.requestRender();
     try {
-      const sections = await loadUsage(this.deps);
+      const sections = await loadUsage(this.deps, (section) => {
+        if (this.disposed || requestId !== this.requestId) return;
+        const existing = this.sections.findIndex((item) => item.id === section.id);
+        this.sections =
+          existing === -1
+            ? [...this.sections, section]
+            : this.sections.map((item) => (item.id === section.id ? section : item));
+        this.tui.requestRender();
+      });
       if (this.disposed || requestId !== this.requestId) return;
       this.sections = sections;
       this.updatedAt = Date.now();
     } finally {
-      if (this.disposed || requestId !== this.requestId) return;
-      this.loading = false;
-      this.tui.requestRender();
+      if (!this.disposed && requestId === this.requestId) {
+        this.loading = false;
+        this.tui.requestRender();
+      }
     }
   }
 
@@ -74,13 +83,12 @@ export class UsageView {
       fg: (token, text) => this.theme.fg(token as ThemeColor, text),
       bold: (text) => this.theme.bold(text),
     };
-    const meta = this.loading
-      ? this.updatedAt === undefined
-        ? "loading…"
-        : "refreshing…"
-      : this.updatedAt === undefined
-        ? ""
-        : `updated ${clockLabel(this.updatedAt)}`;
+    let meta = "";
+    if (this.loading) {
+      meta = this.updatedAt === undefined ? "loading…" : "refreshing…";
+    } else if (this.updatedAt !== undefined) {
+      meta = `updated ${clockLabel(this.updatedAt)}`;
+    }
     const content = buildUsageLines({
       sections: this.sections,
       width: innerWidth,
