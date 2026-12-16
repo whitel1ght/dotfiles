@@ -134,6 +134,11 @@ written.
   only consumed ranges, batch all ranges into one compress call, and never fold mid-step or
   to tidy up at the end of a turn; on a routine nudge leave the live range alone or fold only
   the consumed whole.
+- Thinking per phase: a wake's catch-up batch includes `thinking_level` with `low` — triage,
+  state updates and bookkeeping run at low. Before judgment work — a dispatch brief, a
+  review-reply draft, an approach or merge decision, a substantive answer to the user — call
+  `thinking_level` with `high`; the next wake's batch drops back to low. The tool clamps to
+  the model's ladder (qwen4-max: off/low/high/xhigh, no medium).
 
 ## 0. Start or resume
 

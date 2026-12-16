@@ -383,7 +383,12 @@ function changesSince(): Promise<Exec> {
   return new Promise((resolve) => {
     execFile("/bin/sh", ["-c", cmd], { timeout: 120_000, maxBuffer: 4 << 20 }, (err, stdout, stderr) => {
       const e = err as (NodeJS.ErrnoException & { killed?: boolean; code?: number | string }) | null;
-      const code = !e ? 0 : e.killed ? 124 : typeof e.code === "number" ? e.code : 1;
+      let code = 0;
+      if (e) {
+        if (e.killed) code = 124;
+        else if (typeof e.code === "number") code = e.code;
+        else code = 1;
+      }
       resolve({ code, stdout: String(stdout), stderr: String(stderr || e?.message || "") });
     });
   });
@@ -602,6 +607,35 @@ export default function daily(pi: ExtensionAPI) {
     },
   });
   const stopWatch = registerWatch(pi, () => ui, () => session);
+
+  // Thinking per phase (run-day.md write rules): triage wakes run at low, judgment work at
+  // high; pi applies the level from the next model request, mid-turn included.
+  if (!process.env.PI_SUBAGENT) {
+    pi.registerTool({
+      name: "thinking_level",
+      label: "Thinking level",
+      description:
+        "Read or set this session's thinking level. Omit level to read it. A set level applies from the next " +
+        "model request, including later calls in the same turn, and is clamped to what the current model supports.",
+      promptSnippet: "thinking_level: read/set the session thinking level (off…max, clamped to the model)",
+      parameters: {
+        type: "object",
+        properties: {
+          level: {
+            type: "string",
+            enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+            description: "the level to set; omit to read the current one",
+          },
+        },
+      } as never,
+      async execute(_id: string, params: unknown) {
+        const level = (params as { level?: string })?.level;
+        if (level) pi.setThinkingLevel(level as never);
+        const current = pi.getThinkingLevel();
+        return { content: [{ type: "text" as const, text: `thinking: ${current}` }], details: { level: current } };
+      },
+    } as never);
+  }
 
   // "the system" session reviews ideas when idle (ideas.ts, mod/ideas.ts)
   const ideas = new IdeasNudger({

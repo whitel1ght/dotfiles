@@ -465,6 +465,7 @@ function fakePi() {
   const sent: { content: string; triggerTurn?: boolean }[] = [];
   const commands: Record<string, { handler: (args: string, ctx: unknown) => Promise<void> }> = {};
   const userMessages: { content: string; expand?: boolean }[] = [];
+  let thinking = "high";
   const pi = {
     on: (e: string, cb: (event: unknown, ctx: unknown) => unknown) => {
       const previous = handlers[e];
@@ -475,11 +476,13 @@ function fakePi() {
     registerEntryRenderer: () => {},
     sendMessage: (m: { content: string }, o?: { triggerTurn?: boolean }) => void sent.push({ content: m.content, triggerTurn: o?.triggerTurn }),
     sendUserMessage: (content: string, o?: { expandPromptTemplates?: boolean }) => void userMessages.push({ content, expand: o?.expandPromptTemplates }),
+    getThinkingLevel: () => thinking,
+    setThinkingLevel: (level: string) => void (thinking = level),
   };
   daily(pi as never);
   handlers.session_start?.({}, ctxFor("sess-1"));
   const run = async (action: string) => (await tools.run_day_watch.execute("t", { action })).content[0].text;
-  return { tools, handlers, sent, run, commands, userMessages };
+  return { tools, handlers, sent, run, commands, userMessages, thinking: () => thinking };
 }
 
 const ctxFor = (session: string) => ({ sessionManager: { getSessionId: () => session }, ui: { notify: () => {} } });
@@ -536,6 +539,17 @@ test("run_day_watch start records the playbook the day runs with", async () => {
   assert.ok(!existsSync(join(stateDir, `${DAY}.playbook`)), "Claude's record is left alone: the prints differ by harness");
   await run("stop");
   delete process.env.DOTFILES_DIR;
+  cleanup(root);
+});
+
+test("thinking_level reads and sets the session thinking level", async () => {
+  const { root } = sandbox();
+  const { tools, thinking } = fakePi();
+  const call = (params: unknown) => tools.thinking_level.execute("t", params);
+  assert.equal((await call({})).content[0].text, "thinking: high");
+  assert.equal((await call({ level: "low" })).content[0].text, "thinking: low");
+  assert.equal(thinking(), "low");
+  assert.equal((await call({})).content[0].text, "thinking: low");
   cleanup(root);
 });
 
