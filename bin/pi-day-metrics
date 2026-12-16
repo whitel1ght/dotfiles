@@ -2,8 +2,11 @@
 """Offline metrics for the main Pi /run-day session on a local calendar day.
 
 Reads ~/.pi/agent/sessions/*.jsonl, picks the largest /run-day session on the
-day, and prints turn, batching, latency and token metrics. No conversation
-text is printed; only the session id prefix and numeric measurements.
+day, and prints turn, batching, latency and token metrics. The /run-day marker
+may sit in any user message (a start-day plan prompt can precede it); an
+optional session id prefix measures that session instead, for continuation
+sessions that never carried the marker. No conversation text is printed; only
+the session id prefix and numeric measurements.
 """
 import argparse
 import datetime as dt
@@ -64,9 +67,9 @@ def text(content):
     return ''
 
 
-def session_metrics(path, day):
+def session_metrics(path, day, force=False):
     session_id = None
-    first_user = None
+    run_day = False
     assistants = []
     tool_results = []
     all_stamps = []
@@ -84,13 +87,14 @@ def session_metrics(path, day):
         if stamp is not None and on_day(stamp, day):
             all_stamps.append(stamp)
         role = message.get('role')
-        if role == 'user' and first_user is None:
-            first_user = text(message.get('content'))
+        if role == 'user':
+            if RUN_DAY.search(text(message.get('content'))):
+                run_day = True
         elif role == 'assistant' and on_day(stamp, day):
             assistants.append(message)
         elif role == 'toolResult' and on_day(stamp, day):
             tool_results.append(message)
-    if first_user is None or not RUN_DAY.search(first_user) or not assistants:
+    if (not force and not run_day) or not assistants:
         return None
     return {
         'id': session_id or path.name,
@@ -119,6 +123,7 @@ def fmt(value, digits=1):
 def main():
     parser = argparse.ArgumentParser(description='Offline turn/batching/latency metrics for the main Pi /run-day session.')
     parser.add_argument('day', nargs='?', help='local date YYYY-MM-DD (default: today)')
+    parser.add_argument('session', nargs='?', help='session id prefix to measure instead of auto-picking the /run-day session')
     args = parser.parse_args()
     try:
         day = dt.date.fromisoformat(args.day) if args.day else dt.date.today()
@@ -128,10 +133,19 @@ def main():
         parser.error('day must be YYYY-MM-DD')
 
     sessions_dir = Path.home() / '.pi/agent/sessions'
-    selected = pick_session(day, sessions_dir)
+    selected = None
+    if args.session:
+        for path in sorted(sessions_dir.rglob('*.jsonl')):
+            data = session_metrics(path, day, force=True)
+            if data and data['id'].startswith(args.session):
+                selected = data
+                break
+    else:
+        selected = pick_session(day, sessions_dir)
     print('Pi day-session metrics:', day.isoformat())
     if not selected:
-        print('No /run-day session with assistant messages on that day.')
+        print(f'No session {args.session} with assistant messages on that day.' if args.session
+              else 'No /run-day session with assistant messages on that day.')
         return 1
 
     assistants = selected['assistants']

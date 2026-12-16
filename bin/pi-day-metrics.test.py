@@ -93,6 +93,28 @@ class DayMetricsTest(unittest.TestCase):
         bad = self.run_metrics('2024-1-2')
         self.assertEqual(bad.returncode, 2)
 
+    def test_marker_after_plan_prompt_and_explicit_session(self):
+        self.write('day.jsonl', [
+            self.session('day-session'),
+            self.user(1704153600000, 'Build my plan for today.'),
+            self.user(1704153660000, '# /run-day\n\nArguments:'),
+            self.assistant(1704153661000, 1000, tools=2),
+        ])
+        self.write('pickup.jsonl', [
+            self.session('pickup-session'),
+            self.user(1704153600000, 'pickup daily session from state'),
+            self.assistant(1704153601000, 1000, tools=1),
+        ])
+        result = self.run_metrics('2024-01-02')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('session: day-sess', result.stdout)
+        result = self.run_metrics('2024-01-02', 'pickup')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('session: pickup-s', result.stdout)
+        missing = self.run_metrics('2024-01-02', 'nope')
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn('No session nope', missing.stdout)
+
     def test_errors_and_missing_durations(self):
         self.write('day.jsonl', [
             self.session('day'), self.user(1704153600000, '# /run-day'),
