@@ -127,6 +127,13 @@ written.
   message (Pi runs sibling calls concurrently) or combine them into one bash call. Do not
   spend separate turns on independent checks. Keep dependent steps and edits to the same
   file sequential.
+- On a wake (inbox message, agent completion, GitLab/Jira event), batch the catch-up reads:
+  the run state, the diary plan block and the new result or inbox files go as multiple tool
+  calls in one assistant message, then act. Do not spend one turn per file.
+- Fold sparingly: every compress re-bills the prefix cache from the fold point on. Compress
+  only consumed ranges, batch all ranges into one compress call, and never fold mid-step or
+  to tidy up at the end of a turn; on a routine nudge leave the live range alone or fold only
+  the consumed whole.
 
 ## 0. Start or resume
 

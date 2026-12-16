@@ -87,6 +87,8 @@ has "$F" "{{REPLY_FILE}}, {{REPO}}, {{WORKTREE}}" "lists all ten placeholders"
 echo "== shell state: every Bash call is a new shell =="
 has "$F" "Each Bash call is a new shell" "states the fresh-shell rule"
 has "$F" "Batch independent work" "states the batching rule"
+has "$F" "batch the catch-up reads" "states the wake-batching rule"
+has "$F" "Fold sparingly" "states the fold-discipline rule"
 # every fenced block that uses a variable must also set it
 block_sets() { awk -v use="$2" -v set="$3" '/^```/{if(inb){if(u&&!d)bad=1;inb=0;u=d=0}else inb=1;next} inb&&index($0,use){u=1} inb&&index($0,set){d=1} END{exit bad}' "$1"; }
 for pair in 'LOGF=|P=' 'LOGF=|Q=' '$ENC|ENC=' '$IID|IID=' '$INBOX|INBOX=' '$T/|T=' '$f"|f='; do
@@ -118,6 +120,8 @@ has "$F" "Keep busy (section 11) found nothing" "finish only after the sprint is
 P="$TEST_DIR/../../../pi/prompts/run-day.md"
 has "$F" "answer with the numbered steps first" "testing steps come before agent status"
 has "$P" "Batch independent work" "pi: states the batching rule"
+has "$P" "batch the catch-up reads" "pi: states the wake-batching rule"
+has "$P" "Fold sparingly" "pi: states the fold-discipline rule"
 has "$P" "answer with the numbered steps first" "pi: testing steps come before agent status"
 has "$P" "## 11. Keep busy" "pi: section 11 is Keep busy"
 has "$P" "Never end a turn saying the rest is the user's" "pi: no idle hand-back while work remains"
