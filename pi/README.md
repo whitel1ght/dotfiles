@@ -28,7 +28,7 @@ wrong or broken links are repaired. Review the dry run before applying it.
 | `mcp-servers.json` | `pi/mcp-servers.json`: MCP definitions with environment references |
 | `APPEND_SYSTEM.md`, `model-selection.md` | `pi/`: global assistant rules and delegation policy |
 | `AGENTS.md` | `claude/CLAUDE.md`: shared personal instructions |
-| `skills/` | `pi/skills/`: pi-only skills (handle-ticket, jira-write, qa-comment, …) |
+| `skills/` | `pi/skills/`: pi-only skills (handle-ticket, jira-write, find-auto-tickets, qa-comment, …) |
 | `skills-team/` | **generated** by `plink` from `~/projects/claude-components` (see below); not in git |
 | `~/.agents/modules/` | `pi/modules/`: shared context files the skills and agents reference |
 | `agents/` | **generated** by `plink`: the team agents from claude-components with pi's header, plus the pi-only ones in `pi/agents/` linked in |

@@ -1,0 +1,522 @@
+#!/usr/bin/env python3
+"""Read-only prefilter for find-auto-tickets.
+
+Fetches open ECFX Jira To-Do tickets from the current sprint and backlog that are
+unassigned or assigned to the current user, applies deterministic exclusions and
+scores, and prints a shortlist for the skill to inspect. Never writes to Jira.
+
+Auth and HTTP go through `jira-api` on PATH (it reads ~/.secrets itself).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shutil
+import subprocess
+import sys
+from collections import Counter
+from datetime import datetime, timezone
+
+FIELDS = [
+    "key",
+    "summary",
+    "issuetype",
+    "status",
+    "priority",
+    "assignee",
+    "reporter",
+    "labels",
+    "components",
+    "created",
+    "updated",
+    "description",
+    "customfield_10016",
+    "customfield_10023",
+    "parent",
+]
+
+ALLOWED_TYPES = {"Bug", "Task", "Story"}
+HARD_LABELS = {
+    "claude-cannot-address": "claude-cannot-address",
+    "beToBeGroomed": "toBeGroomed",
+    "toBeGroomed": "toBeGroomed",
+    "parked-post-ga": "parked-post-ga",
+}
+
+UI_LABELS = {"frontend", "ui", "ux", "ui-review", "ecfx-dashboard", "dashboard", "design"}
+UI_COMPONENTS = {"Frontend", "ECFX Admin"}
+CAUTION_LABELS = {
+    "escalation": -3.0,
+    "csrLinked": -1.5,
+    "logerr-auto": -1.5,
+    "logerr-auto-skip": -1.5,
+    "compliance": -2.5,
+    "soc2": -2.5,
+    "govramp": -2.5,
+    "security-daily": -2.0,
+    "infra": -2.0,
+    "1H27-roadmap": -3.0,
+    "document-intelligence": -2.0,
+    "parked-post-ga": -3.0,
+}
+
+UI_SUMMARY_RE = re.compile(
+    r"\b(ui|ux|frontend|vue|vuetify|jinja|css|html|browser|screenshot|dashboard|ecfx-admin)\b",
+    re.I,
+)
+UI_DESC_RE = re.compile(
+    r"\b(ui|ux|frontend|vue|vuetify|jinja|css|html|browser|screenshot|dashboard|ecfx-admin|"
+    r"page|button|form|modal|dialog|dropdown|click|icon|tab|screen)\b",
+    re.I,
+)
+HUMAN_RE = re.compile(
+    r"\b(prod|production|duplocloud|duplo|aws|terraform|kubernetes|k8s|kubectl|deploy|"
+    r"on-call|credential|credentials|secret|rotate|rotation|manual|sign in|log in|login)\b",
+    re.I,
+)
+NEW_SCOPE_RE = re.compile(
+    r"\b(spike|design|proposal|rfc|research|investigate|investigation|roadmap|new processor|"
+    r"new integration|migration|new feature|feature request|product review|groom|grooming)\b",
+    re.I,
+)
+NEW_SUMMARY_RE = re.compile(r"^\s*(new\b|add support\b|implement\b|introduce\b|build\b|epic\b)", re.I)
+FIX_RE = re.compile(
+    r"\b(fix|fixes|fixed|bug|broken|fails?|failing|wrong|incorrect|missing|stale|cached|"
+    r"retry|retries|timeout|crash|ignored|drops?|refuses?|regression|rename|trim|guard|"
+    r"off.by.one|null|duplicate|truncat|parse|does not|doesn't|isn't|not .* anymore)\b",
+    re.I,
+)
+TEST_RE = re.compile(
+    r"\b(unit tests?|integration tests?|end.to.end|e2e|specs?|regression tests?|"
+    r"test cases?|tests? (are|is|were) (green|passing|red)|green|testable|acceptance criteria|"
+    r"reproduce|steps to reproduce|expected|actual)\b",
+    re.I,
+)
+FILE_RE = re.compile(r"\b[\w./-]+\.(java|kt|kts|py|ts|tsx|vue|sql|yml|yaml|xml|json|sh|md)\b")
+PROPOSED_FIX_RE = re.compile(
+    r"\b(proposed fix|branch ready|ready locally|one.line|one line|small (fix|change|tweak)|"
+    r"simple (fix|change|tweak)|should be easy|easy fix|typo)\b",
+    re.I,
+)
+
+
+def run_search(jql: str) -> list[dict]:
+    api = shutil.which("jira-api")
+    if not api:
+        sys.exit(
+            "find_auto_tickets: jira-api is not on PATH. "
+            "Run install.sh for dotfiles in a shell where ~/.local/bin is on PATH."
+        )
+    issues: list[dict] = []
+    token: str | None = None
+    while True:
+        payload = {"jql": jql, "fields": FIELDS, "maxResults": 100}
+        if token:
+            payload["nextPageToken"] = token
+        proc = subprocess.run(
+            [api, "POST", "search/jql", json.dumps(payload)],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or "").strip()
+            sys.exit(f"find_auto_tickets: jira-api failed: {err or 'exit ' + str(proc.returncode)}")
+        try:
+            data = json.loads(proc.stdout)
+        except ValueError:
+            sys.exit(f"find_auto_tickets: Jira returned unreadable JSON: {proc.stdout[:300]}")
+        if not isinstance(data, dict) or "issues" not in data:
+            msgs = []
+            if isinstance(data, dict):
+                msgs = list(data.get("errorMessages") or [])
+                msgs += [str(v) for v in (data.get("errors") or {}).values()]
+                if data.get("message"):
+                    msgs.append(str(data["message"]))
+            detail = "; ".join(msgs) or json.dumps(data)[:300]
+            sys.exit(f"find_auto_tickets: Jira search failed: {detail}")
+        issues.extend(data.get("issues") or [])
+        token = data.get("nextPageToken")
+        if not token:
+            return issues
+
+
+def adf_text(node) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, str):
+        return node
+    if isinstance(node, list):
+        return "".join(adf_text(x) for x in node)
+    if not isinstance(node, dict):
+        return ""
+    kind = node.get("type")
+    attrs = node.get("attrs") or {}
+    if kind == "text":
+        return str(node.get("text") or "")
+    if kind == "hardBreak":
+        return "\n"
+    if kind in ("mention", "emoji"):
+        return str(attrs.get("text") or attrs.get("shortName") or "")
+    if kind in ("inlineCard", "blockCard", "embedCard"):
+        return str(attrs.get("url") or "")
+    content = node.get("content") or []
+    if kind in ("paragraph", "heading"):
+        return "".join(adf_text(x) for x in content) + "\n"
+    if kind == "listItem":
+        return "- " + "".join(adf_text(x) for x in content).strip() + "\n"
+    if kind == "codeBlock":
+        return "".join(adf_text(x) for x in content) + "\n"
+    return "".join(adf_text(x) for x in content)
+
+
+def description_text(fields: dict) -> str:
+    desc = fields.get("description")
+    text = adf_text(desc) if not isinstance(desc, str) else desc
+    text = re.sub(r"[ \t]+", " ", text or "")
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def parse_time(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    value = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", value)
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def labels_of(fields: dict) -> list[str]:
+    return [str(x) for x in (fields.get("labels") or [])]
+
+
+def components_of(fields: dict) -> list[str]:
+    return [str(x.get("name") or "") for x in (fields.get("components") or []) if isinstance(x, dict)]
+
+
+def story_points(fields: dict):
+    for key in ("customfield_10016", "customfield_10023"):
+        value = fields.get(key)
+        if isinstance(value, (int, float)):
+            return float(value)
+    return None
+
+
+def prefilter_reason(fields: dict) -> str | None:
+    issue_type = (fields.get("issuetype") or {}).get("name") or ""
+    if issue_type not in ALLOWED_TYPES:
+        return f"type:{issue_type or 'unknown'}"
+    for label in labels_of(fields):
+        if label in HARD_LABELS:
+            return HARD_LABELS[label]
+    return None
+
+
+def score_issue(issue: dict, scope: str, now: datetime) -> dict:
+    fields = issue.get("fields") or {}
+    summary = str(fields.get("summary") or "")
+    desc = description_text(fields)
+    labels = labels_of(fields)
+    comps = components_of(fields)
+    issue_type = (fields.get("issuetype") or {}).get("name") or ""
+    priority = (fields.get("priority") or {}).get("name") or ""
+    updated = parse_time(fields.get("updated"))
+    created = parse_time(fields.get("created"))
+    points = story_points(fields)
+    text = f"{summary}\n{desc}"
+
+    score = 0.0
+    signals: list[str] = []
+    risks: list[str] = []
+
+    score += {"Highest": 1.8, "High": 1.5, "Medium": 1.0, "Low": 0.5}.get(priority, 0.5)
+    if priority in ("High", "Highest"):
+        signals.append(f"{priority} priority")
+    if scope == "sprint":
+        score += 1.2
+        signals.append("current sprint")
+    if issue_type == "Bug":
+        score += 1.6
+        signals.append("Bug")
+    elif issue_type == "Task":
+        score += 0.5
+    elif issue_type == "Story":
+        score -= 0.7
+        risks.append("Story (often feature work)")
+
+    if updated:
+        age = (now - updated).total_seconds() / 86400.0
+        if age <= 14:
+            score += 0.8
+            signals.append("updated in last 14d")
+        elif age <= 45:
+            score += 0.4
+        elif age > 365:
+            score -= 1.2
+            risks.append("not touched in a year")
+    if created:
+        age = (now - created).total_seconds() / 86400.0
+        if age <= 45:
+            score += 0.4
+
+    if points is not None:
+        if points <= 2:
+            score += 1.2
+            signals.append(f"small estimate ({points:g} pts)")
+        elif points <= 3:
+            score += 0.7
+            signals.append(f"small estimate ({points:g} pts)")
+        elif points >= 8:
+            score -= 2.5
+            risks.append(f"large estimate ({points:g} pts)")
+        elif points >= 5:
+            score -= 1.2
+            risks.append(f"estimate {points:g} pts")
+
+    if "claude-auto" in labels:
+        score += 1.0
+        signals.append("labeled claude-auto")
+    if "claude-followup" in labels:
+        score += 0.6
+        signals.append("labeled claude-followup")
+
+    ui_hit = False
+    if UI_LABELS & set(labels):
+        ui_hit = True
+        score -= 6.0
+        risks.append("UI/frontend label")
+    if UI_COMPONENTS & set(comps):
+        ui_hit = True
+        score -= 5.0
+        risks.append("UI/frontend component")
+    if UI_SUMMARY_RE.search(summary):
+        ui_hit = True
+        score -= 3.0
+        risks.append("UI/browser term in summary")
+    desc_ui_hits = sorted({m.group(1).lower() for m in UI_DESC_RE.finditer(desc)})
+    if desc_ui_hits:
+        ui_hit = True
+        score -= min(3.5, 1.0 * len(desc_ui_hits))
+        risks.append("UI/browser terms: " + ", ".join(desc_ui_hits[:5]))
+    if not ui_hit:
+        score += 0.6
+        signals.append("no UI/browser terms")
+
+    for label in labels:
+        if label in CAUTION_LABELS:
+            score += CAUTION_LABELS[label]
+            risks.append(f"label {label}")
+
+    human_hits = sorted({m.group(1).lower() for m in HUMAN_RE.finditer(text)})
+    if human_hits:
+        score -= min(4.0, 1.2 * len(human_hits))
+        risks.append("mentions external/manual/deploy terms: " + ", ".join(human_hits[:5]))
+    else:
+        score += 0.5
+        signals.append("no obvious external/manual dependency")
+
+    if NEW_SCOPE_RE.search(summary):
+        score -= 2.5
+        risks.append("new-scope/design term in summary")
+    if NEW_SCOPE_RE.search(desc):
+        score -= 1.5
+        risks.append("new-scope/design term in description")
+    if NEW_SUMMARY_RE.search(summary):
+        score -= 1.5
+        risks.append("summary starts like new work")
+    if "migration" in text.lower() or "flyway" in text.lower():
+        score -= 1.5
+        risks.append("mentions migration")
+
+    fix_hits = sorted({m.group(0).lower() for m in FIX_RE.finditer(summary)})
+    if fix_hits:
+        score += 1.0
+        signals.append("bugfix/tweak wording: " + ", ".join(fix_hits[:4]))
+    test_hits = sorted({m.group(0).lower() for m in TEST_RE.finditer(text)})
+    if test_hits:
+        score += min(2.0, 0.6 * len(test_hits))
+        signals.append("test/repro wording: " + ", ".join(test_hits[:4]))
+    fix_plan = sorted({m.group(0).lower() for m in PROPOSED_FIX_RE.finditer(text)})
+    if fix_plan:
+        score += 1.5
+        signals.append("proposed/small fix wording: " + ", ".join(fix_plan[:3]))
+    files = sorted({m.group(0) for m in FILE_RE.finditer(desc)})
+    if files:
+        score += min(1.2, 0.4 * len(files))
+        signals.append("names concrete file(s)")
+
+    if len(desc) < 80:
+        score -= 1.5
+        risks.append("very short description")
+    elif len(desc) > 6000:
+        score -= 2.5
+        risks.append(f"long description ({len(desc)} chars)")
+    elif len(desc) > 3000:
+        score -= 1.2
+        risks.append(f"long description ({len(desc)} chars)")
+
+    return {
+        "key": issue.get("key"),
+        "score": round(score, 2),
+        "scope": scope,
+        "type": issue_type,
+        "priority": priority,
+        "status": (fields.get("status") or {}).get("name") or "",
+        "assignee": (fields.get("assignee") or {}).get("displayName") or "",
+        "labels": labels,
+        "components": comps,
+        "summary": summary,
+        "description": desc,
+        "updated": fields.get("updated") or "",
+        "created": fields.get("created") or "",
+        "points": points,
+        "signals": signals,
+        "risks": risks,
+    }
+
+
+def fetch(project: str, scope: str, days: int) -> tuple[list[dict], list[dict], list[str]]:
+    sprint_jql = (
+        f'project = {project} AND sprint in openSprints() AND status = "To-Do" '
+        "AND (assignee is EMPTY OR assignee = currentUser()) ORDER BY updated DESC"
+    )
+    window = f" AND updated >= -{days}d" if days > 0 else ""
+    backlog_jql = (
+        f'project = {project} AND sprint is EMPTY AND status = "To-Do" '
+        f"AND (assignee is EMPTY OR assignee = currentUser()){window} ORDER BY updated DESC"
+    )
+    raw: list[tuple[dict, str]] = []
+    notes: list[str] = []
+    if scope in ("both", "sprint"):
+        items = run_search(sprint_jql)
+        notes.append(f"current-sprint To-Do (unassigned/mine): {len(items)} fetched")
+        raw.extend((i, "sprint") for i in items)
+    if scope in ("both", "backlog"):
+        items = run_search(backlog_jql)
+        win = f"updated last {days}d" if days > 0 else "all dates"
+        notes.append(f"backlog To-Do (unassigned/mine, {win}): {len(items)} fetched")
+        raw.extend((i, "backlog") for i in items)
+    seen: set[str] = set()
+    unique: list[tuple[dict, str]] = []
+    for issue, where in raw:
+        key = str(issue.get("key") or "")
+        if key and key not in seen:
+            seen.add(key)
+            unique.append((issue, where))
+    return unique, notes
+
+
+def short_desc(desc: str, limit: int) -> str:
+    flat = re.sub(r"\s+", " ", desc).strip()
+    if limit > 0 and len(flat) > limit:
+        return flat[:limit].rstrip() + " …"
+    return flat
+
+
+def print_text(
+    project: str,
+    notes: list[str],
+    counts: Counter,
+    sections: list[tuple[str, list[dict], int]],
+    desc_limit: int,
+) -> None:
+    print(f"# Auto-ticket prefilter — {project}")
+    for note in notes:
+        print(f"- {note}")
+    if counts:
+        detail = ", ".join(f"{k}={v}" for k, v in counts.most_common())
+        print(f"- excluded by prefilter: {sum(counts.values())} ({detail})")
+    shown = ", ".join(f"{name} {len(items)}/{total}" for name, items, total in sections)
+    print(f"- passed prefilter and shown: {shown}")
+    print()
+    for section, candidates, _total in sections:
+        if not candidates:
+            continue
+        print(f"## {section}")
+        print()
+        for n, c in enumerate(candidates, 1):
+            meta = f"{c['type']} · {c['priority'] or 'no priority'}"
+            if c["assignee"]:
+                meta += f" · assigned to {c['assignee']}"
+            if c["labels"]:
+                meta += " · labels: " + ", ".join(c["labels"][:8])
+            if c["components"]:
+                meta += " · components: " + ", ".join(c["components"][:4])
+            print(f"{n}. {c['key']} — {c['summary']}")
+            print(f"   [{meta}] score={c['score']} updated={c['updated'][:10]}")
+            if c["signals"]:
+                print("   signals: " + "; ".join(c["signals"][:5]))
+            if c["risks"]:
+                print("   risks: " + "; ".join(c["risks"][:5]))
+            if c["description"]:
+                print("   desc: " + short_desc(c["description"], desc_limit) if desc_limit > 0 else "   desc: " + c["description"])
+            print()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--project", default="ECFX")
+    parser.add_argument("--scope", choices=["both", "sprint", "backlog"], default="both")
+    parser.add_argument(
+        "--days",
+        type=int,
+        default=90,
+        help="only backlog tickets updated in this many days; 0 means all dates (default 90)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=25,
+        help="maximum candidates to print; 0 prints all prefiltered candidates (default 25)",
+    )
+    parser.add_argument("--json", action="store_true", help="print JSON instead of text")
+    parser.add_argument("--desc-limit", type=int, default=1100, help="description excerpt length in text output; 0 = full")
+    args = parser.parse_args()
+
+    unique, notes = fetch(args.project, args.scope, args.days)
+    now = datetime.now(timezone.utc)
+    counts: Counter = Counter()
+    kept: dict[str, list[dict]] = {"sprint": [], "backlog": []}
+    for issue, scope in unique:
+        fields = issue.get("fields") or {}
+        reason = prefilter_reason(fields)
+        if reason:
+            counts[reason] += 1
+            continue
+        kept[scope].append(score_issue(issue, scope, now))
+
+    sections: list[tuple[str, list[dict], int]] = []
+    all_shown: list[dict] = []
+    for scope, name in (("sprint", "Current sprint"), ("backlog", "Backlog")):
+        items = sorted(kept[scope], key=lambda c: (c["score"], c["updated"]), reverse=True)
+        total = len(items)
+        shown = items if args.limit <= 0 else items[: args.limit]
+        sections.append((name, shown, total))
+        all_shown.extend(shown)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "project": args.project,
+                    "notes": notes,
+                    "excluded": dict(counts),
+                    "sections": {
+                        name: {"kept": total, "candidates": shown}
+                        for (name, shown, total) in sections
+                    },
+                    "candidates": all_shown,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print_text(args.project, notes, counts, sections, args.desc_limit)
+
+
+if __name__ == "__main__":
+    main()
