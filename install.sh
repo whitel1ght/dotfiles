@@ -836,6 +836,16 @@ if [ -f "$DOTFILES_DIR/bin/laptop-watch" ]; then
     create_symlink "$DOTFILES_DIR/bin/laptop-watch" "$HOME/.local/bin/laptop-watch"
 fi
 
+# auto-tickets runs find-auto-tickets on the M1 and ships the small vetted tickets as draft MRs unattended.
+if [ -f "$DOTFILES_DIR/bin/auto-tickets" ]; then
+    create_symlink "$DOTFILES_DIR/bin/auto-tickets" "$HOME/.local/bin/auto-tickets"
+fi
+
+# notify-telegram sends one message through the decisions Telegram bot, without polling.
+if [ -f "$DOTFILES_DIR/bin/notify-telegram" ]; then
+    create_symlink "$DOTFILES_DIR/bin/notify-telegram" "$HOME/.local/bin/notify-telegram"
+fi
+
 # mr-ship takes an MR out of draft, assigns me and requests the standing reviewers; driven by /ship-mr.
 if [ -f "$DOTFILES_DIR/bin/mr-ship" ]; then
     create_symlink "$DOTFILES_DIR/bin/mr-ship" "$HOME/.local/bin/mr-ship"

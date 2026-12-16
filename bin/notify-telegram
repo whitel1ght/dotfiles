@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Send one Telegram message through the decisions bot, without polling.
+#
+#   notify-telegram [--chat-id ID] [--dry-run] [--file FILE] [TEXT...]
+#
+# Text comes from --file, from the arguments, or from stdin. Chat id comes from
+# --chat-id, then $TELEGRAM_CHAT_ID, then the decisions Telegram state file
+# ($TELEGRAM_STATE_DIR, default ~/.local/state/run-day/decisions/telegram.json).
+# The bot token comes from $TELEGRAM_BOT_TOKEN or `secret DECISIONS_TELEGRAM_BOT`.
+# Send-only: never call getUpdates, so it can run beside the decisions bot.
+# Long text is cut to fit Telegram's 4096-character limit and says so.
+set -uo pipefail
+
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+chat="${TELEGRAM_CHAT_ID:-}"
+dry=0 file=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --chat-id) [ $# -ge 2 ] || usage; chat="$2"; shift 2 ;;
+    --dry-run) dry=1; shift ;;
+    --file) [ $# -ge 2 ] || usage; file="$2"; shift 2 ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --) shift; break ;;
+    -*) echo "notify-telegram: unknown option $1" >&2; usage ;;
+    *) break ;;
+  esac
+done
+
+if [ -n "$file" ]; then
+  [ -r "$file" ] || { echo "notify-telegram: cannot read $file" >&2; exit 1; }
+  text="$(cat "$file")"
+elif [ "$#" -gt 0 ]; then
+  text="$*"
+else
+  text="$(cat)"
+fi
+[ -n "$text" ] || { echo "notify-telegram: empty message" >&2; exit 2; }
+
+if [ -z "$chat" ]; then
+  state="${TELEGRAM_STATE_DIR:-${RUN_DAY_STATE_DIR:-$HOME/.local/state/run-day}/decisions}"
+  if [ -f "$state/telegram.json" ]; then
+    chat="$(jq -r '.chat_id // empty' "$state/telegram.json" 2>/dev/null || true)"
+  fi
+fi
+[ -n "$chat" ] || {
+  echo "notify-telegram: no chat id (pass --chat-id, set TELEGRAM_CHAT_ID, or pair decisions telegram)" >&2
+  exit 2
+}
+
+if [ "${#text}" -gt 4000 ]; then
+  if command -v python3 >/dev/null 2>&1; then
+    text="$(printf '%s' "$text" | python3 -c 'import sys; s=sys.stdin.read(); sys.stdout.write(s[:3900].rstrip() + "\n… (truncated)")')"
+  else
+    text="${text:0:3900}… (truncated)"
+  fi
+fi
+
+if [ "$dry" -eq 1 ]; then
+  printf 'notify-telegram: would send to %s:\n%s\n' "$chat" "$text"
+  exit 0
+fi
+
+token="${TELEGRAM_BOT_TOKEN:-}"
+if [ -z "$token" ]; then
+  token="$(secret DECISIONS_TELEGRAM_BOT 2>/dev/null || true)"
+fi
+[ -n "$token" ] || {
+  echo "notify-telegram: DECISIONS_TELEGRAM_BOT missing in ~/.secrets/secrets.env" >&2
+  exit 1
+}
+
+err="$(mktemp)"; trap 'rm -f "$err"' EXIT
+rc=0
+resp="$(printf '%s' "$text" | curl -sS --connect-timeout 10 --max-time 20 -X POST \
+  "https://api.telegram.org/bot${token}/sendMessage" \
+  --data-urlencode "chat_id=${chat}" \
+  --data-urlencode "disable_web_page_preview=true" \
+  --data-urlencode "text@-" \
+  -w $'\n%{http_code}' 2>"$err")" || rc=$?
+if [ "$rc" -ne 0 ]; then
+  msg="$(cat "$err" 2>/dev/null || true)"
+  msg="${msg//"$token"/<token>}"
+  echo "notify-telegram: curl failed${msg:+: $msg}" >&2
+  exit 1
+fi
+code="${resp##*$'\n'}"
+body="${resp%$'\n'*}"
+safe="${body//"$token"/<token>}"
+case "$code" in
+  2*) ;;
+  *) echo "notify-telegram: Telegram returned HTTP ${code:-?}: ${safe:0:300}" >&2; exit 1 ;;
+esac
+if jq -e '.ok == true' >/dev/null 2>&1 <<<"$body"; then
+  exit 0
+fi
+detail="$(jq -r '.description // empty' <<<"$body" 2>/dev/null || true)"
+detail="${detail//"$token"/<token>}"
+echo "notify-telegram: Telegram refused${detail:+: $detail}" >&2
+exit 1

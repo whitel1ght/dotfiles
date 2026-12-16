@@ -1,0 +1,787 @@
+#!/usr/bin/env bash
+# auto-tickets: find a short queue of automate-ready ECFX tickets on the M1 and ship them unattended as draft MRs.
+#
+# On this Mac:
+#   auto-tickets start [--limit N] [--days N] [--scope both|sprint|backlog] [--model provider/model] [--chat-id ID] [--discover-only]
+#       Copy this script to the review Mac (m1 on the LAN, else m1-away), pull
+#       dotfiles there, run find-auto-tickets once, then work each
+#       chosen ticket in order in a fresh pi process until a draft MR exists (or it
+#       is BLOCKED/times out). Defaults: 5 tickets, backlog updated in 90 days,
+#       opencode-go/deepseek-v4.1-flash, draft MRs, no questions, no merge.
+#       --discover-only stops after the read-only discovery and report (no ticket work).
+#   auto-tickets status
+#       Show the latest run's phase, current ticket and per-ticket results.
+#   auto-tickets stop
+#       Ask the running job to stop after the current ticket finishes or times out.
+#   auto-tickets report [RUNID]
+#       Fetch the run's Markdown report (latest by default), save it under
+#       ~/.local/state/auto-tickets/reports/, and print it.
+#   auto-tickets notify-test [TEXT]
+#       Send a test Telegram message through the decisions bot (dry run not included).
+#
+# On the M1 (called over SSH by the Mac half, or directly for recovery):
+#   auto-tickets start-remote  --limit N --days N --scope S --model M --chat-id ID [--discover-only]
+#   auto-tickets run RUNID
+#   auto-tickets status-remote [RUNID]
+#   auto-tickets stop-remote [RUNID]
+#   auto-tickets report-remote [RUNID]
+#
+# State lives in ~/.local/state/auto-tickets/runs/<RUNID>/ on the M1: config.json,
+# state.json, queue.json, report.md, logs/*.log. The final report is also written
+# to ~/wiki/work/auto-tickets/<RUNID>.md. The runner appends notification lines to
+# runs/<RUNID>/messages.jsonl; a local `auto-tickets watch-remote` on this Mac polls
+# them and sends them through the send-only notify-telegram helper with this Mac's
+# chat id, so M1 needs no Telegram token and a missing chat id never stops the work.
+set -uo pipefail
+
+if [ "${BASH_VERSINFO:-0}" -lt 4 ]; then
+  for b in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+    [ -x "$b" ] && exec "$b" "$0" "$@"
+  done
+fi
+
+self="$0"
+while [ -L "$self" ]; do
+  dir="$(dirname "$self")"; target="$(readlink "$self")"
+  case "$target" in /*) self="$target" ;; *) self="$dir/$target" ;; esac
+done
+SELF="$(cd "$(dirname "$self")" && pwd -P)/$(basename "$self")"
+SCRIPT_DIR="$(dirname "$SELF")"
+
+STATE="${AUTO_TICKETS_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/auto-tickets}"
+DOTFILES="${AUTO_TICKETS_DOTFILES:-$HOME/projects/dotfiles}"
+PROJECTS_DIR="${PROJECTS_DIR:-$HOME/projects}"
+WORKTREES_DIR="${AUTO_TICKETS_WORKTREES:-${WORKTREES_DIR:-$PROJECTS_DIR/worktrees}}"
+WIKI_DIR="${WIKI_DIR:-$HOME/wiki}"
+SKILL_ROOT="${AUTO_TICKETS_SKILLS_DIR:-$HOME/.pi/agent/skills}"
+NOTIFY_BIN="${AUTO_TICKETS_NOTIFY:-$SCRIPT_DIR/notify-telegram}"
+PI_BIN="${AUTO_TICKETS_PI_BIN:-}"
+REMOTE_PATH='.local/state/auto-tickets/auto-tickets.sh'
+SESSION=auto-tickets
+DEFAULT_MODEL="${AUTO_TICKETS_MODEL:-opencode-go/deepseek-v4.1-flash}"
+TICKET_TIMEOUT="${AUTO_TICKET_TIMEOUT:-3600}"
+DISCOVERY_TIMEOUT="${AUTO_DISCOVERY_TIMEOUT:-1800}"
+POLL="${AUTO_TICKETS_POLL:-5}"
+
+usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+die() { echo "auto-tickets: $*" >&2; exit 1; }
+log() { printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$*"; }
+host_now() { date -u +%FT%TZ; }
+pick_host() {
+  [ -n "${AUTO_TICKETS_HOST:-}" ] && { printf '%s\n' "$AUTO_TICKETS_HOST"; return; }
+  if nc -z -G 1 dmitrys-macbook-air-2.local 22 2>/dev/null; then echo m1; else echo m1-away; fi
+}
+ssh_run() { # host remote-command args...
+  local host="$1"; shift
+  local cmdline; printf -v cmdline '%q ' "$@"
+  ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" \
+    "export PATH=\"\$HOME/.local/bin:\$HOME/.pi/agent/bin:/opt/homebrew/bin:\$PATH\"; bash \"\$HOME/$REMOTE_PATH\" $cmdline" </dev/null
+}
+
+# ---------------------------------------------------------------- Mac side
+
+local_chat_id() {
+  local f="${RUN_DAY_STATE_DIR:-$HOME/.local/state/run-day}/decisions/telegram.json"
+  [ -f "$f" ] && jq -r '.chat_id // empty' "$f" 2>/dev/null || true
+}
+
+mac_start() {
+  local limit=5 days=90 scope=both model="$DEFAULT_MODEL" chat="" discover=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --limit) [ $# -ge 2 ] || usage; limit="$2"; shift 2 ;;
+      --days) [ $# -ge 2 ] || usage; days="$2"; shift 2 ;;
+      --scope) [ $# -ge 2 ] || usage; scope="$2"; shift 2 ;;
+      --model) [ $# -ge 2 ] || usage; model="$2"; shift 2 ;;
+      --chat-id) [ $# -ge 2 ] || usage; chat="$2"; shift 2 ;;
+      --discover-only) discover=1; shift ;;
+      -h|--help) usage ;;
+      *) echo "auto-tickets: unknown start option $1" >&2; exit 2 ;;
+    esac
+  done
+  bad() { echo "auto-tickets: $*" >&2; exit 2; }
+  [[ "$limit" =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le 50 ] \
+    || bad "--limit must be 1..50"
+  [[ "$days" =~ ^[0-9]+$ ]] || bad "--days must be a non-negative integer"
+  case "$scope" in both|sprint|backlog) ;; *) bad "--scope must be both, sprint or backlog" ;; esac
+  [[ "$model" =~ ^[A-Za-z0-9._/-]+/[A-Za-z0-9._:-]+$ ]] || bad "--model must look like provider/model-id"
+  [ -n "$chat" ] || chat="${AUTO_TICKETS_CHAT_ID:-$(local_chat_id)}"
+  [ -z "$chat" ] || [[ "$chat" =~ ^-?[0-9]+$ ]] || bad "--chat-id must be numeric"
+  [ -r "$SCRIPT_DIR/notify-telegram" ] || die "notify-telegram is missing beside auto-tickets"
+
+  local host
+  host="$(pick_host)"
+  ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" \
+    "mkdir -p \"\$HOME/${REMOTE_PATH%/*}\"" </dev/null \
+    || die "the M1 is not reachable over $host; retry with: auto-tickets start"
+  scp -q -o ConnectTimeout=10 -o BatchMode=yes "$SELF" "$host:$REMOTE_PATH.new" </dev/null \
+    && ssh -o ConnectTimeout=10 -o BatchMode=yes "$host" \
+      "mv \"\$HOME/$REMOTE_PATH.new\" \"\$HOME/$REMOTE_PATH\"" </dev/null \
+    || die "could not copy auto-tickets to the M1 over $host"
+  local extra=() out rc=0 runid
+  [ "$discover" -eq 0 ] || extra+=(--discover-only)
+  out="$(ssh_run "$host" start-remote --limit "$limit" --days "$days" --scope "$scope" --model "$model" --chat-id "$chat" "${extra[@]}")" || rc=$?
+  [ "$rc" -eq 0 ] || { printf '%s\n' "$out" >&2; exit "$rc"; }
+  printf '%s\n' "$out"
+  runid="$(printf '%s\n' "$out" | sed -n 's/^started run \([^ ]*\).*/\1/p' | head -1)"
+  if [ -n "$runid" ] && [ -n "$chat" ] && [ "${AUTO_TICKETS_NO_WATCH:-0}" != 1 ]; then
+    mkdir -p "$STATE/reports" 2>/dev/null || true
+    local wlog="$STATE/watch-$runid.log"
+    set -m
+    ( exec nohup "$SELF" watch-remote "$host" "$runid" "$chat" >>"$wlog" 2>&1 ) </dev/null &
+    local wpid=$!
+    set +m
+    echo "notification watcher: pid $wpid (log $wlog)"
+  elif [ -z "$chat" ]; then
+    echo "auto-tickets: no Telegram chat id found; notifications skipped (pass --chat-id or pair decisions telegram)" >&2
+  fi
+}
+
+watch_remote() { # host runid [chat]
+  local host="$1" rid="$2" chat="${3:-}"
+  local seen=0 final_seen=0 last_count=0 out rc status_line status total line_no line text
+  while :; do
+    rc=0
+    out="$(ssh_run "$host" events-remote "$rid")" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      status_line="$(printf '%s\n' "$out" | head -1)"
+      total="$(printf '%s\n' "$out" | awk 'NR>1 && length($0)>0 { n++ } END { print n+0 }')"
+      if [ "$total" -gt "$seen" ]; then
+        [ -n "$chat" ] || chat="$(local_chat_id)"
+        line_no=0
+        while IFS= read -r line; do
+          line_no=$((line_no + 1))
+          [ "$line_no" -gt "$seen" ] || continue
+          text="$(printf '%s' "$line" | jq -r '.text // empty' 2>/dev/null || true)"
+          if [ -n "$text" ] && [ -n "$chat" ]; then
+            if ! printf '%s\n' "$text" | "$NOTIFY_BIN" --chat-id "$chat" >>"$STATE/watch.log" 2>&1; then
+              echo "$(host_now) notify failed for: $text" >>"$STATE/watch.log"
+            fi
+          fi
+        done < <(printf '%s\n' "$out" | tail -n +2)
+        seen="$total"
+      fi
+      status="$(printf '%s' "$status_line" | awk '{ print $2 }')"
+      case "$status" in
+        done|failed|stopped)
+          if [ "$total" -eq "$last_count" ]; then final_seen=$((final_seen + 1)); else final_seen=0; fi
+          [ "$final_seen" -ge 2 ] && break
+          ;;
+        *) final_seen=0 ;;
+      esac
+      last_count="$total"
+    fi
+    sleep "${AUTO_TICKETS_WATCH_POLL:-15}" 2>/dev/null || sleep 1
+  done
+}
+
+mac_status() {
+  local host; host="$(pick_host)"
+  ssh_run "$host" status-remote "$@"
+}
+
+mac_stop() {
+  local host; host="$(pick_host)"
+  ssh_run "$host" stop-remote "$@"
+}
+
+mac_report() {
+  local host out rc=0
+  host="$(pick_host)"
+  out="$(ssh_run "$host" report-remote "${1:-}")" || rc=$?
+  [ "$rc" -eq 0 ] || exit "$rc"
+  printf '%s\n' "$out"
+  local runid; runid="$(printf '%s\n' "$out" | sed -n '1s/^# Auto-tickets run //p')"
+  if [ -n "$runid" ]; then
+    mkdir -p "$STATE/reports" 2>/dev/null || true
+    printf '%s\n' "$out" > "$STATE/reports/$runid.md" 2>/dev/null || true
+  fi
+}
+
+mac_notify_test() {
+  local msg="${1:-auto-tickets notify-test $(host_now)}"
+  "$SCRIPT_DIR/notify-telegram" --chat-id "$(local_chat_id)" "$msg"
+}
+
+# ---------------------------------------------------------------- state helpers (M1)
+
+rid=""
+RUN=""
+CHAT_ID=""
+MODEL=""
+LIMIT=5
+DAYS=90
+SCOPE=both
+ME_ACCOUNT=""
+
+state_set() { # jq-filter [jq args...]
+  local filter="$1"; shift
+  local tmp="$RUN/state.tmp.$$"
+  if jq "$@" "$filter" "$RUN/state.json" > "$tmp"; then
+    mv "$tmp" "$RUN/state.json"
+  else
+    rm -f "$tmp"
+    log "state update failed: $filter"
+    return 1
+  fi
+}
+
+write_report() {
+  local tmp="$RUN/report.tmp.$$"
+  {
+    printf '# Auto-tickets run %s\n\n' "$rid"
+    jq -r '
+      "Status: **\(.status)** · phase \(.phase) · started \(.started)\(if .finished != "" then " · finished \(.finished)" else "" end)\n" +
+      "Model: `\(.model)` · limit \(.limit) · scope \(.scope) · backlog days \(.days)\n" +
+      (if .error != "" then "Error: \(.error)\n" else "" end) +
+      (if (.warnings | length) > 0 then "\nWarnings:\n" + (.warnings | map("- " + .) | join("\n")) + "\n" else "" end)
+    ' "$RUN/state.json"
+    if jq -e '(.results | length) > 0' >/dev/null 2>&1 "$RUN/state.json"; then
+      printf '\n## Tickets\n\n| Ticket | Status | Result |\n|---|---|---|\n'
+      jq -r '.results[] | "| \(.key) | \(.status) | \((if .mr != "" then .mr else .reason end) | gsub("\\|"; "\\|") | gsub("\n"; " ")) |"' "$RUN/state.json"
+      printf '\n'
+    fi
+    if jq -e '(.queue | length) > 0' >/dev/null 2>&1 "$RUN/state.json"; then
+      printf '\n## Queue\n\n'
+      jq -r '.queue[] | "- **\(.key)** (\(.repo // "?")) — \(.summary // "") — \(.why // "")"' "$RUN/state.json"
+      printf '\n'
+    fi
+    if jq -e '.current != null' >/dev/null 2>&1 "$RUN/state.json"; then
+      printf '\n## Current\n\n'
+      jq -r '.current | "- **\(.key)** — \(.summary // "") (\(.repo // "?"))"' "$RUN/state.json"
+      printf '\n'
+    fi
+    printf '\nRun directory on M1: `~/.local/state/auto-tickets/runs/%s`\n' "$rid"
+  } > "$tmp" && mv "$tmp" "$RUN/report.md"
+  if [ -d "$WIKI_DIR" ]; then
+    mkdir -p "$WIKI_DIR/work/auto-tickets" 2>/dev/null || true
+    local wtmp="$WIKI_DIR/work/auto-tickets/.$rid.md.tmp.$$"
+    if cp "$RUN/report.md" "$wtmp" 2>/dev/null && mv "$wtmp" "$WIKI_DIR/work/auto-tickets/$rid.md" 2>/dev/null; then :; else rm -f "$wtmp" 2>/dev/null || true; fi
+  fi
+}
+
+notify() { # text -> queued in messages.jsonl for the Mac watcher to send
+  local text
+  text="$(printf '%s' "$1" | tr '\n' ' ')"
+  printf '{"time":"%s","text":%s}\n' "$(host_now)" "$(printf '%s' "$text" | jq -Rs .)" >> "$RUN/messages.jsonl"
+  printf '[%s] %s\n' "$(host_now)" "$text" >> "$RUN/notify.log"
+}
+
+fail_run() {
+  local msg="$1"
+  log "FAILED: $msg"
+  state_set '.status = "failed" | .phase = "failed" | .finished = $f | .error = $msg | .current = null' \
+    --arg f "$(host_now)" --arg msg "$msg" || true
+  write_report
+  notify "auto-tickets $rid FAILED: $msg"
+  exit 1
+}
+
+# ---------------------------------------------------------------- pi helpers (M1)
+
+pi_cmd() { if [ -n "$PI_BIN" ]; then printf '%s\n' "$PI_BIN"; else command -v pi; fi; }
+
+pi_auth_check() { # provider
+  "$(pi_cmd)" auth check --provider "$1" 2>/dev/null | tail -1
+}
+
+pi_list_models() { # provider
+  "$(pi_cmd)" --list-models "$1" 2>/dev/null
+}
+
+start_pi_bg() { # cwd log args...; sets PI_PID
+  local cwd="$1" out="$2"; shift 2
+  set -m
+  ( cd "$cwd" && exec "$(pi_cmd)" "$@" ) </dev/null >"$out" 2>&1 &
+  PI_PID=$!
+  set +m
+}
+
+wait_pi() { # pid seconds
+  local pid="$1" secs="$2" start now
+  start=$(date +%s)
+  while kill -0 "$pid" 2>/dev/null; do
+    now=$(date +%s)
+    if [ $((now - start)) -ge "$secs" ]; then
+      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+      sleep 2
+      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      return 124
+    fi
+    sleep "$POLL" 2>/dev/null || sleep 1
+  done
+  wait "$pid"
+}
+
+# ---------------------------------------------------------------- prompt templates (M1)
+
+write_discovery_template() {
+  cat > "$RUN/auto-tickets-discover.md" <<EOF
+---
+description: auto-tickets discovery for the M1 runner
+---
+Run the \`find-auto-tickets\` skill for project ECFX, read-only.
+
+Use scope \`$SCOPE\`, backlog days \`$DAYS\`, and pick at most $LIMIT Strong candidates.
+Run the skill's helper:
+
+\`\`\`bash
+python3 ~/.pi/agent/skills/find-auto-tickets/scripts/find_auto_tickets --scope $SCOPE --days $DAYS --limit 40
+\`\`\`
+
+Follow the skill: verify finalists with \`jira-issue\`, keep only small bugfixes or
+tweaks to existing behavior that need no browser/UI testing and are provable by unit,
+integration or API end-to-end tests. For every chosen ticket name exactly one local
+clone repo (a directory under ~/projects, usually \`ecfx-backend\`); leave a ticket out
+when you cannot identify one repo confidently.
+
+Do not modify Jira, Git or any file except the queue file below. Write it with the
+write tool (no shell redirection), exactly in this shape:
+
+\`$RUN/queue.json\`
+
+\`\`\`json
+{"tickets":[{"key":"ECFX-1234","summary":"short ticket summary","repo":"ecfx-backend","why":"one line on why it fits"}]}
+\`\`\`
+
+Use \`{"tickets":[]}\` when nothing qualifies. Write no other files. **You MUST create
+\`$RUN/queue.json\` before finishing; if it is not there, the run fails. Do not write only
+a chat answer.** End your reply with \`DISCOVERY DONE\`.
+EOF
+}
+
+write_unattended_prompt() {
+  cat > "$RUN/unattended.md" <<'EOF'
+<auto_tickets_unattended>
+This is an unattended auto-tickets job on the review Mac. Nobody is watching and no
+answer will arrive.
+- Never ask the user anything; never call ask_user, AskUserQuestion or any question tool;
+  never wait for approval. If you need a decision or the work is not safely doable,
+  stop and print `AUTO-TICKET BLOCKED: <one-line reason>`.
+- Work only in the current worktree; never edit a main clone or another worktree.
+- Never merge, never push to main/master, never run destructive git commands, never
+  read or print ~/.secrets, never use a browser, Chrome, Playwright or manual UI QA.
+- End your final reply with exactly one line:
+  `AUTO-TICKET DONE: <MR URL>` or `AUTO-TICKET BLOCKED: <one-line reason>`.
+</auto_tickets_unattended>
+EOF
+}
+
+write_ticket_template() {
+  cat > "$RUN/auto-tickets-ship.md" <<'EOF'
+---
+description: auto-tickets ship one ticket unattended
+---
+Arguments: $ARGUMENTS (ticket key, repo, branch).
+
+You are shipping one pre-vetted small Jira ticket unattended. The current directory is
+its own worktree, already checked out on the branch named in the arguments from the
+repo's default branch. Work only here; never switch to a main clone and do not create
+another branch or worktree.
+
+Follow the `handle-ticket` skill (~/.pi/agent/skills/handle-ticket/SKILL.md), with these
+overrides, which win where they conflict:
+
+1. Skip the approach gate and all questions. Treat the approach as pre-approved only if
+   it stays a small local fix or tweak to existing behavior, in this one repo, with no
+   browser/UI work, and provable by unit, integration or API end-to-end tests. If you
+   cannot confirm that, or find a product/scope decision, stop immediately with
+   `AUTO-TICKET BLOCKED: <one-line reason>` before editing code.
+2. Skip Phase 3 branch creation: the worktree and branch already exist. Stay in the
+   current directory.
+3. Do not switch to `/fix-jira-bug` and do not require an EML reproducer; use this flow.
+4. Browser QA is forbidden: if the change needs frontend, template, Jinja, Vue, CSS, UI
+   or browser verification, stop with `AUTO-TICKET BLOCKED: ...` before editing.
+5. Run the real covering tests/checks and report actual results; never claim a check you
+   did not run. If the environment is missing Java 25, Docker or credentials needed by a
+   check, stop with `AUTO-TICKET BLOCKED: <reason>` rather than guessing.
+6. Follow through implementation, tests, draft MR creation, the internal (not posted)
+   review, fixes and pushes. You may record the local review file for `/mr-ship
+   --reviewed`, but DO NOT run `mr-ship` itself, do not undraft, do not request
+   reviewers, and do not merge. Leave the MR as a draft.
+7. End with exactly `AUTO-TICKET DONE: <draft MR URL>` on success, or
+   `AUTO-TICKET BLOCKED: <one-line reason>` on any blocker.
+EOF
+}
+
+# ---------------------------------------------------------------- ticket work (M1)
+
+claim_ticket() { # key; prints "skip: reason" or "failed: reason" on failure
+  local key="$1" issue status assignee new
+  if ! issue="$(jira-api GET "issue/$key?fields=status,assignee,summary" 2>/dev/null)" \
+    || ! jq -e '.fields' >/dev/null 2>&1 <<<"$issue"; then
+    echo "failed: Jira could not read $key"
+    return 1
+  fi
+  status="$(jq -r '.fields.status.name // ""' <<<"$issue")"
+  if [ "$status" != "To-Do" ]; then
+    echo "skip: status changed to ${status:-unknown}"
+    return 1
+  fi
+  assignee="$(jq -r '.fields.assignee.accountId // ""' <<<"$issue")"
+  if [ -n "$assignee" ] && [ "$assignee" != "$ME_ACCOUNT" ]; then
+    echo "skip: assigned to $(jq -r '.fields.assignee.displayName // "someone else"' <<<"$issue")"
+    return 1
+  fi
+  if [ -z "$assignee" ]; then
+    if ! jira-api PUT "issue/$key/assignee" "$(jq -nc --arg a "$ME_ACCOUNT" '{accountId:$a}')" >/dev/null 2>&1; then
+      echo "failed: could not assign $key to me"
+      return 1
+    fi
+    new="$(jira-api GET "issue/$key?fields=assignee" 2>/dev/null | jq -r '.fields.assignee.accountId // ""' 2>/dev/null || true)"
+    if [ "$new" != "$ME_ACCOUNT" ]; then
+      echo "failed: assignment of $key did not stick"
+      return 1
+    fi
+  fi
+  if ! ticket-move "$key" "In Progress" --by auto-tickets >/dev/null 2>&1; then
+    echo "failed: could not move $key to In Progress"
+    return 1
+  fi
+  new="$(jira-api GET "issue/$key?fields=status" 2>/dev/null | jq -r '.fields.status.name // ""' 2>/dev/null || true)"
+  if [ "$new" != "In Progress" ]; then
+    echo "failed: $key is ${new:-unknown}, not In Progress after ticket-move"
+    return 1
+  fi
+  return 0
+}
+
+record_result() { # key summary repo branch worktree status reason mr started finished
+  state_set '.results += [{key:$key, summary:$summary, repo:$repo, branch:$branch, worktree:$worktree, status:$status, reason:$reason, mr:$mr, started:$started, finished:$finished}] | .current = null' \
+    --arg key "$1" --arg summary "$2" --arg repo "$3" --arg branch "$4" --arg worktree "$5" \
+    --arg status "$6" --arg reason "$7" --arg mr "$8" --arg started "$9" --arg finished "${10}"
+  write_report
+  case "$6" in
+    done) notify "$1: DONE — $8" ;;
+    blocked) notify "$1: BLOCKED — $7" ;;
+    failed) notify "$1: FAILED — $7" ;;
+    skipped) notify "$1: SKIPPED — $7" ;;
+  esac
+}
+
+process_ticket() { # key
+  local key="$1"
+  local summary repo why started
+  summary="$(jq -r --arg k "$key" '.queue[] | select(.key == $k) | .summary' "$RUN/state.json")"
+  repo="$(jq -r --arg k "$key" '.queue[] | select(.key == $k) | .repo' "$RUN/state.json")"
+  why="$(jq -r --arg k "$key" '.queue[] | select(.key == $k) | .why' "$RUN/state.json")"
+  started="$(host_now)"
+  state_set '.current = {key:$k, summary:$s, repo:$r} | .phase = "ticket"' --arg k "$key" --arg s "$summary" --arg r "$repo" || true
+  write_report
+  log "ticket $key ($repo): $summary"
+
+  if [ -z "$repo" ] || [[ ! "$repo" =~ ^[A-Za-z0-9._-]+$ ]] || [ ! -d "$PROJECTS_DIR/$repo/.git" ]; then
+    record_result "$key" "$summary" "$repo" "" "" skipped "unknown or missing local repo: ${repo:-none}" "" "$started" "$(host_now)"
+    return
+  fi
+  local existing
+  for existing in "$WORKTREES_DIR"/*/"$key"; do
+    if [ -e "$existing" ]; then
+      record_result "$key" "$summary" "$repo" "" "$existing" skipped "worktree already exists: $existing" "" "$started" "$(host_now)"
+      return
+    fi
+  done
+
+  local mrs count
+  if ! mrs="$(glab api "merge_requests?scope=created_by_me&state=opened&per_page=100" 2>/dev/null | jq -s 'add // []' 2>/dev/null)"; then
+    record_result "$key" "$summary" "$repo" "" "" failed "could not read open MRs from GitLab" "" "$started" "$(host_now)"
+    return
+  fi
+  count="$(jq -r --arg k "$key" '[.[] | select((((.title // "") + " " + (.source_branch // "")) | test($k; "i")))] | length' <<<"$mrs" 2>/dev/null || echo 0)"
+  if [ "${count:-0}" -gt 0 ]; then
+    record_result "$key" "$summary" "$repo" "" "" skipped "an open MR already mentions $key" "" "$started" "$(host_now)"
+    return
+  fi
+
+  local claim crc=0
+  claim="$(claim_ticket "$key")" || crc=$?
+  if [ "$crc" -ne 0 ]; then
+    case "$claim" in
+      skip:*) record_result "$key" "$summary" "$repo" "" "" skipped "${claim#skip: }" "" "$started" "$(host_now)" ;;
+      *) record_result "$key" "$summary" "$repo" "" "" failed "${claim#failed: }" "" "$started" "$(host_now)" ;;
+    esac
+    return
+  fi
+
+  local slug branch worktree werr="$RUN/logs/$key.wt.err"
+  slug="$(printf '%s' "$summary" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-*//; s/-*$//' | cut -d- -f1-5)"
+  branch="dmitry/${key}${slug:+_$slug}"
+  if ! worktree="$(wt add "$repo" "$key" "$branch" 2>"$werr")"; then
+    record_result "$key" "$summary" "$repo" "$branch" "" failed "wt add failed: $(tail -1 "$werr" 2>/dev/null || true)" "" "$started" "$(host_now)"
+    return
+  fi
+  worktree="$(printf '%s\n' "$worktree" | tail -1 | tr -d '\r')"
+  if [ -z "$worktree" ] || [ ! -d "$worktree" ]; then
+    record_result "$key" "$summary" "$repo" "$branch" "${worktree:-}" failed "wt add printed no worktree path" "" "$started" "$(host_now)"
+    return
+  fi
+  log "ticket $key: worktree $worktree branch $branch"
+
+  local logfile="$RUN/logs/$key.log" pid rc=0 marker="" status="" reason="" mr=""
+  start_pi_bg "$worktree" "$logfile" -p --no-mcp --no-session --model "$MODEL" --models "$MODEL" \
+    --append-system-prompt "$RUN/unattended.md" --skill "$HOME/.pi/agent/skills-team" \
+    --prompt-template "$RUN/auto-tickets-ship.md" "/auto-tickets-ship $key $repo $branch"
+  pid="$PI_PID"
+  wait_pi "$pid" "$TICKET_TIMEOUT" || rc=$?
+  marker="$(grep -a -oE 'AUTO-TICKET (DONE|BLOCKED):[^[:cntrl:]]*' "$logfile" 2>/dev/null | tail -1 || true)"
+  if [ "$rc" -eq 124 ]; then
+    status=failed; reason="timed out after ${TICKET_TIMEOUT}s"
+  elif [[ "$marker" == AUTO-TICKET\ DONE:* ]]; then
+    mr="$(grep -oE 'https://gitlab\.com/[A-Za-z0-9._/-]+/-/merge_requests/[0-9]+' <<<"$marker" | head -1 || true)"
+    if [ -n "$mr" ]; then status=done; reason=""; else
+      status=failed; reason="DONE marker named no MR URL: ${marker#*: }"
+    fi
+  elif [[ "$marker" == AUTO-TICKET\ BLOCKED:* ]]; then
+    status=blocked; reason="$(printf '%s' "${marker#*:}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+  else
+    status=failed; reason="pi exited $rc without an AUTO-TICKET result marker"
+  fi
+  record_result "$key" "$summary" "$repo" "$branch" "$worktree" "$status" "$reason" "$mr" "$started" "$(host_now)"
+}
+
+# ---------------------------------------------------------------- M1 commands
+
+remote_start() {
+  local limit=5 days=90 scope=both model="$DEFAULT_MODEL" chat="" discover=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --limit) limit="${2:-}"; shift 2 ;;
+      --days) days="${2:-}"; shift 2 ;;
+      --scope) scope="${2:-}"; shift 2 ;;
+      --model) model="${2:-}"; shift 2 ;;
+      --chat-id) chat="${2:-}"; shift 2 ;;
+      --discover-only) discover=1; shift ;;
+      *) echo "auto-tickets: unknown start-remote option $1" >&2; exit 2 ;;
+    esac
+  done
+  [[ "$limit" =~ ^[0-9]+$ ]] && [ "$limit" -ge 1 ] && [ "$limit" -le 50 ] || { echo "auto-tickets: bad --limit" >&2; exit 2; }
+  [[ "$days" =~ ^[0-9]+$ ]] || { echo "auto-tickets: bad --days" >&2; exit 2; }
+  case "$scope" in both|sprint|backlog) ;; *) echo "auto-tickets: bad --scope" >&2; exit 2 ;; esac
+  [[ "$model" =~ ^[A-Za-z0-9._/-]+/[A-Za-z0-9._:-]+$ ]] || { echo "auto-tickets: bad --model" >&2; exit 2; }
+  [ -z "$chat" ] || [[ "$chat" =~ ^-?[0-9]+$ ]] || { echo "auto-tickets: bad --chat-id" >&2; exit 2; }
+  mkdir -p "$STATE/runs" || die "could not create $STATE/runs"
+  if tmux has-session -t "$SESSION" 2>/dev/null; then
+    local prev; prev="$(cat "$STATE/latest" 2>/dev/null || true)"
+    echo "auto-tickets is already running${prev:+ (run $prev)}; check: auto-tickets status"
+    return 0
+  fi
+  local base n=1 runid
+  base="$(date -u +%Y%m%dT%H%M%SZ)"; runid="$base"
+  while [ -e "$STATE/runs/$runid" ]; do n=$((n + 1)); runid="${base}-$n"; done
+  local rdir="$STATE/runs/$runid"
+  mkdir -p "$rdir/logs" || die "could not create $rdir"
+  jq -n --arg runid "$runid" --argjson limit "$limit" --argjson days "$days" --arg scope "$scope" --arg model "$model" --arg chat "$chat" --argjson discover "$discover" \
+    '{runid:$runid, limit:$limit, days:$days, scope:$scope, model:$model, chat_id:$chat, discover_only:($discover == 1)}' > "$rdir/config.json" || die "could not write config"
+  jq -n --arg runid "$runid" --arg started "$(host_now)" --argjson limit "$limit" --argjson days "$days" --arg scope "$scope" --arg model "$model" --arg chat "$chat" --argjson discover "$discover" \
+    '{runid:$runid, status:"starting", phase:"start", started:$started, finished:"", model:$model, scope:$scope, limit:$limit, days:$days, chat_id:$chat, discover_only:($discover == 1), error:"", warnings:[], queue:[], results:[], current:null}' \
+    > "$rdir/state.json" || die "could not write state"
+  printf '%s\n' "$runid" > "$STATE/latest"
+  local cmd
+  printf -v cmd 'bash %q run %q >> %q 2>&1' "$SELF" "$runid" "$rdir/run.log"
+  tmux new-session -d -s "$SESSION" -n runner -c "$HOME" "$cmd" \
+    || die "could not start tmux session $SESSION"
+  echo "started run $runid (tmux session $SESSION, log $rdir/run.log)"
+}
+
+current_runid() {
+  local id="${1:-}"
+  [ -n "$id" ] || id="$(cat "$STATE/latest" 2>/dev/null || true)"
+  [ -n "$id" ] || return 1
+  case "$id" in *[!A-Za-z0-9._-]*) return 1 ;; esac
+  [ -d "$STATE/runs/$id" ] || return 1
+  printf '%s\n' "$id"
+}
+
+remote_status() {
+  local id; id="$(current_runid "${1:-}")" || { echo "auto-tickets: no run yet"; return 0; }
+  local diff="$STATE/runs/$id/state.json"
+  jq -r '
+    "run: \(.runid)  status: \(.status)  phase: \(.phase)\n" +
+    "started: \(.started)  finished: \(if .finished != "" then .finished else "(running/not finished)" end)\n" +
+    "model: \(.model)  limit: \(.limit)  scope: \(.scope)  backlog days: \(.days)\n" +
+    "queue: \(.queue | length)  results: \(.results | length)" +
+    (if .error != "" then "  error: \(.error)" else "" end) + "\n" +
+    (if (.warnings | length) > 0 then "warnings:\n" + (.warnings | map("- " + .) | join("\n")) + "\n" else "" end) +
+    (if .current != null then "current: \(.current.key) — \(.current.summary // "") (\(.current.repo // "?"))\n" else "" end) +
+    (if (.results | length) > 0 then "tickets:\n" + (.results | map("- \(.key): \(.status)\(if .mr != "" then " " + .mr else "" end)\(if .reason != "" then " — " + .reason else "" end)") | join("\n"))
+     else "tickets: none yet" end)
+  ' "$diff"
+}
+
+remote_stop() {
+  local id; id="$(current_runid "${1:-}")" || die "no run to stop"
+  touch "$STATE/runs/$id/stop-request"
+  echo "stop requested for $id (the current ticket finishes or times out, then the runner stops)"
+}
+
+remote_report() {
+  local id; id="$(current_runid "${1:-}")" || die "no report yet"
+  local f="$STATE/runs/$id/report.md"
+  [ -f "$f" ] || die "no report yet for $id"
+  cat "$f"
+}
+
+remote_events() {
+  local id; id="$(current_runid "${1:-}")" || { echo "auto-tickets: no run yet" >&2; return 1; }
+  local f="$STATE/runs/$id/state.json"
+  printf '#STATE %s\n' "$(jq -r '[.status, .phase, (.finished // "")] | @tsv' "$f")"
+  [ ! -f "$STATE/runs/$id/messages.jsonl" ] || cat "$STATE/runs/$id/messages.jsonl"
+}
+
+remote_run() {
+  local runid="${1:-}"
+  [ -n "$runid" ] && [ -d "$STATE/runs/$runid" ] || die "usage: auto-tickets run RUNID"
+  rid="$runid"; RUN="$STATE/runs/$rid"
+  local cfg="$RUN/config.json"
+  [ -f "$cfg" ] || die "missing $cfg"
+  MODEL="$(jq -r '.model' "$cfg")"; LIMIT="$(jq -r '.limit' "$cfg")"; DAYS="$(jq -r '.days' "$cfg")"
+  SCOPE="$(jq -r '.scope' "$cfg")"; CHAT_ID="$(jq -r '.chat_id // ""' "$cfg")"
+  local discover_only; discover_only="$(jq -r '.discover_only // false' "$cfg")"
+
+  echo "[$(host_now)] auto-tickets run $rid starting (limit=$LIMIT, scope=$SCOPE, days=$DAYS, model=$MODEL)"
+  state_set '.status = "running" | .phase = "preflight"' || true
+
+  # Pull dotfiles + refresh pi links/skills; failures are reported but checked below.
+  if [ -d "$DOTFILES/.git" ] && [ "${AUTO_TICKETS_NO_PULL:-0}" != 1 ]; then
+    if ! git -C "$DOTFILES" pull -q --ff-only origin main >>"$RUN/preflight.log" 2>&1; then
+      log "warning: dotfiles pull failed; using the checkout already there"
+    fi
+  fi
+  if [ "${AUTO_TICKETS_NO_PLINK:-0}" != 1 ] && command -v plink >/dev/null 2>&1; then
+    plink </dev/null >>"$RUN/preflight.log" 2>&1 || log "warning: plink failed; continuing with existing pi links"
+  fi
+  if [ "${AUTO_TICKETS_NO_REPOS_SYNC:-0}" != 1 ] && command -v repos-sync >/dev/null 2>&1; then
+    repos-sync </dev/null >>"$RUN/preflight.log" 2>&1 || log "warning: repos-sync failed; using existing clones"
+  fi
+
+  local f
+  for f in "$SKILL_ROOT/find-auto-tickets/SKILL.md" "$SKILL_ROOT/handle-ticket/SKILL.md"; do
+    [ -f "$f" ] || fail_run "missing skill $f (pull dotfiles and run plink first)"
+  done
+
+  if [ -z "$PI_BIN" ]; then
+    local node_bin=""
+    node_bin="$(zsh -ic 'command -v node' </dev/null 2>/dev/null | tail -1 || true)"
+    if [ -n "$node_bin" ] && [ -x "$node_bin" ]; then
+      PATH="$(dirname "$node_bin"):$PATH"
+      export PATH
+    fi
+    command -v pi >/dev/null 2>&1 || fail_run "pi is not on PATH (node not found either)"
+    command -v node >/dev/null 2>&1 || fail_run "node is not on PATH; pi needs it"
+  fi
+
+  local prov mid auth models
+  prov="${MODEL%%/*}"; mid="${MODEL#*/}"
+  auth="$(pi_auth_check "$prov")"
+  [ "$auth" = ready ] || fail_run "$prov has no working sign-in (pi auth check returned: ${auth:-nothing})"
+  models="$(pi_list_models "$prov")"
+  if ! printf '%s\n' "$models" | grep -qE "^${prov}[[:space:]]+${mid}([[:space:]]|$)"; then
+    fail_run "pi does not list model $MODEL for provider $prov"
+  fi
+  glab api user >/dev/null 2>&1 || fail_run "glab cannot reach GitLab (glab auth status)"
+  ME_ACCOUNT="$(jira-api GET myself 2>/dev/null | jq -r '.accountId // empty' 2>/dev/null || true)"
+  [ -n "$ME_ACCOUNT" ] || fail_run "Jira auth failed (JIRA_USER/JIRA_TOKEN in ~/.secrets/secrets.env)"
+  command -v wt >/dev/null 2>&1 || fail_run "wt is not on PATH"
+  command -v jira-api >/dev/null 2>&1 || fail_run "jira-api is not on PATH"
+  command -v ticket-move >/dev/null 2>&1 || fail_run "ticket-move is not on PATH"
+  if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+    state_set '.warnings += ["Docker is not available on this Mac; tickets whose checks need Testcontainers/Docker will fail or be blocked."]' || true
+    log "warning: Docker is not available; tickets needing it will be blocked"
+  fi
+
+  write_discovery_template
+  write_unattended_prompt
+  write_ticket_template
+  state_set '.phase = "discovery"' || true
+  write_report
+  log "running find-auto-tickets discovery"
+
+  local dlog="$RUN/discovery.log" pid rc=0
+  start_pi_bg "$HOME" "$dlog" -p --no-mcp --no-session --model "$MODEL" --models "$MODEL" \
+    --prompt-template "$RUN/auto-tickets-discover.md" "/auto-tickets-discover"
+  pid="$PI_PID"
+  wait_pi "$pid" "$DISCOVERY_TIMEOUT" || rc=$?
+  [ "$rc" -ne 124 ] || fail_run "discovery timed out after ${DISCOVERY_TIMEOUT}s"
+  [ "$rc" -eq 0 ] || fail_run "discovery pi exited $rc (see $dlog)"
+  [ -s "$RUN/queue.json" ] || fail_run "discovery wrote no queue.json (see $dlog)"
+  jq -e '.tickets | type == "array"' "$RUN/queue.json" >/dev/null 2>&1 \
+    || fail_run "discovery queue.json is not {\"tickets\":[...]}"
+
+  jq --argjson limit "$LIMIT" '
+    [.tickets[]? | select(type == "object")
+     | .key = ((.key // "") | tostring | ascii_upcase)
+     | select(.key | test("^[A-Z][A-Z0-9]*-[0-9]+$"))
+     | {key, summary: ("\(.summary // "")"), repo: ("\(.repo // "")"), why: ("\(.why // "")")}]
+    | unique_by(.key) | .[:$limit]
+  ' "$RUN/queue.json" > "$RUN/queue.norm.json" || fail_run "could not normalize queue.json"
+  mv "$RUN/queue.norm.json" "$RUN/queue.json"
+  state_set '.queue = $q' --argjson q "$(cat "$RUN/queue.json")" || fail_run "could not save queue"
+
+  local count; count="$(jq '.queue | length' "$RUN/state.json")"
+  if [ "$count" -eq 0 ]; then
+    state_set '.status = "done" | .phase = "done" | .finished = $f' --arg f "$(host_now)" || true
+    write_report
+    notify "auto-tickets $rid: no suitable tickets found. Report: ~/wiki/work/auto-tickets/$rid.md"
+    echo "done: no suitable tickets"
+    return 0
+  fi
+  write_report
+  if [ "$discover_only" = true ]; then
+    state_set '.status = "done" | .phase = "done" | .finished = $f' --arg f "$(host_now)" || true
+    write_report
+    notify "auto-tickets $rid: found $count ticket(s): $(jq -r '[.queue[].key] | join(", ")' "$RUN/state.json"). Discover-only; no tickets worked."
+    echo "discover-only run $rid: $count ticket(s)"
+    return 0
+  fi
+  notify "auto-tickets $rid: found $count ticket(s): $(jq -r '[.queue[].key] | join(", ")' "$RUN/state.json"). Starting."
+
+  state_set '.phase = "tickets"' || true
+  local key
+  while IFS= read -r key; do
+    [ -n "$key" ] || continue
+    if [ -f "$RUN/stop-request" ]; then
+      log "stop requested; skipping remaining tickets"
+      state_set '.status = "stopped"' || true
+      break
+    fi
+    process_ticket "$key"
+  done < <(jq -r '.queue[].key' "$RUN/state.json")
+
+  local st; st="$(jq -r '.status' "$RUN/state.json")"
+  if [ "$st" = "stopped" ]; then
+    state_set '.phase = "done" | .finished = $f' --arg f "$(host_now)" || true
+  else
+    st=done
+    state_set '.status = "done" | .phase = "done" | .finished = $f' --arg f "$(host_now)" || true
+  fi
+  write_report
+  local done_n blocked_n failed_n skipped_n
+  done_n="$(jq '[.results[] | select(.status == "done")] | length' "$RUN/state.json")"
+  blocked_n="$(jq '[.results[] | select(.status == "blocked")] | length' "$RUN/state.json")"
+  failed_n="$(jq '[.results[] | select(.status == "failed")] | length' "$RUN/state.json")"
+  skipped_n="$(jq '[.results[] | select(.status == "skipped")] | length' "$RUN/state.json")"
+  notify "auto-tickets $rid finished ($st): $done_n done, $blocked_n blocked, $failed_n failed, $skipped_n skipped. Report: ~/wiki/work/auto-tickets/$rid.md"
+  echo "finished run $rid: $done_n done, $blocked_n blocked, $failed_n failed, $skipped_n skipped"
+}
+
+# ---------------------------------------------------------------- dispatch
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  start) mac_start "$@" ;;
+  status) mac_status "$@" ;;
+  stop) mac_stop "$@" ;;
+  report|reports) mac_report "$@" ;;
+  notify-test) mac_notify_test "$@" ;;
+  watch-remote) watch_remote "$@" ;;
+  start-remote) remote_start "$@" ;;
+  run) remote_run "$@" ;;
+  status-remote) remote_status "$@" ;;
+  stop-remote) remote_stop "$@" ;;
+  report-remote) remote_report "$@" ;;
+  events-remote) remote_events "$@" ;;
+  -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' ; exit 0 ;;
+  *) usage ;;
+esac
