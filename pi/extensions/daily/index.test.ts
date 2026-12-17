@@ -11,6 +11,7 @@ import daily, {
   newlyNeedsYou,
   runStateSection,
   systemMapSection,
+  thinkingForWake,
 } from "./index.ts";
 
 const DAY = "2026-01-01";
@@ -465,6 +466,7 @@ function fakePi() {
   const sent: { content: string; triggerTurn?: boolean }[] = [];
   const commands: Record<string, { handler: (args: string, ctx: unknown) => Promise<void> }> = {};
   const userMessages: { content: string; expand?: boolean }[] = [];
+  const thinkingChanges: string[] = [];
   let thinking = "high";
   const pi = {
     on: (e: string, cb: (event: unknown, ctx: unknown) => unknown) => {
@@ -477,12 +479,25 @@ function fakePi() {
     sendMessage: (m: { content: string }, o?: { triggerTurn?: boolean }) => void sent.push({ content: m.content, triggerTurn: o?.triggerTurn }),
     sendUserMessage: (content: string, o?: { expandPromptTemplates?: boolean }) => void userMessages.push({ content, expand: o?.expandPromptTemplates }),
     getThinkingLevel: () => thinking,
-    setThinkingLevel: (level: string) => void (thinking = level),
+    setThinkingLevel: (level: string) => {
+      thinking = level;
+      thinkingChanges.push(level);
+    },
   };
   daily(pi as never);
   handlers.session_start?.({}, ctxFor("sess-1"));
   const run = async (action: string) => (await tools.run_day_watch.execute("t", { action })).content[0].text;
-  return { tools, handlers, sent, run, commands, userMessages, thinking: () => thinking };
+  return {
+    tools,
+    handlers,
+    sent,
+    run,
+    commands,
+    userMessages,
+    thinking: () => thinking,
+    thinkingChanges,
+    setLevel: (level: string) => void (thinking = level),
+  };
 }
 
 const ctxFor = (session: string) => ({ sessionManager: { getSessionId: () => session }, ui: { notify: () => {} } });
@@ -542,14 +557,45 @@ test("run_day_watch start records the playbook the day runs with", async () => {
   cleanup(root);
 });
 
-test("thinking_level reads and sets the session thinking level", async () => {
+test("wake thinking: timer wakes run low, new information runs high", () => {
+  for (const text of [
+    "[daily-wake] woke after 15 min: run the Wake check of /run-day (section 10).",
+    "[daily-plan] 2 new plan lines: run Keep busy of /run-day (section 11).",
+    "[daily-slack] check 1/20: run /slack-check.",
+    "[daily-idle] no agent running: run Keep busy of /run-day (section 11).",
+  ]) {
+    assert.equal(thinkingForWake(text), "low", text);
+  }
+  for (const text of [
+    "inbox: 2 new",
+    "[daily-event] review | backend!870 | ECFX-1002 | nit | u",
+    "[daily-event] comment | backend!870 | ECFX-1002 | a\n[daily-event] merged | backend!870 | ECFX-1002 | b",
+    "unexpected wake",
+  ]) {
+    assert.equal(thinkingForWake(text), "high", text);
+  }
+});
+
+test("thinking switches on user input only in a watched day, and on a typed /run-day", async () => {
   const { root } = sandbox();
-  const { tools, thinking } = fakePi();
-  const call = (params: unknown) => tools.thinking_level.execute("t", params);
-  assert.equal((await call({})).content[0].text, "thinking: high");
-  assert.equal((await call({ level: "low" })).content[0].text, "thinking: low");
-  assert.equal(thinking(), "low");
-  assert.equal((await call({})).content[0].text, "thinking: low");
+  fakeDotfiles(root);
+  const { run, handlers, thinking, thinkingChanges, setLevel } = fakePi();
+  setLevel("low");
+  handlers.input({ source: "user", text: "hello" });
+  assert.equal(thinking(), "low", "outside a run the user's level is left alone");
+  handlers.input({ source: "user", text: "/run-day" });
+  assert.equal(thinking(), "high", "a typed /run-day starts at high");
+  thinkingChanges.length = 0;
+  setLevel("low");
+  await run("start");
+  assert.equal(thinking(), "high", "starting the watcher starts the day at high");
+  setLevel("low");
+  thinkingChanges.length = 0;
+  handlers.input({ source: "user", text: "hello" });
+  assert.equal(thinking(), "high", "user input while watching runs at high");
+  assert.deepEqual(thinkingChanges, ["high"]);
+  await run("stop");
+  delete process.env.DOTFILES_DIR;
   cleanup(root);
 });
 
@@ -561,8 +607,10 @@ test("/daily-update reloads, and the reloaded extension resumes the day in the s
   assert.equal(reloaded, 1);
   assert.ok(existsSync(join(stateDir, `${DAY}.pi-resume`)), "marker left for the reloaded extension");
   const after = fakePi();
+  after.setLevel("low");
   await after.handlers.session_start({ type: "session_start", reason: "reload" }, ctxFor("sess-1"));
   assert.deepEqual(after.userMessages, [{ content: "/run-day resume updated", expand: true }]);
+  assert.equal(after.thinking(), "high", "a resumed day starts at high");
   assert.ok(!existsSync(join(stateDir, `${DAY}.pi-resume`)), "marker consumed");
   await after.handlers.session_start({ type: "session_start", reason: "reload" }, ctxFor("sess-1"));
   assert.equal(after.userMessages.length, 1, "resumes once");

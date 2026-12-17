@@ -122,7 +122,7 @@ has "$F" "answer with the numbered steps first" "testing steps come before agent
 has "$P" "Batch independent work" "pi: states the batching rule"
 has "$P" "batch the catch-up reads" "pi: states the wake-batching rule"
 has "$P" "Fold sparingly" "pi: states the fold-discipline rule"
-has "$P" "Thinking per phase" "pi: states the thinking-per-phase rule"
+lacks "$P" "thinking_level" "pi: thinking is extension-driven, not a playbook rule"
 has "$P" "answer with the numbered steps first" "pi: testing steps come before agent status"
 has "$P" "## 11. Keep busy" "pi: section 11 is Keep busy"
 has "$P" "Never end a turn saying the rest is the user's" "pi: no idle hand-back while work remains"

@@ -415,6 +415,21 @@ const QUESTION_ENTRY = "decisions-question";
 // the queue folder's watch is the fast path; this catches what it misses
 const QUESTION_MS = 1_000;
 
+type ThinkingPhase = "low" | "high";
+
+/** Timer wakes carry no new work and triage at low; anything that brings new information runs high. */
+export function thinkingForWake(content: string): ThinkingPhase {
+  return /^\[daily-(wake|plan|slack|idle)\]/.test(content) ? "low" : "high";
+}
+
+function setThinking(pi: ExtensionAPI, level: ThinkingPhase) {
+  try {
+    pi.setThinkingLevel(level as never);
+  } catch {
+    // a harness without a thinking level keeps its default
+  }
+}
+
 /**
  * The run_day_watch tool: /run-day starts the watcher in its own session, so other pi
  * sessions open the same day (side sessions, unrelated work) are never woken by it. A lock
@@ -423,11 +438,13 @@ const QUESTION_MS = 1_000;
 function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => string) {
   let timers: ReturnType<typeof setInterval>[] = [];
   const lockPath = () => join(paths().stateDir, "watch.lock");
-  const send = (content: string, wake: boolean) =>
+  const send = (content: string, wake: boolean) => {
+    if (wake) setThinking(pi, thinkingForWake(content));
     pi.sendMessage(
       { customType: "daily-event", content, display: true },
       wake ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "nextTurn" },
     );
+  };
   const watcher = new DayWatcher({
     paths: () => paths(),
     changes: changesSince,
@@ -457,6 +474,8 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
   pi.on("input", (event) => {
     if (event.source === "extension") return;
     activity.userWrote = true;
+    const text = String((event as { text?: unknown }).text ?? "");
+    if (timers.length > 0 || /^\/run-day\b/.test(text.trim())) setThinking(pi, "high");
   });
   pi.on("agent_start", () => {
     activity.turnRunning = true;
@@ -485,6 +504,7 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     if (timers.length > 0) return "Already watching this day in this session.";
     const refused = acquireLock(lockPath(), { pid: process.pid, session: getSession() });
     if (refused) return `Not started: ${refused}. Only one pi session watches a day.`;
+    setThinking(pi, "high");
     try {
       watcher.recordPlaybook(piPrint());
     } catch {
@@ -550,7 +570,7 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     },
   } as never);
 
-  return stop;
+  return { stop, active: () => timers.length > 0 };
 }
 
 export default function daily(pi: ExtensionAPI) {
@@ -595,6 +615,7 @@ export default function daily(pi: ExtensionAPI) {
     } catch {
       return;
     }
+    setThinking(pi, "high");
     void pi.sendUserMessage(`/run-day ${UPDATE_ARGS}`, { expandPromptTemplates: true, deliverAs: "followUp" });
   });
 
@@ -606,36 +627,7 @@ export default function daily(pi: ExtensionAPI) {
       await ctx.reload();
     },
   });
-  const stopWatch = registerWatch(pi, () => ui, () => session);
-
-  // Thinking per phase (run-day.md write rules): triage wakes run at low, judgment work at
-  // high; pi applies the level from the next model request, mid-turn included.
-  if (!process.env.PI_SUBAGENT) {
-    pi.registerTool({
-      name: "thinking_level",
-      label: "Thinking level",
-      description:
-        "Read or set this session's thinking level. Omit level to read it. A set level applies from the next " +
-        "model request, including later calls in the same turn, and is clamped to what the current model supports.",
-      promptSnippet: "thinking_level: read/set the session thinking level (off…max, clamped to the model)",
-      parameters: {
-        type: "object",
-        properties: {
-          level: {
-            type: "string",
-            enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
-            description: "the level to set; omit to read the current one",
-          },
-        },
-      } as never,
-      async execute(_id: string, params: unknown) {
-        const level = (params as { level?: string })?.level;
-        if (level) pi.setThinkingLevel(level as never);
-        const current = pi.getThinkingLevel();
-        return { content: [{ type: "text" as const, text: `thinking: ${current}` }], details: { level: current } };
-      },
-    } as never);
-  }
+  const watch = registerWatch(pi, () => ui, () => session);
 
   // "the system" session reviews ideas when idle (ideas.ts, mod/ideas.ts)
   const ideas = new IdeasNudger({
@@ -667,7 +659,10 @@ export default function daily(pi: ExtensionAPI) {
     const ask = new AskBackstop({
       agentsRunning: () => piSubRunning(session),
       note: (content) => pi.sendMessage({ customType: "decisions", content, display: false }, { deliverAs }),
-      nudge: (content) => pi.sendMessage({ customType: "decisions", content, display: true }, { triggerTurn: true, deliverAs: "followUp" }),
+      nudge: (content) => {
+        if (watch.active()) setThinking(pi, "high");
+        pi.sendMessage({ customType: "decisions", content, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+      },
     });
     // This session's open questions show here as well as in the deck, and a typed message answers
     // the newest one; an answer from the deck closes it here (question.ts).
@@ -752,7 +747,10 @@ export default function daily(pi: ExtensionAPI) {
     const followupDelivery = new FollowupDelivery({
       list: decideList,
       session: decisionsSession(),
-      send: (content) => pi.sendMessage({ customType: "decisions", content, display: true }, { triggerTurn: true, deliverAs: "followUp" }),
+      send: (content) => {
+        if (watch.active()) setThinking(pi, "high");
+        pi.sendMessage({ customType: "decisions", content, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+      },
     });
     followups = followupDelivery;
     followupTimer = setInterval(() => void followupDelivery.tick().catch(() => {}), FOLLOWUP_MS);
@@ -760,7 +758,7 @@ export default function daily(pi: ExtensionAPI) {
   }
 
   pi.on("session_shutdown", () => {
-    stopWatch();
+    watch.stop();
     clearInterval(ideasTimer);
     clearInterval(followupTimer);
     clearInterval(questionTimer);
