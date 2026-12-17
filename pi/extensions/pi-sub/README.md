@@ -25,7 +25,9 @@ State lives in `~/.local/state/pi-sub/<id>/` (`PI_SUB_STATE_DIR`): `meta.json`,
 `events.jsonl`, `result.md`, `exit.json`, and `delivered` once the owner has been told.
 A watcher in the owning session sends one `[pi-sub]` message per exit with
 `triggerTurn`, so the session reacts without anyone typing; the `delivered` marker keeps
-it to one delivery across reopenings. A child quiet for `idle_minutes` (10) flags the
+it to one delivery across reopenings. A user input that reaches pi without a
+`streamingBehavior` (the CLI's initial prompt) waits for a streaming wake turn to end
+instead of making pi reject it. A child quiet for `idle_minutes` (10) flags the
 session; one past `max_minutes` (60) is stopped. Agents whose owner is gone appear as
 orphans in a `session_start` notice and in the window.
 
@@ -43,4 +45,5 @@ colour; set `piSub.panelBg` to another bg token, or `"none"`. The popup is paint
 the Tokyo Night Storm palette (`tokyo.ts`), not pi's current theme. `/agents adopt <session>` adopts from the command line.
 
 Verified against Pi 1.2.0. Run `node --test *.test.ts` here; `bin/pi-contract` checks
-the real behaviour (bare child, survives its launcher, wake-up once, pi-lens path).
+the real behaviour (bare child, survives its launcher, wake-up once, initial prompt kept,
+pi-lens path).

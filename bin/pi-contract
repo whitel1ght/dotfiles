@@ -232,6 +232,32 @@ EOF
       echo "FAIL  pi-sub: expected 1 delivered wake-up in the session, found ${wakes:-0}"
       fails=$((fails + 1))
     fi
+    # An initial prompt launched with the session (as laptop-watch does) used to
+    # reach prompt() while the pending wake turn streamed, and prompt() threw.
+    SID2="$(uuidgen | tr 'A-Z' 'a-z')"
+    A2="$PI_SUB_STATE_DIR/20261014-100000-cafe"
+    mkdir -p "$A2"
+    jq -n --arg sid "$SID2" --arg model "$MODEL" '{id:"20261014-100000-cafe", role:"worker", model:$model, label:"pending wake", task:"t", cwd:"/tmp", skills:[], extras:[], pid:4194304, pgid:4194304, started_at:"2026-10-14T10:00:00Z", owner_session:$sid, owner_pid:4194304, idle_minutes:0, max_minutes:30, argv:["pi","t"]}' > "$A2/meta.json"
+    printf '{"code":0,"signal":null,"ended_at":"2026-10-14T10:00:05Z","how":"done"}\n' > "$A2/exit.json"
+    tm2="pi-contract-prompt-$$"
+    tmux new-session -d -s "$tm2" -x 160 -y 40 \
+      "cd /tmp && PI_CODING_AGENT_DIR='$T' PI_CODING_AGENT_SESSION_DIR='$T/sessions' \
+       PI_SUB_STATE_DIR='$PI_SUB_STATE_DIR' PI_SUB_AGENTS_DIR='$PI_SUB_AGENTS_DIR' PI_OFFLINE=1 \
+       pi --no-mcp --session-id '$SID2' --provider '$PROVIDER' --model '$MODEL_ID' --models '$MODEL' --thinking off \
+       'Reply with exactly this line and nothing else: PROMPT OK'"
+    for _ in $(seq 1 90); do
+      grep -q '"customType":"pi-sub"' "$T"/sessions/*"$SID2"*.jsonl 2>/dev/null \
+        && grep -q 'PROMPT OK' "$T"/sessions/*"$SID2"*.jsonl 2>/dev/null && break
+      sleep 1
+    done
+    tmux kill-session -t "$tm2" 2>/dev/null || true
+    if grep -q '"customType":"pi-sub"' "$T"/sessions/*"$SID2"*.jsonl 2>/dev/null \
+      && grep -q 'PROMPT OK' "$T"/sessions/*"$SID2"*.jsonl 2>/dev/null; then
+      echo "PASS  pi-sub: the startup wake turn did not drop the session's initial prompt"
+    else
+      echo "FAIL  pi-sub: initial prompt was dropped while a wake turn started"
+      fails=$((fails + 1))
+    fi
   fi
 fi
 

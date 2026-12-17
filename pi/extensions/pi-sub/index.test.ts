@@ -568,6 +568,48 @@ test("before_agent_start strips the acp_delegate tools", (t) => {
   assert.deepEqual(setActiveCalls, []);
 });
 
+test("input without a streamingBehavior waits for a running wake turn", async (t) => {
+  clearSubagentEnv(t);
+  const { pi, handlers } = stubPi();
+  piSub(pi);
+  let idle = false;
+  const streaming = stubCtx("/tmp", { isIdle: () => idle });
+  let settled = false;
+  const pending = Promise.resolve(
+    handlers.input({ type: "input", text: "/watch-mrs 600", source: "interactive" }, streaming),
+  ).then((result) => {
+    settled = true;
+    return result;
+  });
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(settled, false);
+  idle = true;
+  assert.equal(await pending, undefined);
+});
+
+test("input passes through immediately when idle, already has a streamingBehavior, or comes from an extension", async (t) => {
+  clearSubagentEnv(t);
+  const { pi, handlers } = stubPi();
+  piSub(pi);
+  const idle = stubCtx("/tmp", { isIdle: () => true });
+  const streaming = stubCtx("/tmp", { isIdle: () => false });
+  let resolved = false;
+  const immediate = Promise.resolve(
+    handlers.input({ type: "input", text: "/x", source: "interactive" }, idle),
+  ).then((result) => {
+    resolved = true;
+    return result;
+  });
+  await Promise.resolve();
+  assert.equal(resolved, true);
+  assert.equal(await immediate, undefined);
+  assert.equal(
+    await handlers.input({ type: "input", text: "/x", source: "interactive", streamingBehavior: "followUp" }, streaming),
+    undefined,
+  );
+  assert.equal(await handlers.input({ type: "input", text: "/x", source: "extension" }, streaming), undefined);
+});
+
 test("watcher footer callback reuses the sweep scan; standalone refresh scans", (t) => {
   const root = sandbox(t);
   const { pi, handlers, commands } = stubPi();

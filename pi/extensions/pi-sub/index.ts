@@ -163,6 +163,14 @@ export default function piSub(pi: ExtensionAPI) {
     }
   });
 
+  // The CLI's initial prompt arrives without a streamingBehavior while a
+  // startup wake turn still streams. Let prompt() wait until that turn ends;
+  // otherwise it throws and drops the input.
+  pi.on("input", async (event, ctx) => {
+    if (event.source !== "interactive" || event.streamingBehavior !== undefined) return;
+    while (!ctx.isIdle()) await new Promise((r) => setTimeout(r, 25));
+  });
+
   pi.on("before_agent_start", () => {
     const active = pi.getActiveTools();
     const kept = active.filter((name) => !DELEGATE_TOOLS.has(name));
