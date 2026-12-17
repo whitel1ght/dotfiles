@@ -16,7 +16,7 @@ const HOUR = 60 * MIN
 
 type Run = { exitCode: number; stdout: string; stderr: string }
 
-type Opts = { day: Run | (() => Run); rejectWith?: string; refuse?: boolean; frictionDenied?: boolean; owner?: string | null; writeFails?: boolean; inbox?: string; diary?: string; state?: string | null; fork?: () => unknown; files?: Record<string, string>; decide?: Run; quiet?: boolean; slackAt?: number }
+type Opts = { day: Run | (() => Run); rejectWith?: string; refuse?: boolean; frictionDenied?: boolean; owner?: string | null; writeFails?: boolean; inbox?: string; diary?: string; state?: string | null; fork?: () => unknown; files?: Record<string, string>; decide?: Run; quiet?: boolean; slackAt?: number; env?: Record<string, string> }
 
 async function start($: any, on: any, opts: Opts) {
   // A closed lid stops the 5 s refresh tick: while asleep its next period waits for the wake.
@@ -48,7 +48,7 @@ async function start($: any, on: any, opts: Opts) {
   const toasts: string[] = []
   const logs: string[] = []
   const registered: string[] = []
-  mock.env(on, { HOME: '/home/t' })
+  mock.env(on, { HOME: '/home/t', ...opts.env })
   on('process.run', (_$: any, e: any) => {
     calls.push(e.argv)
     if (opts.frictionDenied && isFriction(e.argv)) return { deny: 'friction exploded' }
@@ -641,6 +641,53 @@ test('a slot already in <date>.slack is not sent again after a reload', async ($
   const s = await start($, on, { ...noNewLines, slackAt: 15 * 60 + 5, files: { [SLACK]: 'slot=0\n' } })
   await s.clock.advance(31_000)
   expect(slackPrompts(s.prompts)).toEqual([])
+})
+
+const OBLIG = '/home/t/.local/state/run-day/obligations.jsonl'
+const OBLIG_MARK = '/home/t/.local/state/run-day/2026-10-08.obligations'
+const obligationPrompts = (prompts: string[]) => prompts.filter(p => p.startsWith('[daily-obligation]'))
+const dueObligation = JSON.stringify({ type: 'add', id: 'O-1', key: 'ECFX-99', action: 'answer Levi', owner: 'user', trigger: 'date:2026-10-08', created: '2026-10-07' })
+
+test('a due obligation wakes once per date, recorded in <date>.obligations before the prompt', async ($, on) => {
+  const s = await start($, on, { ...noNewLines, files: { [OBLIG]: `${dueObligation}\n` } })
+  await s.clock.advance(31_000)
+  expect(obligationPrompts(s.prompts)).toHaveLength(1)
+  expect(obligationPrompts(s.prompts)[0]).toContain('O-1')
+  expect(obligationPrompts(s.prompts)[0]).toContain('answer Levi')
+  expect(s.files[OBLIG_MARK]).toBe('2026-10-08\n')
+  await s.clock.advance(31_000)
+  expect(obligationPrompts(s.prompts)).toHaveLength(1)
+})
+
+test('RUN_DAY_STATE_DIR points the hook at another state dir for obligations', async ($, on) => {
+  const dir = '/tmp/daily-hook-state'
+  const s = await start($, on, {
+    ...noNewLines,
+    state: null,
+    owner: null,
+    env: { RUN_DAY_STATE_DIR: dir },
+    files: {
+      [`${dir}/2026-10-08.md`]: RUN_STATE,
+      [`${dir}/2026-10-08.owner`]: `${ME}\n`,
+      [`${dir}/obligations.jsonl`]: `${dueObligation}\n`,
+    },
+  })
+  await s.clock.advance(31_000)
+  expect(obligationPrompts(s.prompts)).toHaveLength(1)
+  expect(obligationPrompts(s.prompts)[0]).toContain('O-1')
+  expect(s.files[`${dir}/2026-10-08.obligations`]).toBe('2026-10-08\n')
+  expect(s.files[OBLIG_MARK]).toBeUndefined()
+})
+
+test('an event matching an open obligation wakes even when its key is not in the plan, with id and action', async ($, on) => {
+  const event = JSON.stringify({ kind: 'approved', repo: 'ecfx/ecfx-dashboard', mr: 55, ticket: 'ECFX-99', summary: 'approved', url: 'u' })
+  const obligation = JSON.stringify({ type: 'add', id: 'O-1', key: 'ECFX-99', action: 'follow up with Bob', owner: 'user', trigger: 'event:approved:dashboard!55', created: '2026-10-08' })
+  const s = await start($, on, { ...noNewLines, day: { exitCode: 0, stdout: `${event}\n`, stderr: '' }, files: { [OBLIG]: `${obligation}\n` } })
+  await s.clock.advance(180_000)
+  const hit = s.prompts.find(p => p.startsWith('[daily-event] approved'))
+  expect(hit).toBeDefined()
+  expect(hit).toContain('[daily-obligation] O-1')
+  expect(hit).toContain('follow up with Bob')
 })
 
 test('a plan line with no run-state line gets one prompt, and the idle nudge waits that tick', async ($, on) => {

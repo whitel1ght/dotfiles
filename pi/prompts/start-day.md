@@ -29,7 +29,7 @@ inside `collect`, alongside the rest.
 
 The first line gives the start of the window ("Since ..."). Use the same window for
 Slack. The digest has: carry-over from my last diary entry, `## Still open from earlier
-plans` (every plan item of the last 30 days not yet ticked or dismissed, see step 3), my
+plans` (every plan item of the last 30 days not yet ticked or dismissed, see step 3), `## Open obligations` (open obligations from `obligation check --start`, due/overdue first), my
 open MRs (reviews received, approvals, pipelines), which of my MRs are ready to merge (and in what order,
 when they depend on each other), MRs waiting on my review, Jira, `## Jira mentions of me`
 (every comment or description on an ECFX ticket that mentioned me in the window, each
@@ -156,6 +156,7 @@ due yet" and stays off until that date. A keyless item is named by its ref
 "from <ref>: <facts>"`, which keeps it the same item. The `Expired` line names items first
 planned over 30 days ago: they are no longer tracked and stay off; name them in one line
 in the closing message.
+**Obligations.** Reconcile every item under `## Open obligations`. For each due or overdue obligation in the digest, verify whether its trigger happened: close it with `~/.local/bin/obligation done ID --evidence "<what happened>"`, or when it has not happened yet record a check with `~/.local/bin/obligation checkin ID --note "<what you checked>" --next YYYY-MM-DD` (required for `date:` and `check:` triggers). Dismiss only on my explicit word with `~/.local/bin/obligation dismiss ID --reason "the user said: <what>"`. NEVER auto-dispatch or take over `owner=external` (side-session) items: only surface them in the plan or closing message. Future open obligations are allowed; owner, trigger and check-by must stay valid.
 - **If time**: reviews I owe on other people's backend MRs (ecfx-backend and backend
   services such as data-grpc-service), however long they've waited: they come after
   my own work. Then QA candidates from `## QA candidates`, at most two, as

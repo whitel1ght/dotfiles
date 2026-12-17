@@ -45,6 +45,16 @@ report is written, so that what was reported counts as reported. This happens wh
 the day has a plan: a missing `<!-- start-day:start -->` block only skips the comparison under
 "Unreported activity", never this step.
 
+## Obligations
+
+Run:
+
+```bash
+~/.local/bin/end-day obligations $ARGUMENTS
+```
+
+It runs `obligation check --date <DAY> --strict`: invalid records stop here. Before finishing reconcile every open obligation: each needs a valid owner, trigger and (for `check:`) check-by, and any due or overdue one is checked — close it with evidence (`~/.local/bin/obligation done ID --evidence "<...>"`) or check in with the next date (`~/.local/bin/obligation checkin ID --note "<...>" --next YYYY-MM-DD`); dismiss only on my explicit word. Audit assigned Jira In Progress tickets against active workers, blockers and open obligations; add an obligation (`~/.local/bin/obligation add ...`) or fix/resolve any uncovered one before writing the report.
+
 ## Write the report
 
 Write for a teammate at standup: someone who knows the product but wasn't in my
@@ -245,9 +255,16 @@ If `qmd` fails, say so in one line and still commit. `wiki-sync` pushes the day 
 else changed) to the VPS; if it fails, show its one-line error and point at `wiki-sync status`.
 Never touch `*.pdf` or `*.kdbx`.
 
-Finally end the run: move `~/.local/state/run-day/$DAY.md` into `~/.local/state/run-day/done/`
-(create the directory). That switches off the run-state injection and the event watcher. Skip it
-when there is no such file.
+Finally end the run:
+
+```bash
+~/.local/bin/end-day end-run $ARGUMENTS
+```
+
+It moves `~/.local/state/run-day/$DAY.md` into `~/.local/state/run-day/done/` only when the
+obligation store passes strict validation, and is a no-op when the state file is missing; invalid
+records exit nonzero and leave the state in place. That switches off the run-state injection and
+the event watcher.
 
 ## Land the coach's fixes
 

@@ -1,0 +1,262 @@
+#!/usr/bin/env node
+// Durable work obligations for /run-day: add, done, dismiss, checkin, list and check.
+// Shares the store format, trigger validation and event matching with the daily plugin mod.
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
+
+import {
+  dueOrOverdueObligations,
+  foldObligations,
+  formatObligation,
+  formatObligationCheck,
+  invalidObligations,
+  isValidDate,
+  localDate,
+  obligationDueDate,
+  obligationsPath,
+  openObligations,
+  parseTrigger,
+  triggerError,
+} from '../claude/daily/mod/obligations.ts'
+
+const USAGE = `usage: obligation add --key K --action TEXT --owner WHO --trigger T [--check-by D]
+       obligation done ID --evidence TEXT
+       obligation dismiss ID --reason TEXT
+       obligation checkin ID --note TEXT [--next YYYY-MM-DD]
+       obligation list [--open]
+       obligation check [--date D] [--start] [--strict]`
+
+function parseArgs(argv) {
+  const opts = {}
+  const pos = []
+  const flags = new Set(['open', 'start', 'strict', 'help'])
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (!a.startsWith('--')) {
+      pos.push(a)
+      continue
+    }
+    const name = a.slice(2)
+    if (flags.has(name)) {
+      opts[name] = true
+      continue
+    }
+    if (i + 1 >= argv.length) throw new Error(`missing value for --${name}`)
+    opts[name.replace(/-/g, '_')] = argv[++i]
+  }
+  return { opts, pos }
+}
+
+function readStore(file) {
+  return existsSync(file) ? readFileSync(file, 'utf8') : ''
+}
+
+function sleep(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
+function withLock(file, fn) {
+  mkdirSync(dirname(file), { recursive: true })
+  const lock = `${file}.lock`
+  const started = Date.now()
+  for (;;) {
+    try {
+      mkdirSync(lock)
+      writeFileSync(`${lock}/pid`, `${process.pid}\n`)
+      break
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err
+      try {
+        if (Date.now() - statSync(lock).mtimeMs > 30_000) {
+          rmSync(lock, { recursive: true, force: true })
+          continue
+        }
+      } catch {
+        continue
+      }
+      if (Date.now() - started > 10_000) throw new Error(`store is locked: ${lock}`)
+      sleep(25)
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    rmSync(lock, { recursive: true, force: true })
+  }
+}
+
+function append(file, rec) {
+  const text = readStore(file)
+  const lead = text !== '' && !text.endsWith('\n') ? '\n' : ''
+  appendFileSync(file, `${lead}${JSON.stringify(rec)}\n`)
+}
+
+function required(opts, name) {
+  const value = opts[name]
+  if (typeof value !== 'string' || value.trim() === '') throw new Error(`--${name.replace(/_/g, '-')} is required`)
+  return value.trim()
+}
+
+function optional(opts, name) {
+  const value = opts[name]
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.trim() === '') throw new Error(`--${name.replace(/_/g, '-')} must not be blank`)
+  return value.trim()
+}
+
+function findOpen(fold, id) {
+  const item = fold.obligations.find(o => o.id === id)
+  if (!item) throw new Error(`unknown obligation ${id}`)
+  if (item.status !== 'open') throw new Error(`${id} is already ${item.status}`)
+  return item
+}
+
+function cmdAdd(opts, file) {
+  const key = required(opts, 'key')
+  const action = required(opts, 'action')
+  const owner = required(opts, 'owner')
+  const trigger = required(opts, 'trigger')
+  const checkBy = optional(opts, 'check_by')
+  const err = triggerError(trigger, checkBy)
+  if (err) throw new Error(err)
+  const created = localDate()
+  return withLock(file, () => {
+    const fold = foldObligations(readStore(file))
+    const rec = {
+      type: 'add',
+      id: fold.nextId,
+      key,
+      action,
+      owner,
+      trigger,
+      created,
+      ...(checkBy !== undefined ? { check_by: checkBy } : {}),
+    }
+    append(file, rec)
+    console.log(rec.id)
+  })
+}
+
+function cmdDone(opts, pos, file) {
+  const id = pos[0]
+  if (!id) throw new Error('done needs an ID')
+  const evidence = required(opts, 'evidence')
+  return withLock(file, () => {
+    findOpen(foldObligations(readStore(file)), id)
+    append(file, { type: 'done', id, evidence, date: localDate() })
+    console.log(`${id} done`)
+  })
+}
+
+function cmdDismiss(opts, pos, file) {
+  const id = pos[0]
+  if (!id) throw new Error('dismiss needs an ID')
+  const reason = required(opts, 'reason')
+  return withLock(file, () => {
+    findOpen(foldObligations(readStore(file)), id)
+    append(file, { type: 'dismiss', id, reason, date: localDate() })
+    console.log(`${id} dismissed`)
+  })
+}
+
+function cmdCheckin(opts, pos, file) {
+  const id = pos[0]
+  if (!id) throw new Error('checkin needs an ID')
+  const note = required(opts, 'note')
+  const next = optional(opts, 'next')
+  if (next !== undefined && !isValidDate(next)) throw new Error('--next must be YYYY-MM-DD')
+  return withLock(file, () => {
+    const fold = foldObligations(readStore(file))
+    const item = findOpen(fold, id)
+    const trigger = parseTrigger(item.trigger)
+    if ((trigger?.type === 'date' || trigger?.type === 'check') && next === undefined)
+      throw new Error(`checkin: --next YYYY-MM-DD is required for ${trigger.type}: triggers`)
+    append(file, { type: 'checkin', id, note, ...(next !== undefined ? { next } : {}), date: localDate() })
+    console.log(`${id} checked in`)
+  })
+}
+
+function cmdList(opts, file) {
+  const fold = foldObligations(readStore(file))
+  const items = opts.open ? openObligations(fold.obligations) : fold.obligations
+  if (items.length === 0) {
+    console.log('(none)')
+    return
+  }
+  for (const item of items) {
+    console.log(`${item.id} [${item.status}] | ${formatObligation(item).split(' | ').slice(1).join(' | ')}${item.evidence ? ` | evidence=${item.evidence}` : ''}${item.reason ? ` | reason=${item.reason}` : ''}`)
+  }
+}
+
+function cmdCheck(opts, file) {
+  const date = opts.date === undefined ? localDate() : String(opts.date).trim()
+  if (!isValidDate(date)) throw new Error('--date must be YYYY-MM-DD')
+  const fold = foldObligations(readStore(file))
+  if (opts.strict) {
+    const errors = invalidObligations(fold)
+    if (errors.length > 0) {
+      for (const e of errors) console.error(`obligation: ${e}`)
+      process.exitCode = 1
+      return
+    }
+  }
+  const open = openObligations(fold.obligations)
+  if (open.length === 0) {
+    console.log('(none)')
+    return
+  }
+  const actionable = new Set(dueOrOverdueObligations(fold.obligations, date).map(o => o.id))
+  const rank = o => {
+    const due = obligationDueDate(o)
+    if (due !== '' && due < date) return [0, due]
+    if (due === date) return [1, due]
+    if (due !== '') return [2, due]
+    return [3, o.id]
+  }
+  const sorted = [...open].sort((a, b) => {
+    const ra = rank(a)
+    const rb = rank(b)
+    return ra[0] - rb[0] || String(ra[1]).localeCompare(String(rb[1])) || a.id.localeCompare(b.id)
+  })
+  if (opts.start) {
+    const urgent = sorted.filter(o => actionable.has(o.id))
+    const rest = sorted.filter(o => !actionable.has(o.id))
+    console.log('Due/overdue:')
+    if (urgent.length === 0) console.log('(none)')
+    for (const o of urgent) console.log(formatObligationCheck(o, date))
+    if (rest.length > 0) {
+      console.log('Open later or on event:')
+      for (const o of rest) console.log(formatObligationCheck(o, date))
+    }
+  } else {
+    for (const o of sorted) console.log(formatObligationCheck(o, date))
+  }
+}
+
+function main() {
+  const [cmd, ...rest] = process.argv.slice(2)
+  if (!cmd || cmd === '-h' || cmd === '--help' || cmd === 'help') {
+    console.log(USAGE)
+    return
+  }
+  const { opts, pos } = parseArgs(rest)
+  if (opts.help) {
+    console.log(USAGE)
+    return
+  }
+  const file = obligationsPath()
+  if (cmd === 'add') return cmdAdd(opts, file)
+  if (cmd === 'done') return cmdDone(opts, pos, file)
+  if (cmd === 'dismiss') return cmdDismiss(opts, pos, file)
+  if (cmd === 'checkin') return cmdCheckin(opts, pos, file)
+  if (cmd === 'list') return cmdList(opts, file)
+  if (cmd === 'check') return cmdCheck(opts, file)
+  throw new Error(`unknown command ${cmd}\n${USAGE}`)
+}
+
+try {
+  main()
+} catch (err) {
+  console.error(`obligation: ${err instanceof Error ? err.message : String(err)}`)
+  process.exit(1)
+}

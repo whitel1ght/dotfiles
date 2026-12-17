@@ -2,7 +2,7 @@
 description: Standup report of the day's work across commits, MRs, Jira and all Claude sessions, filed in the diary, then folded into the project memory in ~/wiki
 argument-hint: [yesterday | YYYY-MM-DD]
 model: sonnet
-allowed-tools: Bash(~/.local/bin/sync-tickets:*), Bash(~/projects/dotfiles/claude/daily/skills/jira-write/scripts/jira-write:*), Bash(~/.local/bin/end-day:*), Bash(~/.local/bin/harvest-log:*), Bash(~/.local/bin/diary-links:*), Bash(~/.local/bin/day-agent:*), Bash(DAY_AGENT_DATE=* ~/.local/bin/day-agent:*), Bash(~/.local/bin/friction-live:*), Bash(~/.local/bin/coach-fix:*), Agent, Bash(qmd:*), Bash(git -C ~/wiki:*), Bash(date:*), Bash(awk:*), Bash(rg:*), Bash(sort:*), Bash(tr:*), Bash(ls:*), Bash(mv:*), Bash(mkdir:*), Bash(fd:*), Bash(grep:*), Bash(glab api:*), Bash(jq:*), Bash(printf:*), Bash(cat:*), Bash(wc:*), Bash([:*), Bash(test:*), Bash(git -C * diff:*), Bash(wt add:*), Read, Edit, Write
+allowed-tools: Bash(~/.local/bin/sync-tickets:*), Bash(~/projects/dotfiles/claude/daily/skills/jira-write/scripts/jira-write:*), Bash(~/.local/bin/obligation:*), Bash(~/.local/bin/end-day:*), Bash(~/.local/bin/harvest-log:*), Bash(~/.local/bin/diary-links:*), Bash(~/.local/bin/day-agent:*), Bash(DAY_AGENT_DATE=* ~/.local/bin/day-agent:*), Bash(~/.local/bin/friction-live:*), Bash(~/.local/bin/coach-fix:*), Agent, Bash(qmd:*), Bash(git -C ~/wiki:*), Bash(date:*), Bash(awk:*), Bash(rg:*), Bash(sort:*), Bash(tr:*), Bash(ls:*), Bash(mv:*), Bash(mkdir:*), Bash(fd:*), Bash(grep:*), Bash(glab api:*), Bash(jq:*), Bash(printf:*), Bash(cat:*), Bash(wc:*), Bash([:*), Bash(test:*), Bash(git -C * diff:*), Bash(wt add:*), Read, Edit, Write
 disable-model-invocation: true
 ---
 
@@ -41,6 +41,16 @@ fd -d 1 -e md . ~/.local/state/run-day/inbox 2>/dev/null | sort
 ```
 
 Then process any messages waiting in `~/.local/state/run-day/inbox/*.md` the way the `/run-day` command's Inbox section says (section 7 of the `daily` plugin's `commands/run-day.md`). This is a user-level command, so `CLAUDE_PLUGIN_ROOT` is not set: find that file with `fd -g run-day.md ~/.claude/plugins/cache` (the glob `~/.claude/plugins/cache/*/daily/*/commands/run-day.md`) and read it first; when the plugin is not installed, read `~/projects/dotfiles/claude/daily/commands/run-day.md` in the main checkout instead, before the report is written, so that what was reported counts as reported. This happens whether or not the day has a plan: a missing `<!-- start-day:start -->` block only skips the comparison under "Unreported activity", never this step.
+
+## Obligations
+
+Run:
+
+```bash
+~/.local/bin/end-day obligations $ARGUMENTS
+```
+
+It runs `obligation check --date <DAY> --strict`: invalid records stop here. Before finishing reconcile every open obligation: each needs a valid owner, trigger and (for `check:`) check-by, and any due or overdue one is checked — close it with evidence (`~/.local/bin/obligation done ID --evidence "<...>"`) or check in with the next date (`~/.local/bin/obligation checkin ID --note "<...>" --next YYYY-MM-DD`); dismiss only on my explicit word. Audit assigned Jira In Progress tickets against active workers, blockers and open obligations; add an obligation (`~/.local/bin/obligation add ...`) or fix/resolve any uncovered one before writing the report.
 
 ## Write the report
 
@@ -210,7 +220,13 @@ If `qmd` fails, say so in one line and still commit. `wiki-sync` pushes the day 
 else changed) to the VPS; if it fails, show its one-line error and point at `wiki-sync status`.
 Never touch `*.pdf` or `*.kdbx`.
 
-Finally end the run: move `~/.local/state/run-day/$DAY.md` into `~/.local/state/run-day/done/` (create the directory). That switches off the SessionStart hook, the plan panel and the watcher. Skip this when there is no such file.
+Finally end the run:
+
+```bash
+~/.local/bin/end-day end-run $ARGUMENTS
+```
+
+It moves `~/.local/state/run-day/$DAY.md` into `~/.local/state/run-day/done/` only when the obligation store passes strict validation, and is a no-op when the state file is missing; invalid records exit nonzero and leave the state in place. That switches off the SessionStart hook, the plan panel and the watcher.
 
 ## Land the coach's fixes
 

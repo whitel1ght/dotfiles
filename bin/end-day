@@ -10,6 +10,8 @@
 #   end-day drills [DATE]    read the drills line (`drills stats --line`) on stdin into its own block
 #   end-day touched [DATE]   list the wiki projects with a log entry or decision dated DATE
 #   end-day entries DATE PROJECT   print PROJECT's "## DATE <title>" log entries
+#   end-day obligations [DATE]   print open obligations for DATE; exit nonzero on invalid records
+#   end-day end-run [DATE]   move DATE's run state into done/, only if obligations validate
 #
 # DATE is YYYY-MM-DD or "yesterday"; default today.
 #
@@ -38,6 +40,7 @@ set -euo pipefail
 JIRA_BASE="${JIRA_BASE:-https://ecfxdev.atlassian.net}"
 DIARY_DIR="${DIARY_DIR:-$HOME/wiki/diary}"
 WIKI_DIR="${WIKI_DIR:-$HOME/wiki}"
+RUN_DAY_STATE_DIR="${RUN_DAY_STATE_DIR:-$HOME/.local/state/run-day}"
 CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
 PI_DIR="${PI_DIR:-$HOME/.pi/agent}"
 SESSIONS="${SESSIONS:-claude}"
@@ -294,6 +297,21 @@ case "$cmd" in
   drills) save_block drills ;;
   touched) touched ;;
   entries) entries "${2:-}" ;;
-  -h|--help|"") sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; [ -n "$cmd" ] ;;
+  obligations)
+    "$HERE/obligation" check --date "$day" --strict ;;
+  end-run)
+    if ! "$HERE/obligation" check --date "$day" --strict; then
+      echo "end-day: obligation store failed strict validation; run state not moved" >&2
+      exit 1
+    fi
+    state="$RUN_DAY_STATE_DIR/$day.md"
+    if [ ! -f "$state" ]; then
+      echo "end-day: no run state for $day (nothing to end)"
+      exit 0
+    fi
+    mkdir -p "$RUN_DAY_STATE_DIR/done"
+    mv "$state" "$RUN_DAY_STATE_DIR/done/$day.md"
+    echo "moved $state to $RUN_DAY_STATE_DIR/done/$day.md" ;;
+  -h|--help|"") sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; [ -n "$cmd" ] ;;
   *) echo "end-day: unknown command $cmd" >&2; exit 1 ;;
 esac

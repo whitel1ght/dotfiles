@@ -39,6 +39,7 @@ export START_DAY_LAPTOP_WATCH="$STUBS/laptop-watch"
 printf '#!/bin/bash\necho "$*" >>"%s/clean-worktrees.log"\necho "2 worktrees removed, 1 kept (uncommitted changes), 0 failed"\n' "$SANDBOX" >"$STUBS/clean-worktrees"
 chmod +x "$STUBS/clean-worktrees"
 export START_DAY_CLEAN_WORKTREES="$STUBS/clean-worktrees"
+export RUN_DAY_STATE_DIR="$SANDBOX/run-day"
 # A dummy, older diary entry: collect_carryover pipes ls through grep, and an
 # empty DIARY_DIR (grep matches nothing) trips set -o pipefail and aborts the
 # whole run. Real usage never hits this since ~/wiki/diary is never empty.
@@ -616,6 +617,22 @@ rm -f "$DIARY/.agent/$(date +%F).md"
 err=$(printf '%s\n' '- [ ] ecfx-1 thing · waiting on Levi' | save); rc=$?
 assert_eq 0 "$rc" "the same plan saves on an old-format day ($err)"
 rm -f "$DIARY/$(date +%F).md"
+
+echo "start-day — open obligations collect due/overdue first"
+reset
+rm -rf "$SANDBOX/ob"
+OB="$SANDBOX/ob"
+RUN_DAY_STATE_DIR="$OB" "$TEST_DIR/obligation" add --key ECFX-1 --action 'answer Levi' --owner user --trigger 'date:2020-01-01' >/dev/null
+RUN_DAY_STATE_DIR="$OB" "$TEST_DIR/obligation" add --key ECFX-2 --action 'future follow-up' --owner main --trigger 'date:2099-01-01' >/dev/null
+out=$(RUN_DAY_STATE_DIR="$OB" run collect --since 2026-09-20T00:00:00Z)
+section_of_ob() { printf '%s\n' "$1" | awk '/^## Open obligations/{f=1;next} /^## /{if(f)exit} f'; }
+obout=$(section_of_ob "$out")
+assert_contains "$obout" "Due/overdue:" "the digest has the obligations section with due/overdue first"
+assert_contains "$obout" "O-1 | key=ECFX-1 | owner=user | trigger=date:2020-01-01 | overdue 2020-01-01 | answer Levi" "a due/overdue obligation appears mechanically"
+assert_contains "$obout" "O-2 | key=ECFX-2 | owner=main | trigger=date:2099-01-01 | due 2099-01-01 | future follow-up" "future open obligations are listed too"
+headings=$(grep '^## ' <<<"$out" | awk '/^## Still open/{a=NR} /^## Open obligations/{b=NR} /^## My open MRs/{c=NR} END{print (a<b && b<c ? "yes" : "no")}')
+assert_eq "yes" "$headings" "obligations sit after Still open and before My open MRs"
+rm -rf "$OB"
 
 echo "start-day — carry-over shows the last day's agent notes"
 reset

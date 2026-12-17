@@ -29,7 +29,7 @@ const BLIND = { lid: "", systemstate: "" };
 type Probe = { lid: string; systemstate: string };
 
 function setup(
-  opts: { runState?: boolean; state?: string; changes?: Exec[]; inbox?: string[][]; held?: boolean; probes?: Probe[]; report?: boolean; root?: string } = {},
+  opts: { runState?: boolean; state?: string; changes?: Exec[]; inbox?: string[][]; held?: boolean; probes?: Probe[]; report?: boolean; root?: string; obligations?: string } = {},
 ) {
   const root = opts.root ?? mkdtempSync(join(tmpdir(), "daily-watch-"));
   const stateDir = join(root, "state");
@@ -38,6 +38,7 @@ function setup(
   writeFileSync(join(root, "diary", `${DAY}.md`), PLAN);
   if (opts.report) writeFileSync(join(root, "diary", `${DAY}.md`), `${PLAN}\n<!-- daily-report:start -->\n`);
   if (opts.runState !== false) writeFileSync(join(stateDir, `${DAY}.md`), opts.state ?? RUN_STATE);
+  if (opts.obligations !== undefined) writeFileSync(join(stateDir, "obligations.jsonl"), opts.obligations);
   const calls: Calls = { wakes: [], notes: [], notices: [], frictions: [], runs: 0, probes: 0 };
   const changes = [...(opts.changes ?? [])];
   const listings = [...(opts.inbox ?? [])];
@@ -49,6 +50,8 @@ function setup(
       playbook: join(stateDir, `${DAY}.playbook`),
       slack: join(stateDir, `${DAY}.slack`),
       seen: join(stateDir, `${DAY}.seen`),
+      obligations: join(stateDir, "obligations.jsonl"),
+      obligationsMarker: join(stateDir, `${DAY}.obligations`),
     }),
     changes: async () => {
       calls.runs += 1;
@@ -460,5 +463,69 @@ test("a failing changes-since backs off instead of running every 3 min", async (
   await watcher.checkEvents();
   await watcher.checkEvents();
   assert.equal(calls.runs, 1);
+  rmSync(root, { recursive: true });
+});
+
+test("an event matching an open obligation wakes even when its key is not in the plan, with id and action", async () => {
+  const obligation = JSON.stringify({
+    type: "add",
+    id: "O-1",
+    key: "ECFX-99",
+    action: "follow up with Bob on the approved MR",
+    owner: "user",
+    trigger: "event:approved:dashboard!55,ECFX-99",
+    created: DAY,
+  });
+  const stdout = ev({ kind: "approved", repo: "ecfx-dashboard", mr: 55, ticket: "ECFX-99", summary: "approved" });
+  const { root, calls, watcher } = setup({ changes: [{ code: 0, stdout, stderr: "" }], obligations: `${obligation}\n` });
+  await watcher.checkEvents();
+  assert.equal(calls.notes.length, 0);
+  assert.equal(calls.wakes.length, 1);
+  assert.match(calls.wakes[0], /^\[daily-event\] approved \| dashboard!55 \| ECFX-99 /);
+  assert.match(calls.wakes[0], /\[daily-obligation\] O-1 \| key=ECFX-99 .*follow up with Bob on the approved MR/);
+  rmSync(root, { recursive: true });
+});
+
+test("an event with no matching obligation and outside the plan stays a note", async () => {
+  const stdout = ev({ kind: "approved", repo: "ecfx-dashboard", mr: 55, ticket: "ECFX-99" });
+  const obligation = JSON.stringify({ type: "add", id: "O-1", key: "ECFX-99", action: "x", owner: "user", trigger: "event:comment:dashboard!55", created: DAY });
+  const { root, calls, watcher } = setup({ changes: [{ code: 0, stdout, stderr: "" }], obligations: `${obligation}\n` });
+  await watcher.checkEvents();
+  assert.equal(calls.wakes.length, 0);
+  assert.equal(calls.notes.length, 1);
+  rmSync(root, { recursive: true });
+});
+
+const DUE = JSON.stringify({ type: "add", id: "O-1", key: "ECFX-1", action: "answer Levi", owner: "main", trigger: "date:2026-01-01", created: "2025-12-31" });
+
+test("a due obligation wakes once per date and writes the marker before waking", () => {
+  const { root, stateDir, watcher } = setup({ obligations: `${DUE}\n` });
+  const first = watcher.checkObligations(false, DAY);
+  assert.match(first ?? "", /^\[daily-obligation\] due\/overdue: O-1 .*answer Levi/);
+  assert.equal(readFileSync(join(stateDir, `${DAY}.obligations`), "utf8"), `${DAY}\n`);
+  assert.equal(watcher.checkObligations(false, DAY), null);
+  assert.equal(watcher.checkObligations(false, "2026-01-02"), null, "the marker is already there in this setup");
+  rmSync(root, { recursive: true });
+});
+
+test("a check_by due today or overdue wakes, a future one does not", () => {
+  const check = (id: string, by: string) =>
+    JSON.stringify({ type: "add", id, key: "ECFX-1", action: "wait", owner: "user", trigger: "check: Levi replies", check_by: by, created: "2025-12-31" });
+  const past = setup({ obligations: `${check("O-1", "2025-12-31")}\n` });
+  assert.match(past.watcher.checkObligations(false, DAY) ?? "", /O-1/);
+  rmSync(past.root, { recursive: true });
+  const future = setup({ obligations: `${check("O-1", "2026-01-02")}\n` });
+  assert.equal(future.watcher.checkObligations(false, DAY), null);
+  rmSync(future.root, { recursive: true });
+});
+
+test("no obligation wake during a turn, outside the lock, after the report or with no run state", () => {
+  for (const opts of [{ held: false }, { report: true }, { runState: false }]) {
+    const { root, watcher } = setup({ obligations: `${DUE}\n`, ...opts });
+    assert.equal(watcher.checkObligations(false, DAY), null, JSON.stringify(opts));
+    rmSync(root, { recursive: true });
+  }
+  const { root, watcher } = setup({ obligations: `${DUE}\n` });
+  assert.equal(watcher.checkObligations(true, DAY), null, "turn running");
   rmSync(root, { recursive: true });
 });

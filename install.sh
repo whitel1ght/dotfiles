@@ -507,6 +507,11 @@ if [ -f "$DOTFILES_DIR/bin/start-day" ]; then
     create_symlink "$DOTFILES_DIR/bin/start-day" "$HOME/.local/bin/start-day"
 fi
 
+# obligation records durable work follow-ups for /run-day; start-day and end-day read the store.
+if [ -f "$DOTFILES_DIR/bin/obligation" ]; then
+    create_symlink "$DOTFILES_DIR/bin/obligation" "$HOME/.local/bin/obligation"
+fi
+
 # daily-stats counts a date range of the diary (plus my merged MRs) as JSON, for /review.
 if [ -f "$DOTFILES_DIR/bin/daily-stats" ]; then
     create_symlink "$DOTFILES_DIR/bin/daily-stats" "$HOME/.local/bin/daily-stats"

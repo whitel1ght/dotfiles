@@ -14,6 +14,15 @@ import { REPORT_MARK } from "./mod/warm.ts";
 import { PI_BUSY_PROMPT, nextAgentAt, nextNudged, shouldNudgeBusy } from "./mod/busy.ts";
 import { nextPlanLines, piPlanPrompt, untracked } from "./mod/planlines.ts";
 import { formatSlot, parseSlot, piSlackPrompt, slackDue } from "./mod/slack.ts";
+import {
+  dueOrOverdueObligations,
+  foldObligations,
+  matchingObligations,
+  obligationDuePrompt,
+  obligationEventPrompt,
+  obligationMarkerPath,
+  obligationsPath,
+} from "./mod/obligations.ts";
 import { parsePrint, shouldResume } from "./mod/update.ts";
 
 export const WATCH_MS = 180_000;
@@ -29,7 +38,15 @@ const EVENT_BACKOFF_MS = 300_000;
 export type Exec = { code: number; stdout: string; stderr: string };
 
 export type WatchDeps = {
-  paths: () => { runState: string; diary: string; playbook: string; slack: string; seen: string };
+  paths: () => {
+    runState: string;
+    diary: string;
+    playbook: string;
+    slack: string;
+    seen: string;
+    obligations?: string;
+    obligationsMarker?: string;
+  };
   /** changes-since --cursor run-day */
   changes: () => Promise<Exec>;
   listInbox: () => string[];
@@ -47,6 +64,7 @@ export type WatchDeps = {
 
 const firstLine = (s: string) => s.split("\n")[0].trim();
 const readOr = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
+const dirOf = (path: string) => path.slice(0, path.lastIndexOf("/"));
 
 export class DayWatcher {
   private checking = false;
@@ -63,6 +81,7 @@ export class DayWatcher {
   private planSeen: string[] = [];
   private updateSent = false;
   private slackFailed = false;
+  private obligationsFailed = false;
   private deps: WatchDeps;
 
   constructor(deps: WatchDeps) {
@@ -126,10 +145,13 @@ export class DayWatcher {
         ]),
         ticketKeys: new Set(items.map((i) => ticketKey(i.text)).filter((k) => k !== "")),
       };
+      const obligations = foldObligations(readOr(p.obligations ?? obligationsPath(dirOf(p.runState)))).obligations;
       const prompts: string[] = [];
       for (const ev of parseEvents(ran.stdout).events) {
         try {
-          if (classify(ev, ctx) === "prompt") prompts.push(formatPrompt(ev));
+          const matched = matchingObligations(obligations, ev);
+          const isPrompt = classify(ev, ctx) === "prompt" || matched.length > 0;
+          if (isPrompt) prompts.push([formatPrompt(ev), ...matched.map(obligationEventPrompt)].join("\n"));
           else this.deps.note(formatNote(ev));
         } catch {
           // one malformed event never costs the others
@@ -228,6 +250,34 @@ export class DayWatcher {
     } catch (err) {
       if (!this.slackFailed) this.deps.friction("tool_error", `slack check not sent: ${err instanceof Error ? err.message : String(err)}`, "daily-slack");
       this.slackFailed = true;
+      return null;
+    }
+  }
+
+
+  /**
+   * Called on the 30 s tick, between turns: one prompt per date when an open obligation is due
+   * or overdue, recorded first in <date>.obligations (mod/obligations.ts).
+   */
+  checkObligations(turnRunning: boolean, date: string): string | null {
+    if (turnRunning || !this.deps.holdsLock() || !this.active()) return null;
+    const p = this.deps.paths();
+    if (readOr(p.diary).includes(REPORT_MARK)) return null;
+    try {
+      const file = p.obligations ?? obligationsPath(dirOf(p.runState));
+      const fold = foldObligations(readOr(file));
+      const due = dueOrOverdueObligations(fold.obligations, date);
+      if (due.length === 0) return null;
+      const marker = p.obligationsMarker ?? obligationMarkerPath(dirOf(p.runState), date);
+      if (existsSync(marker)) return null;
+      writeFileSync(marker, `${date}\n`);
+      this.obligationsFailed = false;
+      return obligationDuePrompt(due, "/run-day");
+    } catch (err) {
+      if (!this.obligationsFailed) {
+        this.deps.friction("tool_error", `obligations check failed: ${err instanceof Error ? err.message : String(err)}`, "daily-obligations");
+      }
+      this.obligationsFailed = true;
       return null;
     }
   }

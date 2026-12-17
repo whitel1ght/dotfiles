@@ -16,6 +16,8 @@
 #                 dismissed [-], wherever it was left off (`plan-open list
 #                 --record`, which also records the ones over 30 days as expired;
 #                 START_DAY_RECORD=0 leaves the agent file alone)
+#   obligations   open work obligations (`obligation check --start`), due and
+#                 overdue first, so nothing durable is left off the plan
 #   my MRs        comments from others, approvals and pipeline state on my open
 #                 MRs active since then (idle ones in one line), and which merged
 #   ready to merge  my open MRs that are mergeable now, or blocked only by
@@ -97,6 +99,11 @@ collect_still_open() {
   section "Still open from earlier plans"
   if [ "${START_DAY_RECORD:-1}" = 0 ]; then "$HERE/plan-open" list 2>&1 || echo "(plan-open failed)"
   else "$HERE/plan-open" list --record 2>&1 || echo "(plan-open failed)"; fi
+}
+
+collect_obligations() {
+  section "Open obligations"
+  "$HERE/obligation" check --start 2>&1 || echo "(obligation check failed)"
 }
 
 glab_held() { local rc=0; "$HERE/glab-gate" check || rc=$?; [ "$rc" -eq 1 ]; }
@@ -536,6 +543,7 @@ case "${1:-}" in
     seq_out="$(mktemp -d)"
     collect_carryover >"$seq_out/01" 2>&1
     collect_still_open >"$seq_out/02" 2>&1
+    collect_obligations >"$seq_out/02b" 2>&1
     collect_my_mrs >"$seq_out/03" 2>&1
     # Three lanes in output order: todos reads the triage review_queue writes, and
     # both mentions and QA read the credentials and accountId Jira sets.

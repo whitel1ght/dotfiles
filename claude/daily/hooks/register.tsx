@@ -24,6 +24,16 @@ import { RESTART_ARGS, restartFor, restartPath } from '../mod/restart.ts'
 import type { RestartWhen } from '../mod/restart.ts'
 import { ASK_NUDGE, BUSY_NOTE, FORM_DENY, FORM_TOOLS, isBusyPrompt, nextAsk, shouldNudgeAsk } from '../mod/ask.ts'
 import { FOLLOWUP_MS, followupPrompt, parseCards, pendingFollowups } from '../mod/followup.ts'
+import {
+  dueOrOverdueObligations,
+  foldObligations,
+  matchingObligations,
+  obligationDuePrompt,
+  obligationEventPrompt,
+  obligationMarkerPath,
+  obligationsPath,
+  runDayStateDir,
+} from '../mod/obligations.ts'
 
 const REFRESH_MS = 5_000
 const WATCH_MS = 180_000
@@ -44,15 +54,16 @@ const EMPTY: ViewState = { active: false, status: '', groups: [] }
 const view = atom({ plugin: 'daily', key: 'view' } as const, EMPTY)
 const inbox = atom({ plugin: 'daily', key: 'inbox' } as const, EMPTY_INBOX as InboxState)
 
-type Day = { home: string; today: string; diaryPath: string; statePath: string; ownerPath: string; agentsPath: string; playbookPath: string; slackPath: string }
+type Day = { home: string; today: string; diaryPath: string; statePath: string; ownerPath: string; agentsPath: string; playbookPath: string; slackPath: string; obligationsPath: string; obligationsMarkerPath: string }
 
 async function today($: EngineInterface): Promise<Day | null> {
   const home = await $.env.get('HOME')
+  const stateOverride = await $.env.get('RUN_DAY_STATE_DIR')
   if (!home) return null
   const ran = await $.process.run(['date', '+%F'])
   if (ran.exitCode !== 0) return null
   const day = ran.stdout.trim()
-  const stateDir = `${home}/.local/state/run-day`
+  const stateDir = runDayStateDir({ HOME: home, RUN_DAY_STATE_DIR: stateOverride })
   return {
     home,
     today: day,
@@ -62,6 +73,8 @@ async function today($: EngineInterface): Promise<Day | null> {
     agentsPath: `${stateDir}/${day}.agents`,
     playbookPath: playbookPath(stateDir, day),
     slackPath: slackPath(stateDir, day),
+    obligationsPath: obligationsPath(stateDir),
+    obligationsMarkerPath: obligationMarkerPath(stateDir, day),
   }
 }
 
@@ -297,6 +310,28 @@ async function nudgeSlack($: EngineInterface, ctx: DayCtx): Promise<boolean> {
   } catch (err) {
     if (!hasSlackFailed) friction($, 'tool_error', `slack check not sent: ${err instanceof Error ? err.message : String(err)}`, 'daily-slack')
     hasSlackFailed = true
+    return false
+  }
+}
+
+// Once per date, between turns: open obligations that are due or overdue (mod/obligations.ts).
+// The marker is written before the prompt goes out, so a reload or a later tick never repeats it.
+let hasObligationsFailed = false
+
+async function nudgeObligations($: EngineInterface, ctx: DayCtx): Promise<boolean> {
+  if (ctx.dayEnded || isTurnRunning(await $.clock.now())) return false
+  try {
+    const fold = foldObligations((await readOr($, ctx.day.obligationsPath)) ?? '')
+    const due = dueOrOverdueObligations(fold.obligations, ctx.day.today)
+    if (due.length === 0) return false
+    if ((await readOr($, ctx.day.obligationsMarkerPath)) !== null) return false
+    await $.fs.write(ctx.day.obligationsMarkerPath, `${ctx.day.today}\n`)
+    hasObligationsFailed = false
+    void $.prompt.submit({ text: obligationDuePrompt(due, '/daily:run-day') }).catch(() => $.ui.toast('daily obligations: prompt submit failed'))
+    return true
+  } catch (err) {
+    if (!hasObligationsFailed) friction($, 'tool_error', `obligations check failed: ${err instanceof Error ? err.message : String(err)}`, 'daily-obligations')
+    hasObligationsFailed = true
     return false
   }
 }
@@ -611,13 +646,15 @@ async function watch($: EngineInterface) {
       ]),
       ticketKeys: new Set(ctx.items.map(i => ticketKey(i.text)).filter(k => k !== '')),
     }
+    const obligations = foldObligations((await readOr($, ctx.day.obligationsPath)) ?? '').obligations
     const prompts: string[] = []
     const notes: string[] = []
     for (const ev of events) {
       try {
         const toast = formatToast(ev)
-        const isPrompt = classify(ev, eventCtx) === 'prompt'
-        const text = isPrompt ? formatPrompt(ev) : formatNote(ev)
+        const matched = matchingObligations(obligations, ev)
+        const isPrompt = classify(ev, eventCtx) === 'prompt' || matched.length > 0
+        const text = isPrompt ? [formatPrompt(ev), ...matched.map(obligationEventPrompt)].join('\n') : formatNote(ev)
         $.ui.toast(toast)
         if (isPrompt) prompts.push(text)
         else notes.push(text)
@@ -676,7 +713,7 @@ async function watchInbox($: EngineInterface) {
     if (owns && fresh.length > 0) {
       $.ui.toast(`inbox: ${fresh.length} new`)
       void $.prompt.submit({ text: inboxPrompt(fresh.length) }).catch(() => $.ui.toast('daily inbox: prompt submit failed'))
-    } else if (owns && !(await nudgePlan($, ctx)) && !(await nudgeSlack($, ctx))) {
+    } else if (owns && !(await nudgePlan($, ctx)) && !(await nudgeSlack($, ctx)) && !(await nudgeObligations($, ctx))) {
       await nudgeBusy($, ctx)
     }
   } catch (err) {

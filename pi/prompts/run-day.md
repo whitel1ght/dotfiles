@@ -27,6 +27,7 @@ review rounds, drafting) — never deepseek (user rule, 2026-12-14;
 - Run state: `~/.local/state/run-day/$(date +%F).md` — yours alone; created in step 2
 - Scratch: `~/.local/state/run-day/scratch/` — briefs, round replies, notes (`mkdir -p` it)
 - Inbox: `~/.local/state/run-day/inbox/`, archived to `inbox/done/<T>/`, rejected to `inbox/bad/`
+- Obligations: `~/.local/state/run-day/obligations.jsonl` (`~/.local/bin/obligation`): durable follow-ups that outlive a plan tick or belong to a side session.
 - Hand-offs: `~/.local/state/run-day/handoff/<KEY>.md`
 - Brief templates: `~/projects/dotfiles/claude/daily/templates/ticket-brief.md`, `review-round-brief.md` and `review-brief.md`
 - Vault rules: `~/wiki/AGENTS.md`; log/decision frontmatter: `~/wiki/work/_templates/`
@@ -101,6 +102,7 @@ written.
   `ecfx/claude-components`.
 - The GitLab API returns 405 on merge: the user merges in the UI; for a merge item, give the MR
   link.
+- **Obligations.** Record an obligation with `~/.local/bin/obligation add --key K --action "<what is owed>" --owner <owner> --trigger <trigger>` (add `--check-by YYYY-MM-DD` for a `check:` trigger) whenever pausing, blocking or handing off work whose next event is outside today (a date, a Jira/GitLab event, or a condition to check by a date) or that is owned by a side session (`owner=external:<KEY>`). Include the matching owner, action and an observable trigger or check-by; never use it for plan carry already served by plan-open. Before ticking or delivering, check open obligations (`~/.local/bin/obligation check`): close one only with evidence (`~/.local/bin/obligation done ID --evidence "..."`) or the user's explicit dismissal (`~/.local/bin/obligation dismiss ID --reason "the user said: ..."`); `~/.local/bin/obligation checkin ID --note "..." [--next YYYY-MM-DD]` records that the trigger has not happened yet. Side-session items stay visible: surface them, never auto-dispatch or take them over.
 - A feature never merges in parts: offer a merge (a merge decision, a merge child, the item
   turning `me`) only when every open MR of the user's on that ticket, and every MR they depend
   on, is mergeable (approved, green, no conflict, not a draft). Until then the item names what
@@ -562,6 +564,7 @@ Then:
 - `[daily-event] assigned | ...` → file a decision `Add <KEY> to today's plan?` (options `The agent adds it`
   and `The agent leaves it`); on `The agent adds it`, add one `- [ ] <key> <summary>` line under `**Today**` (never on
   your own) and triage it like step 1.
+- `[daily-obligation] ...` (from the watcher, due/overdue once per date, or attached to a matching `[daily-event]`): run `obligation check` and reconcile each listed ID; a matching event wakes even when its key is not on the plan. Close only with evidence or the user's explicit dismissal; a side-session obligation is surfaced, never dispatched or taken over.
 - `[daily-event:info] ...` lines: no action. Mention them only if the user asks what changed.
 - GitLab or Jira unavailable (5xx, timeout, connection refused; not 401/403/404) → no retry. Add `waiting=<service>`
   to the item's run-state line, run `wait-for <service> --detach --key <KEY>` (no-op if one is waiting) and move on.

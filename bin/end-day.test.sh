@@ -13,12 +13,14 @@ FAIL=0
 pass() { PASS=$((PASS + 1)); echo "  ok   - $1"; }
 fail() { FAIL=$((FAIL + 1)); echo "  FAIL - $1"; echo "         $2"; }
 assert_eq() { [ "$1" = "$2" ] && pass "$3" || fail "$3" "expected [$1] got [$2]"; }
+assert_contains() { case "$1" in *"$2"*) pass "$3" ;; *) fail "$3" "[$2] not in [$1]" ;; esac; }
 
 SANDBOX="$(mktemp -d)"
 trap 'rm -rf "$SANDBOX"' EXIT
 export DIARY_DIR="$SANDBOX"
 # The outage marker (glab-gate) lives in the friction dir: keep it out of the real one.
 export FRICTION_DIR="$SANDBOX/friction-state"
+export RUN_DAY_STATE_DIR="$SANDBOX/run-state"
 printf '## habits\n\n- [ ] x\n\n## Work\n\n### ECFX\n' > "$SANDBOX/template.md"
 
 save() { printf '%s\n' "$2" | "$SCRIPT" save "$1" >/dev/null; }
@@ -152,6 +154,44 @@ printf 'Drills: 4 right of 5 · streak 2 days\n' | "$SCRIPT" drills 2026-02-01 >
 assert_eq "<!-- drills:start -->|Drills: 4 right of 5 · streak 2 days|<!-- drills:end -->" "$(tail -3 "$SANDBOX/2026-02-01.md" | paste -sd '|' -)" "the drills line goes at the end, between its own markers"
 printf 'Drills: 5 right of 5 · streak 2 days\n' | "$SCRIPT" drills 2026-02-01 >/dev/null
 assert_eq "1|1|1" "$(grep -c 'drills:start' "$SANDBOX/2026-02-01.md")|$(grep -c '^Drills: 5 right' "$SANDBOX/2026-02-01.md")|$(grep -c '^Words: 3 reviewed' "$SANDBOX/2026-02-01.md")" "a re-run replaces it and leaves the words block"
+
+echo "end-day obligations and end-run"
+rm -rf "$RUN_DAY_STATE_DIR"; mkdir -p "$RUN_DAY_STATE_DIR"
+STATE_DATE=2026-03-10
+printf '# run-day %s\n' "$STATE_DATE" > "$RUN_DAY_STATE_DIR/$STATE_DATE.md"
+out=$("$SCRIPT" obligations "$STATE_DATE" 2>&1); rc=$?
+assert_eq 0 "$rc" "obligations with no store exits 0"
+assert_contains "$out" "(none)" "and prints none"
+RUN_DAY_STATE_DIR="$RUN_DAY_STATE_DIR" "$TEST_DIR/obligation" add --key ECFX-7 --action 'check the release' --owner main --trigger 'date:2026-03-01' >/dev/null
+out=$("$SCRIPT" obligations "$STATE_DATE" 2>&1); rc=$?
+assert_eq 0 "$rc" "obligations with an open future/overdue item exits 0"
+assert_contains "$out" "O-1 | key=ECFX-7" "and prints the open obligation"
+out=$("$SCRIPT" end-run "$STATE_DATE" 2>&1); rc=$?
+assert_eq 0 "$rc" "end-run moves the run state when obligations validate"
+[ ! -e "$RUN_DAY_STATE_DIR/$STATE_DATE.md" ] && pass "the run state leaves its place" || fail "the run state leaves its place" "still present"
+[ -f "$RUN_DAY_STATE_DIR/done/$STATE_DATE.md" ] && pass "and lands in done/" || fail "and lands in done/" "missing done file"
+out=$("$SCRIPT" end-run "$STATE_DATE" 2>&1); rc=$?
+assert_eq 0 "$rc" "end-run with no state is a successful no-op"
+assert_contains "$out" "no run state" "and says there is nothing to end"
+printf 'not json\n' >> "$RUN_DAY_STATE_DIR/obligations.jsonl"
+STATE_FAIL=2026-03-11
+printf '# run-day %s\n' "$STATE_FAIL" > "$RUN_DAY_STATE_DIR/$STATE_FAIL.md"
+out=$("$SCRIPT" obligations "$STATE_FAIL" 2>&1); rc=$?
+assert_eq 1 "$rc" "obligations exits nonzero on malformed records"
+assert_contains "$out" "invalid JSON" "and names the bad record"
+out=$("$SCRIPT" end-run "$STATE_FAIL" 2>&1); rc=$?
+assert_eq 1 "$rc" "end-run refuses to move the state when obligations are invalid"
+assert_contains "$out" "run state not moved" "and says it left the run state alone"
+[ -f "$RUN_DAY_STATE_DIR/$STATE_FAIL.md" ] && pass "the run state stays put" || fail "the run state stays put" "was moved"
+[ ! -e "$RUN_DAY_STATE_DIR/done/$STATE_FAIL.md" ] && pass "nothing is filed in done/" || fail "nothing is filed in done/" "was moved"
+cp "$RUN_DAY_STATE_DIR/obligations.jsonl" "$SANDBOX/obligations-bad.jsonl"
+grep -v '^not json$' "$SANDBOX/obligations-bad.jsonl" > "$RUN_DAY_STATE_DIR/obligations.jsonl"
+printf '%s\n' '{"type":"add","id":"O-99","key":"K","action":"a","owner":"","trigger":"date:2026-03-01","created":"2026-03-01"}' >> "$RUN_DAY_STATE_DIR/obligations.jsonl"
+out=$("$SCRIPT" end-run "$STATE_FAIL" 2>&1); rc=$?
+assert_eq 1 "$rc" "end-run refuses an open record missing owner"
+assert_contains "$out" "lacks an owner" "and names the missing field"
+[ -f "$RUN_DAY_STATE_DIR/$STATE_FAIL.md" ] && pass "state still stays put" || fail "state still stays put" "was moved"
+rm -rf "$RUN_DAY_STATE_DIR"
 
 echo "end-day collect — friction capture"
 # A private copy of the script, so HERE holds a failing ecfx-daily-commits; glab and curl fail too.
