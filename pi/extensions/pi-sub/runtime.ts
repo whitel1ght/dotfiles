@@ -17,6 +17,7 @@ import {
   readExit,
   readMeta,
   stateDir,
+  validOwnerSession,
   writeMeta,
   type Exit,
   type Meta,
@@ -123,11 +124,12 @@ export function wakeText(m: Meta, x: Exit, ordinal: number): string {
   } else if (x.how === "stopped") {
     head = `[pi-sub] #${ordinal} ${m.role} (${m.model}) stopped by ${x.by ?? "unknown"} after ${dur} · ${m.label}`;
   } else {
-    const exit = x.code !== null ? x.code : x.signal ?? "unknown";
+    const exit = x.code ?? x.signal ?? "unknown";
     // A wrapper that vanished (SIGKILL'd) has no exit code and maybe stale
     // stderr: its own error text is the real reason.
-    const detail = x.error ?? lastStderrLine(m.id) ?? "no stderr output";
-    head = `[pi-sub] #${ordinal} ${m.role} (${m.model}) failed (exit ${exit}) in ${dur} · ${m.label}\nerror: ${detail}`;
+    const detail = x.error ?? x.reason ?? lastStderrLine(m.id) ?? "no stderr output";
+    const failure = x.code === 0 ? "failed (no usable final report)" : `failed (exit ${exit})`;
+    head = `[pi-sub] #${ordinal} ${m.role} (${m.model}) ${failure} in ${dur} · ${m.label}\nerror: ${detail}`;
   }
   const body = resultTail(m);
   return `${head}${body ? `\n${body}` : ""}\n${pathsLine(m)}`;
@@ -252,12 +254,21 @@ export function deliverPending(session: string, send: Send): string[] {
  * normally.
  */
 export function recordWrapperVanished(id: string, now: Date = new Date()): Exit {
+  let ownerSession: string | undefined;
+  try {
+    const m = readMeta(id);
+    if (validOwnerSession(m.owner_session)) ownerSession = m.owner_session;
+  } catch {
+    // A missing or unreadable meta leaves the exit without a frozen owner.
+  }
   const exit: Exit = {
     code: null,
     signal: null,
     ended_at: now.toISOString(),
     how: "failed",
+    reason: "interrupted",
     error: "wrapper vanished",
+    ...(ownerSession !== undefined ? { owner_session: ownerSession } : {}),
   };
   atomicWrite(join(agentDir(id), "exit.json"), `${JSON.stringify(exit, null, 2)}\n`);
   return exit;
@@ -437,7 +448,7 @@ export class Watcher {
         }
       });
       const ordinals = new Map([...mine].sort(byStartedAt).map((m, index) => [m.id, index + 1]));
-      mine.forEach((m) => {
+      for (const m of mine) {
         // One bad agent dir (corrupt files, a throwing send) must not stop
         // the others.
         try {
@@ -447,7 +458,7 @@ export class Watcher {
         } catch (e) {
           this.report(e);
         }
-      });
+      }
       const active = new Set<string>();
       let running = 0;
       // Anything new (events, exits, deliveries, idle flags) notifies the UI.

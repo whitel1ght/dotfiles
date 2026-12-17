@@ -185,11 +185,67 @@ test("names an agent that finished with no report handled, so a compaction canno
   writeFileSync(runState, RUN_STATE.replace("- ecfx-1001 | class=auto | agent=-", "- ecfx-1001 | class=auto | agent=20260101-090000-5b24"));
   assert.doesNotMatch(runStateSection()!, /Finished, no report handled yet/, "still running: nothing to say");
 
-  writeFileSync(join(sub, "result.md"), "# result\n");
+  const result = join(sub, "result.md");
+  const marker = join(sub, "exit.json");
+  const exit = { how: "done", code: 0, signal: null, ended_at: "2026-01-01T10:00:00Z" };
+  writeFileSync(result, "# result\n");
+  assert.doesNotMatch(runStateSection()!, /## Finished/, "result precedes exit");
+  for (const invalid of ["{", "null", '{"how":"done"}', JSON.stringify({ ...exit, how: "pending" })]) {
+    writeFileSync(marker, invalid);
+    assert.doesNotMatch(runStateSection()!, /## Finished/);
+  }
+  writeFileSync(marker, JSON.stringify(exit));
   const section = runStateSection()!;
   assert.match(section, /## Finished, no report handled yet \(read these before dispatching\)\n- ecfx-1001 \(agent 20260101-090000-5b24\) — /);
   assert.ok(section.length <= 6000);
 
+  assert.ok(section.includes(result));
+  writeFileSync(marker, JSON.stringify({ ...exit, how: "failed", error: "private" }));
+  const failed = runStateSection()!;
+  assert.ok(failed.includes("— failed"));
+  assert.doesNotMatch(failed, /result\.md|private/);
+  writeFileSync(marker, JSON.stringify({ ...exit, how: "stopped", error: "private" }));
+  const stopped = runStateSection()!;
+  assert.ok(stopped.includes("— stopped"));
+  assert.ok(stopped.includes(result), "a nonempty report survives a stop race");
+  assert.doesNotMatch(stopped, /private/);
+  writeFileSync(result, " \n");
+  const emptyStopped = runStateSection()!;
+  assert.match(emptyStopped, /stopped; no report to review/);
+  assert.doesNotMatch(emptyStopped, /result\.md/);
+  writeFileSync(marker, JSON.stringify(exit));
+  assert.match(runStateSection()!, /no usable report/);
+  rmSync(result);
+  assert.match(runStateSection()!, /no usable report/);
+  delete process.env.PI_SUB_STATE_DIR;
+  cleanup(root);
+});
+
+test("recovers outstanding review-round ids, validates and deduplicates them", () => {
+  const { root, runState } = sandbox();
+  const subRoot = join(root, "pi-sub");
+  process.env.PI_SUB_STATE_DIR = subRoot;
+  writeFileSync(runState, [
+    `# run-day ${DAY}`,
+    "- ecfx-1001 | class=auto | agent=- | round=20260101-090000-round | worktree=- | mr=- | retries=0 | needs_you=no | owner=main",
+    "- ecfx-1002 | class=auto | agent=20260101-091000-both | round=20260101-091000-both | worktree=- | mr=- | retries=0 | needs_you=no | owner=main",
+    "- ecfx-1003 | class=auto | agent=../bad | round=../../bad | worktree=- | mr=- | retries=0 | needs_you=no | owner=main",
+  ].join("\n") + "\n");
+  for (const id of ["20260101-090000-round", "20260101-091000-both"]) {
+    const sub = join(subRoot, id);
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, "result.md"), `# ${id}\n`);
+    writeFileSync(join(sub, "exit.json"), JSON.stringify({
+      how: "done", code: 0, signal: null, ended_at: "2026-01-01T10:00:00Z",
+    }));
+  }
+  const section = runStateSection()!;
+  const roundResult = join(subRoot, "20260101-090000-round", "result.md");
+  assert.match(section, /- ecfx-1001 \(round 20260101-090000-round\) — /);
+  assert.ok(section.includes(roundResult));
+  assert.equal(section.match(/- ecfx-1002 \(/g)?.length, 1, "the same id in agent and round is listed once");
+  assert.match(section, /- ecfx-1002 \(agent 20260101-091000-both\) — /);
+  assert.doesNotMatch(section, /- ecfx-1003 \(/);
   delete process.env.PI_SUB_STATE_DIR;
   cleanup(root);
 });

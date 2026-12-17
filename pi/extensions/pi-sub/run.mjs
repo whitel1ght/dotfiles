@@ -9,8 +9,8 @@ import { spawn } from "node:child_process";
 import { existsSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
-import { finalText, LineBuffer } from "./events.ts";
-import { atomicWrite } from "./state.ts";
+import { finalReport, LineBuffer } from "./events.ts";
+import { atomicWrite, validOwnerSession } from "./state.ts";
 
 const dir = process.argv[2];
 if (!dir) {
@@ -20,11 +20,21 @@ if (!dir) {
 let meta;
 try {
   meta = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8"));
-} catch (err) {
+} catch {
   atomicWrite(join(dir, "result.md"), "");
-  const exit = { code: null, signal: null, ended_at: new Date().toISOString(), how: "failed", error: String(err) };
+  const exit = { code: null, signal: null, ended_at: new Date().toISOString(), how: "failed", reason: "error", error: "Invalid or missing meta.json" };
   atomicWrite(join(dir, "exit.json"), `${JSON.stringify(exit, null, 2)}\n`);
   process.exit(1);
+}
+
+function completionOwner() {
+  try {
+    const latest = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8"));
+    if (latest && validOwnerSession(latest.owner_session)) return latest.owner_session;
+  } catch {
+    // Fall back to the meta snapshot loaded at launch.
+  }
+  return meta && validOwnerSession(meta.owner_session) ? meta.owner_session : undefined;
 }
 
 const piBin = process.env.PI_SUB_PI_BIN ?? "pi";
@@ -73,7 +83,8 @@ child.on("error", (err) => {
   // result.md first, then exit.json last: its presence is what pollers
   // treat as "the run ended", so the agent never looks running forever.
   atomicWrite(join(dir, "result.md"), "");
-  const exit = { code: null, signal: null, ended_at: new Date().toISOString(), how: "failed", error: String(err) };
+  const owner = completionOwner();
+  const exit = { code: null, signal: null, ended_at: new Date().toISOString(), how: "failed", reason: "error", error: `Cannot start pi (${err.code ?? "unknown"})`, ...(owner ? { owner_session: owner } : {}) };
   atomicWrite(join(dir, "exit.json"), `${JSON.stringify(exit, null, 2)}\n`);
   process.exit(1);
 });
@@ -84,19 +95,26 @@ child.on("close", (code, signal) => {
   // A last record without its LF still belongs to the run.
   for (const line of lines.flush()) writeEvent(line);
   const events = readEvents(join(dir, "events.jsonl"));
-  const hasAssistant = events.some((ev) => ev.type === "message_end" && ev.message?.role === "assistant");
-  atomicWrite(join(dir, "result.md"), finalText(events));
+  const report = finalReport(events);
+  atomicWrite(join(dir, "result.md"), report.text);
   const stopPath = join(dir, "stop-request.json");
   let how = "failed";
   let by;
+  let reason;
   if (existsSync(stopPath)) {
     how = "stopped";
     by = readStopBy(stopPath);
-  } else if (code === 0 && hasAssistant) {
+  } else if (signal) {
+    reason = "interrupted";
+  } else if (code !== 0) {
+    reason = "error";
+  } else if (report.reason) {
+    reason = report.reason;
+  } else {
     how = "done";
   }
-  const error = how === "failed" && code === 0 ? "Pi exited with no assistant response" : undefined;
-  const exit = { code, signal, ended_at: new Date().toISOString(), how, ...(by !== undefined ? { by } : {}), ...(error ? { error } : {}) };
+  const owner = completionOwner();
+  const exit = { code, signal, ended_at: new Date().toISOString(), how, by, reason, ...(owner ? { owner_session: owner } : {}) };
   // exit.json goes last: its presence is what pollers treat as "the run ended".
   atomicWrite(join(dir, "exit.json"), `${JSON.stringify(exit, null, 2)}\n`);
   process.exit(how === "failed" ? code || 1 : code ?? 1);

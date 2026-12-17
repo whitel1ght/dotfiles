@@ -122,6 +122,23 @@ test("readExit returns undefined for an unparseable exit.json", () => {
   cleanup(root);
 });
 
+test("readExit accepts a frozen completion owner and rejects malformed owners", () => {
+  const root = sandbox();
+  const m = meta();
+  writeMeta(m);
+  const base = { code: 0, signal: null, ended_at: "2026-10-14T10:20:00Z", how: "done" as const };
+  writeExit(m.id, { ...base, owner_session: "sess-a" });
+  assert.equal(readExit(m.id)?.owner_session, "sess-a");
+  for (const bad of [123, "", "   ", "x".repeat(201), "bad\nid"]) {
+    writeExit(m.id, { ...base, owner_session: bad as unknown as string });
+    assert.equal(readExit(m.id), undefined, `rejects owner ${JSON.stringify(bad)}`);
+  }
+  // Old exits without the field remain readable.
+  writeExit(m.id, base);
+  assert.equal(readExit(m.id)?.owner_session, undefined);
+  cleanup(root);
+});
+
 test("readExit reuses the parsed exit until exit.json changes", () => {
   const root = sandbox();
   const m = meta();

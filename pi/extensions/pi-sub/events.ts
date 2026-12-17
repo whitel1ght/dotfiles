@@ -74,19 +74,26 @@ export function activity(events: object[]): ActivityLine[] {
   return lines;
 }
 
-/**
- * The answer: the text of the last assistant message that has any. A
- * tool-call-only turn keeps the previous answer.
- */
-export function finalText(events: object[]): string {
-  let final = "";
-  for (const ev of events) {
-    const e = ev as Record<string, any>;
-    if (e?.type !== "message_end" || e.message?.role !== "assistant") continue;
-    const said = textParts(e.message).trim();
-    if (said) final = said;
+/** Only the terminal turn can supply a report, never a pre-tool progress note. */
+export function finalReport(events: object[]): { text: string; reason?: "empty" | "error" | "interrupted" } {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i] as { type?: string; aborted?: boolean; message?: Record<string, unknown> };
+    if (e?.type === "turn_start" || (e?.type === "agent_settled" && e.aborted)) {
+      return { text: "", reason: "interrupted" };
+    }
+    const m = e?.message;
+    if (m?.role !== "assistant") continue;
+    if (e.type === "message_start") return { text: "", reason: "interrupted" };
+    if (e.type !== "message_end") continue;
+    if (m.stopReason === "error") return { text: "", reason: "error" };
+    if (m.stopReason !== "stop" || (Array.isArray(m.content) && m.content.some((p) => p?.type === "toolCall"))) {
+      return { text: "", reason: "interrupted" };
+    }
+    const text = textParts(m).trim();
+    if (text) return { text };
+    break;
   }
-  return final;
+  return { text: "", reason: "empty" };
 }
 
 /** Run totals: tool executions and input tokens over assistant responses. */

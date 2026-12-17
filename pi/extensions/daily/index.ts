@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 // The Claude Code plugin's harness-free parsers, imported in place so both
 // harnesses read and write byte-identical state. Only the glue is pi-specific.
+import { readExit, stateDir } from "../pi-sub/state.ts";
 import { agentPath } from "./mod/agentfile.ts";
 import { extractBlock } from "./mod/diary.ts";
 import { applyEdit, checkTicks, denyMessage, isTodaysDiary } from "./mod/guard.ts";
@@ -171,11 +172,40 @@ function readIfExists(path: string): string {
 export function finishedSection(): string {
   const p = paths();
   if (!existsSync(p.runState)) return "";
-  const dir = process.env.PI_SUB_STATE_DIR ?? join(homedir(), ".local/state/pi-sub");
+  const dir = stateDir();
+  const seen = new Set<string>();
   const lines = parseRunState(readIfExists(p.runState)).flatMap((item) => {
-    if (!item.agent) return [];
-    const result = join(dir, item.agent, "result.md");
-    return existsSync(result) ? [`- ${item.key} (agent ${item.agent}) — ${result}`] : [];
+    const refs: { kind: "agent" | "round"; id: string }[] = [];
+    for (const kind of ["agent", "round"] as const) {
+      const id = item[kind];
+      if (!id || !/^[\w-]+$/.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      refs.push({ kind, id });
+    }
+    return refs.flatMap(({ kind, id }) => {
+      const exit = readExit(id);
+      if (!exit) return [];
+      const prefix = `- ${item.key} (${kind} ${id}) — `;
+      const reportPath = (): string | undefined => {
+        const result = join(dir, id, "result.md");
+        try {
+          return readIfExists(result).trim() ? result : undefined;
+        } catch {
+          // An unreadable report must not hide other finished runs.
+          return undefined;
+        }
+      };
+      if (exit.how === "stopped") {
+        const report = reportPath();
+        return [prefix + (report ? `stopped; report: ${report}` : "stopped; no report to review")];
+      }
+      if (exit.how === "failed") {
+        const reason = exit.reason ? ` (${exit.reason})` : "";
+        return [`${prefix}failed${reason}; inspect the run before dispatching`];
+      }
+      const report = reportPath();
+      return [prefix + (report ?? "no usable report; inspect the run before dispatching")];
+    });
   });
   if (lines.length === 0) return "";
   return `\n\n## Finished, no report handled yet (read these before dispatching)\n${lines.join("\n")}`;

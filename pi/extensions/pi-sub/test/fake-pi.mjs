@@ -20,10 +20,11 @@ const echoed = JSON.stringify({ argv, env: { PI_SUBAGENT: process.env.PI_SUBAGEN
 for (let i = 0; i < Number(process.env.FAKE_DELTAS ?? 0); i++) {
   console.log(JSON.stringify({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: `chunk ${i} ` } }));
 }
-const events = [
+const events = process.env.FAKE_EVENTS ? JSON.parse(process.env.FAKE_EVENTS) : [
   { type: "message_end", message: { role: "user", content: argv.join(" ") } },
-  { type: "message_end", message: { role: "assistant", content: [{ type: "text", text: echoed }] } },
+  { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: echoed }] } },
 ];
 for (const ev of events) console.log(JSON.stringify(ev));
 process.stderr.write(`fake-pi argv: ${argv.join(" ")}\n`);
-process.exit(Number(process.env.FAKE_EXIT ?? 0));
+// Let stdout drain even when the delta stream fills the pipe.
+process.exitCode = Number(process.env.FAKE_EXIT ?? 0);

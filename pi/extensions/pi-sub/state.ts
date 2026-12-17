@@ -7,6 +7,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  type Stats,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -42,8 +43,17 @@ export type Exit = {
   ended_at: string;
   how: "done" | "failed" | "stopped";
   by?: "user" | "main" | "timeout";
+  reason?: "empty" | "error" | "interrupted";
   error?: string;
+  /** The owner when the run finished, frozen against later adoption. */
+  owner_session?: string;
 };
+
+/** A bounded, printable session id: safe to persist and read back from exit outcomes. */
+export function validOwnerSession(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= 200 &&
+    !/[\x00-\x1f\x7f]/.test(value);
+}
 
 export function stateDir(): string {
   return process.env.PI_SUB_STATE_DIR ?? join(homedir(), ".local/state/pi-sub");
@@ -116,7 +126,7 @@ export function readMeta(id: string): Meta {
 export function readExit(id: string): Exit | undefined {
   resetCaches(stateDir());
   const path = join(agentDir(id), "exit.json");
-  let st;
+  let st: Stats;
   try {
     st = statSync(path);
   } catch {
@@ -128,6 +138,15 @@ export function readExit(id: string): Exit | undefined {
   if (hit !== undefined && hit.sig === sig) return hit.exit;
   try {
     const exit = JSON.parse(readFileSync(path, "utf8")) as Exit;
+    if (!exit || !["done", "failed", "stopped"].includes(exit.how) ||
+        typeof exit.ended_at !== "string" || !Number.isFinite(Date.parse(exit.ended_at)) ||
+        (exit.code !== null && !Number.isInteger(exit.code)) ||
+        (exit.signal !== null && typeof exit.signal !== "string") ||
+        (exit.how === "done" && (exit.code !== 0 || exit.signal !== null)) ||
+        (exit.reason !== undefined && (exit.how !== "failed" || !["empty", "error", "interrupted"].includes(exit.reason))) ||
+        (exit.owner_session !== undefined && !validOwnerSession(exit.owner_session))) {
+      return undefined;
+    }
     exitCache.set(id, { sig, exit });
     return exit;
   } catch {
@@ -163,7 +182,7 @@ export function listAgents(): Meta[] {
     if (!e.isDirectory()) continue;
     seen.add(e.name);
     const path = join(dir, e.name, "meta.json");
-    let st;
+    let st: Stats;
     try {
       st = statSync(path);
     } catch {

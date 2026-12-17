@@ -353,7 +353,8 @@ export default function piSub(pi: ExtensionAPI) {
       const m = requireAgent(p.id);
       const lines = Math.max(1, p.lines ?? DEFAULT_LINES);
       const x = readExit(m.id);
-      const head = `#${ordinalOf(m.owner_session, m.id)} ${m.role} (${m.model}) ${x ? x.how : "running"} · ${m.label}`;
+      const reason = x?.reason ? ` (${x.reason})` : "";
+      const head = `#${ordinalOf(m.owner_session, m.id)} ${m.role} (${m.model}) ${x?.how ?? "running"}${reason} · ${m.label}`;
       let body: string;
       if (x !== undefined) {
         body = tailLines(readFileOrNull(join(agentFolder(m.id), "result.md")) ?? "(no result.md)", lines);

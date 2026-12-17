@@ -32,6 +32,7 @@ function cleanup(root: string) {
   delete process.env.FAKE_SLEEP;
   delete process.env.FAKE_EXIT;
   delete process.env.FAKE_HEADER_ONLY;
+  delete process.env.FAKE_EVENTS;
   delete process.env.FAKE_DELTAS;
 }
 
@@ -163,11 +164,44 @@ test("header-only zero exit is a failure", async () => {
     const { exit, result } = await runChild();
     assert.equal(exit.how, "failed");
     assert.equal(exit.code, 0);
-    assert.match(exit.error, /no assistant response/i);
+    assert.equal(exit.reason, "empty");
     assert.equal(result, "");
   } finally {
     cleanup(root);
   }
+});
+
+test("wrapper publishes only the terminal report, including after retries and tools", async (t) => {
+  const root = sandbox();
+  t.after(() => cleanup(root));
+  const assistant = (stopReason: string, text: string) => ({
+    type: "message_end", message: { role: "assistant", stopReason, content: [{ type: "text", text }] },
+  });
+  const error = { type: "message_end", message: { role: "assistant", content: [], stopReason: "error", errorMessage: "400 model_not_found private" } };
+  const tool = { type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [
+    { type: "text", text: "checking" }, { type: "toolCall", id: "1", name: "ls", arguments: {} },
+  ] } };
+  const interim = [error, { type: "agent_end", willRetry: true }, tool,
+    { type: "message_end", message: { role: "toolResult", toolCallId: "1", content: [] } }];
+  for (const [terminal, reason] of [
+    [error, "error"], [assistant("error", "private"), "error"], [assistant("stop", "  \n"), "empty"],
+    [assistant("aborted", "partial"), "interrupted"], [assistant("length", "partial"), "interrupted"],
+    [tool, "interrupted"], [assistant("stop", "report"), undefined],
+  ] as const) {
+    process.env.FAKE_EVENTS = JSON.stringify([...interim, terminal, { type: "agent_end", willRetry: false }]);
+    const { exit, result } = await runChild();
+    assert.equal(exit.code, 0);
+    assert.equal(exit.how, reason ? "failed" : "done");
+    assert.equal(exit.reason, reason);
+    assert.doesNotMatch(JSON.stringify(exit), /private|model_not_found/);
+    assert.equal(result, reason ? "" : "report");
+  }
+  process.env.FAKE_EVENTS = JSON.stringify([error]);
+  const { dir, exit } = await runWrapper({ cwd: root, stop: JSON.stringify({ by: "timeout" }) });
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(exit.how, "stopped");
+  assert.equal(exit.by, "timeout");
+  assert.equal(exit.reason, undefined);
 });
 
 test("read-only role gets no -e", () => {
@@ -195,6 +229,7 @@ test("wrapper writes exit.json and result.md", async () => {
     assert.equal(exit.how, "done");
     assert.equal(exit.code, 0);
     assert.equal(exit.signal, null);
+    assert.equal(exit.owner_session, "sess-test");
     assert.equal(meta.pid, meta.pgid);
     assert.ok(meta.pid > 0);
     // prompt.md carries the role body; meta.json is readable back.
@@ -293,7 +328,7 @@ test("malformed meta.json still writes a failed exit.json", async () => {
   const { dir, exit, result } = await runWrapper({ cwd: tmpdir(), meta: "{not json" });
   try {
     assert.equal(exit.how, "failed");
-    assert.match(exit.error, /SyntaxError/);
+    assert.equal(exit.error, "Invalid or missing meta.json");
     assert.equal(result, "");
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -339,6 +339,23 @@ test("ownsPid against a real process on this machine", async () => {
   }
 });
 
+test("recovery delivers a zero-exit failure without echoing stderr", () => {
+  const root = sandbox();
+  try {
+    const m = meta({ id: "20261014-101500-01aa" });
+    writeMeta(m);
+    writeFileSync(join(stateDir(), m.id, "stderr.log"), "private provider diagnostic");
+    writeExit(m.id, { code: 0, signal: null, ended_at: m.started_at, how: "failed", reason: "interrupted" });
+    const sent: string[] = [];
+    deliverPending("sess-a", (s) => sent.push(s));
+    assert.match(sent[0], /failed \(no usable final report\).*\nerror: interrupted/);
+    assert.doesNotMatch(sent[0], /private|exit 0/);
+    assert.ok(isDelivered(m.id));
+  } finally {
+    cleanup(root);
+  }
+});
+
 test("deliverPending: exit recorded while owner was down, delivered once", () => {
   const root = sandbox();
   try {

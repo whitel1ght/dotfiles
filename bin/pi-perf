@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import argparse
 import datetime as dt
+import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 
 
@@ -45,6 +47,71 @@ def on_day(value, day):
     return stamp is not None and stamp.astimezone().date() == day
 
 
+def valid_text(value, max_len=200):
+    return (isinstance(value, str) and bool(value.strip()) and len(value) <= max_len and
+            all(ord(c) >= 32 and ord(c) != 127 for c in value))
+
+
+def read_config(path):
+    try:
+        if path.stat().st_size > 2 * 1024 * 1024:
+            return None
+        return json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def configured_models(home):
+    """Model ids from the local pi catalog/config; only ids are retained."""
+    ids = set()
+    agent_dir = Path(os.environ.get('PI_CODING_AGENT_DIR') or (home / '.pi/agent'))
+    models = read_config(agent_dir / 'models.json')
+    if isinstance(models, dict):
+        providers = models.get('providers')
+        if isinstance(providers, dict):
+            for provider, cfg in providers.items():
+                if not valid_text(provider, 100) or '/' in provider or not isinstance(cfg, dict):
+                    continue
+                entries = cfg.get('models')
+                if not isinstance(entries, list):
+                    continue
+                for entry in entries:
+                    model_id = entry.get('id') if isinstance(entry, dict) else entry
+                    if valid_text(model_id, 200) and re.fullmatch(r'[\w./@+:-]+', model_id):
+                        ids.add(f'{provider}/{model_id}')
+                        ids.add(model_id)
+    settings = read_config(agent_dir / 'settings.json')
+    if isinstance(settings, dict):
+        enabled = settings.get('enabledModels')
+        if isinstance(enabled, list):
+            for model_id in enabled:
+                if valid_text(model_id, 200) and re.fullmatch(r'[\w./@+:-]+', model_id):
+                    ids.add(model_id)
+        provider, model = settings.get('defaultProvider'), settings.get('defaultModel')
+        if (valid_text(provider, 100) and valid_text(model, 200) and '/' not in provider and
+                re.fullmatch(r'[\w./@+:-]+', provider) and re.fullmatch(r'[\w./@+:-]+', model)):
+            ids.add(f'{provider}/{model}')
+            ids.add(model)
+    return ids
+
+
+THINKING_SUFFIX = re.compile(r':(off|minimal|low|medium|high|xhigh|max)$')
+
+
+def model_label(value, known):
+    if not isinstance(value, str) or not value.strip():
+        return 'other'
+    if value in known:
+        return value
+    suffix = THINKING_SUFFIX.search(value)
+    if suffix and value[:suffix.start()] in known:
+        return value
+    if valid_text(value, 100):
+        digest = hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest()[:12]
+        return f'other-{digest}'
+    return 'other'
+
+
 def main():
     parser = argparse.ArgumentParser(description='Offline Pi performance report for a local calendar day.')
     parser.add_argument('day', nargs='?', help='local date YYYY-MM-DD (default: today)')
@@ -67,6 +134,39 @@ def main():
                 number(row.get('rss')) and number(row.get('heapUsed')) and
                 number(row.get('ts')) and on_day(row.get('ts'), day)):
             report(session)['samples'].append(row)
+
+    # Retained pi-sub child outcomes are local state; only fixed status/reason
+    # counters and recognized catalog model ids or one-way hash labels are emitted.
+    known_models = configured_models(home)
+    child_root = Path(os.environ.get('PI_SUB_STATE_DIR', str(home / '.local/state/pi-sub')))
+    child_groups = {}
+    try:
+        children = sorted(p for p in child_root.iterdir() if p.is_dir())
+    except OSError:
+        children = []
+    for folder in children:
+        try:
+            meta = json.loads((folder / 'meta.json').read_text(encoding='utf-8'))
+            exit_record = json.loads((folder / 'exit.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(meta, dict) or not isinstance(exit_record, dict):
+            continue
+        completion_owner, meta_owner = exit_record.get('owner_session'), meta.get('owner_session')
+        owner = completion_owner if valid_text(completion_owner) else meta_owner
+        how, ended = exit_record.get('how'), exit_record.get('ended_at')
+        if (not valid_text(owner) or
+                not isinstance(how, str) or
+                how not in ('done', 'failed', 'stopped') or not on_day(ended, day)):
+            continue
+        model = model_label(meta.get('model'), known_models)
+        key = (owner, model)
+        counts = child_groups.setdefault(key, {'done': 0, 'failed': 0, 'stopped': 0,
+                                                'empty': 0, 'error': 0, 'interrupted': 0})
+        counts[how] += 1
+        reason = exit_record.get('reason')
+        if how == 'failed' and reason in ('empty', 'error', 'interrupted'):
+            counts[reason] += 1
 
     files = []
     root = home / '.pi/agent/sessions'
@@ -118,9 +218,18 @@ def main():
                 result['durations'].append(duration)
 
     print('Pi performance:', day.isoformat(), '(local day; sessions anonymized)')
-    if not reports:
+    ordered_reports = sorted(reports.items())
+    owners = {owner: i for i, (owner, _) in enumerate(ordered_reports, 1)}
+    for owner in sorted({owner for owner, _ in child_groups}):
+        if owner not in owners:
+            owners[owner] = len(owners) + 1
+    if not reports and not child_groups:
         print('No data')
-    for index, (_, data) in enumerate(sorted(reports.items()), 1):
+    for (owner, model), counts in sorted(child_groups.items(), key=lambda item: (owners[item[0][0]], item[0][1])):
+        print(f'Child outcomes — owner session {owners[owner]}, model {model}: '
+              f'done {counts["done"]}; failed {counts["failed"]}; stopped {counts["stopped"]}; '
+              f'failed reasons empty {counts["empty"]}, error {counts["error"]}, interrupted {counts["interrupted"]}')
+    for index, (_, data) in enumerate(ordered_reports, 1):
         print(f'\nSession {index}')
         samples = sorted(data['samples'], key=lambda row: row['ts'])
         if samples:

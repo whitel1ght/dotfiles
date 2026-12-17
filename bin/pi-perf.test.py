@@ -27,6 +27,92 @@ class ReportTest(unittest.TestCase):
     def run_report(self, *args):
         return subprocess.run(['python3', str(SCRIPT), *args], env=self.env, text=True, capture_output=True)
 
+    def write_catalog(self, models):
+        agent = self.home / '.pi/agent'
+        agent.mkdir(parents=True, exist_ok=True)
+        (agent / 'models.json').write_text(json.dumps({'providers': models}))
+
+    def test_child_outcomes_local_day_reasons_and_privacy(self):
+        state = self.home / 'custom-sub-state'
+        self.env['PI_SUB_STATE_DIR'] = str(state)
+        self.write_catalog({'provider': {'models': [{'id': 'model-v2'}]}})
+        def child(name, meta, exit_record):
+            folder = state / name
+            folder.mkdir(parents=True)
+            (folder / 'meta.json').write_text(json.dumps(meta))
+            if exit_record is not None:
+                (folder / 'exit.json').write_text(json.dumps(exit_record))
+        meta = {'owner_session': 'owner-secret', 'model': 'provider/model-v2'}
+        def ended(how, timestamp='2024-01-02T12:00:00Z', **extra):
+            return {'how': how, 'ended_at': timestamp, **extra}
+        child('a', meta, ended('failed', reason='empty', error='private error text'))
+        child('b', meta, ended('failed', reason='error'))
+        child('c', meta, ended('failed', reason='interrupted'))
+        child('d', meta, ended('failed'))  # legacy: counts by how only
+        child('e', meta, ended('done'))
+        child('f', {**meta, 'model': 'x' * 101}, ended('stopped'))
+        child('g', meta, ended('done', '2024-01-03T00:00:00Z'))
+        child('h', meta, None)  # pending
+        credential = 'sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789'
+        child('j', {**meta, 'model': credential}, ended('done'))
+        child('k', {**meta, 'model': credential}, ended('done'))
+        (state / 'bad').mkdir()
+        (state / 'bad/meta.json').write_text('{malformed')
+        child('i', meta, {'how': 'unknown', 'ended_at': '2024-01-02T12:00:00Z'})
+        result = self.run_report('2024-01-02')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('owner session 1, model provider/model-v2: done 1; failed 4; stopped 0; failed reasons empty 1, error 1, interrupted 1', result.stdout)
+        self.assertIn('model other: done 0; failed 0; stopped 1', result.stdout)
+        self.assertRegex(result.stdout, r'model other-[0-9a-f]{12}: done 2;')
+        for forbidden in ('owner-secret', 'private error text', 'error text', '/custom-sub-state', credential):
+            self.assertNotIn(forbidden, result.stdout)
+
+    def test_child_owner_numbers_follow_report_sessions(self):
+        state = self.home / 'custom-sub-state'
+        self.env['PI_SUB_STATE_DIR'] = str(state)
+        self.write_catalog({'p': {'models': [{'id': 'm'}]}})
+        state.mkdir()
+        for name, owner in [('a', 'owner-z'), ('b', 'owner-a'), ('c', 'owner-only')]:
+            folder = state / name
+            folder.mkdir()
+            (folder / 'meta.json').write_text(json.dumps({'owner_session': owner, 'model': 'm'}))
+            (folder / 'exit.json').write_text(json.dumps({'how': 'done', 'ended_at': '2024-01-02T12:00:00Z'}))
+        for name, session in [('a', 'owner-a'), ('z', 'owner-z')]:
+            self.lines(self.sessions / (name + '.jsonl'), [
+                {'type': 'session', 'id': session},
+                {'type': 'message', 'timestamp': '2024-01-02T00:00:00Z', 'message': {'role': 'assistant', 'usage': {}}},
+            ])
+        result = self.run_report('2024-01-02')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('owner session 1, model m', result.stdout)
+        self.assertIn('owner session 2, model m', result.stdout)
+        self.assertIn('owner session 3, model m', result.stdout)
+        self.assertNotIn('No data', result.stdout)
+
+    def test_child_owner_is_frozen_at_completion_not_adoption(self):
+        state = self.home / 'custom-sub-state'
+        self.env['PI_SUB_STATE_DIR'] = str(state)
+        self.write_catalog({'p': {'models': [{'id': 'm'}]}})
+        state.mkdir()
+        def child(name, meta, exit_record):
+            folder = state / name
+            folder.mkdir()
+            (folder / 'meta.json').write_text(json.dumps(meta))
+            (folder / 'exit.json').write_text(json.dumps(exit_record))
+        ended = {'how': 'done', 'ended_at': '2024-01-02T12:00:00Z'}
+        # Completed under owner-old, then meta.owner_session was rewritten by adoption.
+        child('a', {'owner_session': 'owner-new', 'model': 'p/m'}, {**ended, 'owner_session': 'owner-old'})
+        # Legacy exit without a completion owner falls back to meta.owner_session.
+        child('b', {'owner_session': 'owner-new', 'model': 'p/m'}, ended)
+        # Malformed completion owner is ignored in favour of the legacy field.
+        child('c', {'owner_session': 'owner-old', 'model': 'p/m'}, {**ended, 'owner_session': 123})
+        result = self.run_report('2024-01-02')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('owner session 1, model p/m: done 1;', result.stdout)
+        self.assertIn('owner session 2, model p/m: done 2;', result.stdout)
+        self.assertNotIn('owner-new', result.stdout)
+        self.assertNotIn('owner-old', result.stdout)
+
     def test_usage_telemetry_forks_and_privacy(self):
         sample = lambda ts, rss, heap, lag, children: dict(v=1, ts=ts, session='owner', rss=rss, heapUsed=heap, lagMs=lag, activeChildren=children)
         self.lines(self.samples, [sample(1704153600000, 100, 50, None, 2), sample(1704153630000, 150, 70, 5, 3)])

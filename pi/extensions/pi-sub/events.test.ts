@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-import { LineBuffer, activity, finalText, stats, toActivity } from "./events.ts";
+import { LineBuffer, activity, finalReport, stats, toActivity } from "./events.ts";
 
 // Fixture captured from a real pi 1.2.0 child run (2026-10-14):
 //   cd /tmp && PI_SUBAGENT=1 pi --mode json --no-session --no-extensions \
@@ -96,10 +96,21 @@ test("text deltas collapse to one stream line", () => {
   assert.deepEqual(lines.map((l) => [l.kind, l.text]), [["stream", "Done yet."]]);
 });
 
-test("finalText is last assistant message", () => {
+test("an unfinished turn or tool-only response supersedes earlier text", () => {
+  const prior = { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "interim" }] } };
+  for (const terminal of [
+    { type: "message_start", message: { role: "assistant", stopReason: "pending" } },
+    { type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall" }] } },
+    { type: "agent_settled", aborted: true },
+  ]) {
+    assert.deepEqual(finalReport([prior, terminal]), { text: "", reason: "interrupted" });
+  }
+});
+
+test("finalReport uses the terminal assistant message", () => {
   const events = new LineBuffer().push(FIXTURE).map((l) => JSON.parse(l));
   assert.ok(events.length > 0);
-  assert.equal(finalText(events), "DONE");
+  assert.deepEqual(finalReport(events), { text: "DONE" });
 });
 
 test("stats counts tool calls and input tokens", () => {
