@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+# Weekly attention metrics for /review, read-only.
+#
+#   loop-week FROM TO     local dates YYYY-MM-DD, inclusive
+#
+# Prints one markdown block from state already on disk: decide stats and decision
+# cards, the sibling obligation store, pi-sub outcomes, friction JSONL and ledger,
+# and pi session transcripts. It writes nothing and uses no network.
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import shutil
+import statistics
+import subprocess
+from pathlib import Path
+
+NOT_MEASURED = ('Not measured: event→wake lag (the watcher drops changes-since timestamps), '
+                'wakes without useful action (not logged), optional sprint intake (not recorded)')
+REASONS = ('error', 'empty', 'interrupted')
+
+
+def records(path):
+    try:
+        with path.open(encoding='utf-8', errors='replace') as source:
+            for line in source:
+                try:
+                    value = json.loads(line)
+                    if isinstance(value, dict):
+                        yield value
+                except (ValueError, RecursionError):
+                    continue
+    except OSError:
+        return
+
+
+def number(value):
+    try:
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
+
+
+def iso_date(value):
+    try:
+        day = dt.date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('date must be YYYY-MM-DD') from None
+    if day.isoformat() != value:
+        raise argparse.ArgumentTypeError('date must be YYYY-MM-DD')
+    return day
+
+
+def moment(value):
+    try:
+        if number(value):
+            return dt.datetime.fromtimestamp(value / 1000, dt.timezone.utc)
+        if isinstance(value, str):
+            parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+            return parsed if parsed.tzinfo else None
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+def frontmatter(path):
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != '---':
+        return None
+    fields = {}
+    for line in lines[1:]:
+        if line.strip() == '---':
+            return fields
+        if not line or line[0].isspace() or ':' not in line:
+            continue
+        key, value = line.split(':', 1)
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in '\'"':
+            value = value[1:-1]
+        fields[key.strip()] = value
+    return None
+
+
+def local_day(value):
+    stamp = moment(value)
+    return stamp.astimezone().date() if stamp is not None else None
+
+
+def duration(seconds):
+    total = max(0, int(seconds + 0.5))
+    if total < 60:
+        return f'{total}s'
+    minutes = (total + 30) // 60
+    if minutes < 60:
+        return f'{minutes}m'
+    hours, rest = divmod(minutes, 60)
+    return f'{hours}h' if rest == 0 else f'{hours}h {rest}m'
+
+
+def command(argv, timeout=30):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def unavailable(label, reason):
+    return f'- {label}: unavailable ({reason})'
+
+
+def repeat_keys(cards, lo, hi):
+    try:
+        paths = sorted(cards.glob('*.md')) + sorted((cards / 'done').glob('*/D-*.md'))
+    except OSError:
+        return None
+    counts = {}
+    for path in paths:
+        fields = frontmatter(path)
+        if not fields:
+            continue
+        day = fields.get('day') or fields.get('asked', '')[:10]
+        key = fields.get('key', '')
+        if not (lo <= day <= hi) or not key:
+            continue
+        counts[key] = counts.get(key, 0) + 1
+    repeats = sorted(((key, count) for key, count in counts.items() if count >= 2),
+                     key=lambda item: (-item[1], item[0]))
+    return repeats[:3]
+
+
+def decisions(lo, hi, state, decide):
+    binary = decide or shutil.which('decide') or str(Path.home() / '.local/bin/decide')
+    if os.sep not in binary:
+        binary = shutil.which(binary) or ''
+    if not binary or not os.access(binary, os.X_OK):
+        return None, 'missing'
+    cards = state / 'decisions'
+    if not cards.exists():
+        return None, 'missing'
+    if not cards.is_dir():
+        return None, 'unreadable'
+    days = max(1, (dt.date.today() - lo).days + 1)
+    result = command([binary, 'stats', '--days', str(days), '--json'])
+    if result is None or result.returncode != 0:
+        return None, 'failed'
+    try:
+        data = json.loads(result.stdout)
+    except (ValueError, RecursionError):
+        return None, 'malformed'
+    if not isinstance(data, dict) or not isinstance(data.get('days'), list):
+        return None, 'malformed'
+    totals = {'asked': 0, 'answered': 0, 'withdrawn': 0, 'open': 0}
+    medians = []
+    for row in data['days']:
+        if not isinstance(row, dict):
+            continue
+        day = row.get('day')
+        if not isinstance(day, str) or not lo.isoformat() <= day <= hi.isoformat():
+            continue
+        for field in totals:
+            value = row.get(field)
+            if number(value):
+                totals[field] += int(value)
+        median = row.get('median_secs')
+        if number(median):
+            medians.append(median)
+    repeats = repeat_keys(cards, lo.isoformat(), hi.isoformat())
+    if repeats is None:
+        return None, 'unreadable'
+    return (totals, statistics.median(medians) if medians else None, repeats), None
+
+
+def obligations():
+    script = Path(__file__).resolve().with_name('obligation')
+    if not script.is_file() or not os.access(script, os.X_OK):
+        return None, 'missing'
+    opened = command([str(script), 'list', '--open'])
+    due = command([str(script), 'check'])
+    if opened is None or due is None or opened.returncode != 0 or due.returncode != 0:
+        return None, 'failed'
+    count = lambda text: sum(1 for line in text.splitlines() if line.strip() and line.strip() != '(none)')
+    return (count(opened.stdout), count(due.stdout)), None
+
+
+def agent_runs(root, lo, hi):
+    if not root.exists():
+        return None, 'missing'
+    if not root.is_dir():
+        return None, 'unreadable'
+    try:
+        folders = sorted(path for path in root.iterdir() if path.is_dir())
+    except OSError:
+        return None, 'unreadable'
+    counts = {'done': 0, 'failed': 0, 'stopped': 0, **{reason: 0 for reason in REASONS}}
+    for folder in folders:
+        try:
+            meta = json.loads((folder / 'meta.json').read_text(encoding='utf-8'))
+            outcome = json.loads((folder / 'exit.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(meta, dict) or not isinstance(outcome, dict):
+            continue
+        how = outcome.get('how')
+        day = local_day(outcome.get('ended_at'))
+        if how not in ('done', 'failed', 'stopped') or day is None or not lo <= day <= hi:
+            continue
+        counts[how] += 1
+        reason = outcome.get('reason')
+        if how == 'failed' and reason in REASONS:
+            counts[reason] += 1
+    return counts, None
+
+
+def friction(signals_dir, wiki, lo, hi):
+    signals, signal_reason = None, 'missing'
+    if signals_dir.exists():
+        if not signals_dir.is_dir():
+            signal_reason = 'unreadable'
+        else:
+            signals, signal_reason = 0, None
+            try:
+                files = sorted(signals_dir.glob('*.jsonl'))
+            except OSError:
+                files = []
+                signal_reason = 'unreadable'
+            for path in files:
+                try:
+                    day = dt.date.fromisoformat(path.stem)
+                except ValueError:
+                    continue
+                if not lo <= day <= hi:
+                    continue
+                for row in records(path):
+                    signals += 1
+    ledger, ledger_reason = None, 'missing'
+    folder = wiki / 'work/friction'
+    if folder.exists():
+        if not folder.is_dir():
+            ledger_reason = 'unreadable'
+        else:
+            new = recurring = regressed = 0
+            try:
+                paths = sorted(folder.glob('F-*.md'))
+            except OSError:
+                paths = []
+                ledger_reason = 'unreadable'
+            for path in paths:
+                fields = frontmatter(path)
+                if not fields:
+                    continue
+                first = fields.get('first', '')
+                last = fields.get('last', '')
+                if lo.isoformat() <= first <= hi.isoformat():
+                    new += 1
+                if first and first < lo.isoformat() and lo.isoformat() <= last <= hi.isoformat():
+                    recurring += 1
+                if fields.get('status') == 'regressed' and lo.isoformat() <= last <= hi.isoformat():
+                    regressed += 1
+            ledger, ledger_reason = (new, recurring, regressed), None
+    return signals, signal_reason, ledger, ledger_reason
+
+
+def response_lag(root, lo, hi):
+    if not root.exists():
+        return None, 'missing'
+    if not root.is_dir():
+        return None, 'unreadable'
+    try:
+        paths = sorted(root.glob('*/*.jsonl'))
+    except OSError:
+        return None, 'unreadable'
+    wakes, lags = 0, []
+    for path in paths:
+        try:
+            if dt.date.fromtimestamp(path.stat().st_mtime) < lo:
+                continue
+        except OSError:
+            continue
+        pending = []
+        for row in records(path):
+            if row.get('type') == 'custom_message' and row.get('customType') == 'daily-event':
+                stamp = moment(row.get('timestamp'))
+                if stamp is not None and lo <= stamp.astimezone().date() <= hi:
+                    wakes += 1
+                    pending.append(stamp)
+            message = row.get('message')
+            if not isinstance(message, dict) or message.get('role') != 'assistant':
+                continue
+            stamp = moment(row.get('timestamp'))
+            if stamp is None:
+                continue
+            for wake in pending:
+                if stamp >= wake:
+                    lags.append((stamp - wake).total_seconds())
+            pending = []
+    return (wakes, lags), None
+
+
+def decisions_line(result):
+    totals, median, repeats = result
+    line = (f'- Decisions: {totals["asked"]} asked, {totals["answered"]} answered, '
+            f'{totals["withdrawn"]} withdrawn, {totals["open"]} open')
+    line += f'; per-day median {duration(median) if median is not None else "unavailable"}'
+    if repeats:
+        line += '; repeated by ticket: ' + ', '.join(f'{key} ×{count}' for key, count in repeats)
+    return line
+
+
+def agents_line(counts):
+    line = f'- Agent runs: {counts["done"]} done, {counts["failed"]} failed'
+    reasons = [f'{reason} {counts[reason]}' for reason in REASONS if counts[reason]]
+    if reasons:
+        line += ' (' + ', '.join(reasons) + ')'
+    return line + f', {counts["stopped"]} stopped'
+
+
+def friction_line(signals, signal_reason, ledger, ledger_reason):
+    if signals is None and ledger is None:
+        return unavailable('Friction', signal_reason or ledger_reason)
+    if signals is None:
+        new, recurring, regressed = ledger
+        return (f'- Friction: signals unavailable ({signal_reason}), '
+                f'{new} new, {recurring} recurring, {regressed} regressed')
+    if ledger is None:
+        return (f'- Friction: {signals} signals, '
+                f'new/recurring/regressed unavailable ({ledger_reason})')
+    new, recurring, regressed = ledger
+    return f'- Friction: {signals} signals, {new} new, {recurring} recurring, {regressed} regressed'
+
+
+def lag_line(result):
+    wakes, lags = result
+    if wakes == 0:
+        return '- Response lag: no pi wakes'
+    noun = 'wake' if wakes == 1 else 'wakes'
+    if not lags:
+        return f'- Response lag: {wakes} pi {noun}, median unavailable (no action)'
+    return f'- Response lag: {wakes} pi {noun}, median {duration(statistics.median(lags))} to first action'
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Weekly attention metrics for /review (read-only).')
+    parser.add_argument('from_day', metavar='FROM', type=iso_date,
+                        help='first local date YYYY-MM-DD')
+    parser.add_argument('to_day', metavar='TO', type=iso_date,
+                        help='last local date YYYY-MM-DD')
+    args = parser.parse_args()
+    lo, hi = args.from_day, args.to_day
+    if hi < lo:
+        parser.error('FROM is after TO')
+
+    home = Path.home()
+    state = Path(os.environ.get('RUN_DAY_STATE_DIR') or (home / '.local/state/run-day'))
+    decide = os.environ.get('DECIDE', '')
+    pi_sub = Path(os.environ.get('LOOP_WEEK_PI_SUB') or (home / '.local/state/pi-sub'))
+    friction_dir = Path(os.environ.get('LOOP_WEEK_FRICTION_DIR') or (home / '.local/state/friction'))
+    wiki = Path(os.environ.get('LOOP_WEEK_WIKI') or (home / 'wiki'))
+    sessions = Path(os.environ.get('LOOP_WEEK_SESSIONS') or (home / '.pi/agent/sessions'))
+
+    decisions_result, decisions_reason = decisions(lo, hi, state, decide)
+    obligations_result, obligations_reason = obligations()
+    agents_result, agents_reason = agent_runs(pi_sub, lo, hi)
+    signals, signal_reason, ledger, ledger_reason = friction(friction_dir, wiki, lo, hi)
+    lag_result, lag_reason = response_lag(sessions, lo, hi)
+
+    print('## Attention')
+    print()
+    print(decisions_line(decisions_result) if decisions_result else unavailable('Decisions', decisions_reason))
+    print(f'- Obligations: {obligations_result[0]} open now, {obligations_result[1]} due or overdue'
+          if obligations_result else unavailable('Obligations', obligations_reason))
+    print(agents_line(agents_result) if agents_result else unavailable('Agent runs', agents_reason))
+    print(friction_line(signals, signal_reason, ledger, ledger_reason))
+    print(lag_line(lag_result) if lag_result else unavailable('Response lag', lag_reason))
+    print(f'- {NOT_MEASURED}')
+
+
+if __name__ == '__main__':
+    main()

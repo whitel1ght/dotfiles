@@ -517,6 +517,11 @@ if [ -f "$DOTFILES_DIR/bin/daily-stats" ]; then
     create_symlink "$DOTFILES_DIR/bin/daily-stats" "$HOME/.local/bin/daily-stats"
 fi
 
+# loop-week composes the weekly /review attention block from existing local state.
+if [ -f "$DOTFILES_DIR/bin/loop-week" ]; then
+    create_symlink "$DOTFILES_DIR/bin/loop-week" "$HOME/.local/bin/loop-week"
+fi
+
 # diary-links moves the inline links in diary plan/report blocks to trailing refs.
 if [ -f "$DOTFILES_DIR/bin/diary-links" ]; then
     create_symlink "$DOTFILES_DIR/bin/diary-links" "$HOME/.local/bin/diary-links"

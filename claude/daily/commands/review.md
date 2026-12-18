@@ -33,9 +33,11 @@ For one period with `from`, `to`, `id`, `level`:
 ```bash
 STATS="$(daily-stats <from> <to>)"
 printf '%s' "$STATS" | jq -r '"## Numbers\n\n\(.from) to \(.to): \(.days) planned day(s).\n\n- Planned: \(.items.planned)\n- Done: \(.items.done)\n- Blocked: \(.items.blocked)\n- Deferred: \(.items.deferred)\n- Still open: \(.items.open)\n- MRs merged: \(.merged_mrs | length)"' > <scratchpad>/numbers-<id>.md
+printf '\n' >> <scratchpad>/numbers-<id>.md
+loop-week <from> <to> >> <scratchpad>/numbers-<id>.md
 ```
 
-   If `daily-stats` fails, stop and show its error: never estimate numbers.
+   The `## Attention` block is read-only; a line that says `unavailable` means that source was missing and is reported as such, never estimated. If `daily-stats` fails, stop and show its error: never estimate numbers.
 2. Inputs, as a list of paths (the subagent reads them itself). Write the extraction output to scratchpad files, not the terminal:
 
 ```bash

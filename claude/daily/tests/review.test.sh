@@ -11,6 +11,7 @@ frontmatter_has "$R" description
 frontmatter_has "$R" argument-hint
 has "$R" '${CLAUDE_PLUGIN_ROOT}/scripts/review-period' "resolves the period with the script"
 has "$R" "daily-stats <from> <to>" "numbers come from daily-stats"
+has "$R" 'loop-week' "attention block comes from loop-week"
 has "$R" "never estimate numbers" "no invented numbers"
 has "$R" "Shipped" "section Shipped"
 has "$R" "Per project" "section Per project"
