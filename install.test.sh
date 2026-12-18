@@ -104,6 +104,12 @@ echo "loop-week"
     && pass "loop-week is linked into ~/.local/bin" \
     || fail "loop-week is linked into ~/.local/bin" "missing or incorrect link"
 
+# --- sprint backpressure -----------------------------------------------------
+echo "backpressure"
+[ "$(readlink "$SANDBOX/.local/bin/backpressure")" = "$TEST_DIR/bin/backpressure" ] \
+    && pass "backpressure is linked into ~/.local/bin" \
+    || fail "backpressure is linked into ~/.local/bin" "missing or incorrect link"
+
 # --- gradle ------------------------------------------------------------------
 echo "gradle"
 [ "$(readlink "$SANDBOX/.gradle/init.d/groovy-heap.gradle")" = "$TEST_DIR/gradle/init.d/groovy-heap.gradle" ] \
@@ -182,6 +188,9 @@ out2="$(run_install)"
 [ "$(readlink "$SANDBOX/.local/bin/loop-week")" = "$TEST_DIR/bin/loop-week" ] \
     && pass "re-run keeps the loop-week link" \
     || fail "re-run keeps the loop-week link" "missing or incorrect link"
+[ "$(readlink "$SANDBOX/.local/bin/backpressure")" = "$TEST_DIR/bin/backpressure" ] \
+    && pass "re-run keeps the backpressure link" \
+    || fail "re-run keeps the backpressure link" "missing or incorrect link"
 after="$(shasum -a 256 < "$SANDBOX/.zshrc.local")"
 [ "$before" = "$after" ] && pass "re-run leaves an existing file untouched" \
     || fail "re-run leaves an existing file untouched" "checksum changed"

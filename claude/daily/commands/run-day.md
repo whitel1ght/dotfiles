@@ -359,6 +359,8 @@ state's header), fill the free slots in this order:
 3. Open `wait` and `me` items whose state moved: a `wait` item whose blocker cleared (the pipeline, the other person's push or reply) is dispatched, and for a `review` item only after `review-gate <project path> <iid>` exits 0 (1: class `me`, `already approved`; 3: leave it); for a merge item with a green pipeline and approvals and no decision open, file the merge decision with the MR link, but only once every other open MR of its ticket is mergeable too, or the MR has a `Merge ahead:` line (Write rules: a feature never merges in parts).
 4. The sprint: the user's tickets first, then the team's unassigned To-Do tickets, highest rank first. Each line is `KEY<TAB>status<TAB>summary`:
 
+   Before pulling: `backpressure` — log only, never a gate; if it prints `would pause:`, note it in the run's notes and take tickets anyway.
+
 ```bash
 jt --list -m
 jt --list -u

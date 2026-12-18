@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+# Observation-only sprint backpressure for /run-day Keep busy.
+#
+#   backpressure [--now ISO8601] [--state-dir DIR] [--diary DIR]
+#   backpressure --report [--days N] [--now ISO8601] [--state-dir DIR]
+#
+# Computes four queue signals from existing local state: unreconciled failed
+# pi-sub runs in the last 24 h, open decisions, own MRs with no approvals and
+# sprint tickets in progress that today's plan did not name. With no arguments
+# it appends one JSON line to <state-dir>/backpressure.jsonl and prints a line
+# only when a threshold would pause; it never blocks intake. --report tables
+# the recorded checks. Thresholds are hypotheses from
+# ~/wiki/work/daily-loop-improvements/plan.md Task 4.
+import argparse
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+from collections import Counter
+from pathlib import Path
+
+THRESHOLDS = (('failures', 1), ('decisions', 3), ('mrs', 5), ('speculative', 2))
+TICKET = re.compile(r'[A-Za-z]{2,10}-\d+')
+SPRINT = ('In Progress', 'In MR', 'In Development')
+
+
+def moment(value):
+    try:
+        if isinstance(value, str):
+            parsed = dt.datetime.fromisoformat(value.replace('Z', '+00:00'))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)
+    except (ValueError, OverflowError):
+        pass
+    return None
+
+
+def iso_moment(value):
+    parsed = moment(value)
+    if parsed is None:
+        raise argparse.ArgumentTypeError('must be ISO8601')
+    return parsed
+
+
+def positive(value):
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('must be an integer') from None
+    if parsed < 1:
+        raise argparse.ArgumentTypeError('must be at least 1')
+    return parsed
+
+
+def records(path):
+    try:
+        with path.open(encoding='utf-8', errors='replace') as source:
+            for line in source:
+                try:
+                    value = json.loads(line)
+                    if isinstance(value, dict):
+                        yield value
+                except (ValueError, RecursionError):
+                    continue
+    except OSError:
+        return
+
+
+def command(argv, timeout=30):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def binary(name):
+    found = shutil.which(name)
+    if found:
+        return found
+    fallback = Path.home() / '.local/bin' / name
+    return str(fallback) if fallback.is_file() and os.access(fallback, os.X_OK) else None
+
+
+def label_key(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    label = value.strip()
+    return label.casefold() if TICKET.fullmatch(label) else label
+
+
+def failures(root, now):
+    if not root.is_dir():
+        return None, 'no pi-sub state'
+    try:
+        folders = sorted(path for path in root.iterdir() if path.is_dir())
+    except OSError:
+        return None, 'no pi-sub state'
+    runs = []
+    for folder in folders:
+        try:
+            meta = json.loads((folder / 'meta.json').read_text(encoding='utf-8'))
+            outcome = json.loads((folder / 'exit.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if not isinstance(meta, dict) or not isinstance(outcome, dict):
+            continue
+        ended = moment(outcome.get('ended_at'))
+        if ended is None:
+            continue
+        runs.append((ended, outcome.get('how'), label_key(meta.get('label'))))
+    cutoff = now - dt.timedelta(hours=24)
+    count = 0
+    for ended, how, label in runs:
+        if how != 'failed' or not cutoff <= ended <= now:
+            continue
+        reconciled = any(other_how == 'done' and other_ended > ended and other_label == label
+                         for other_ended, other_how, other_label in runs)
+        if label is None or not reconciled:
+            count += 1
+    return count, None
+
+
+def decisions(now):
+    del now
+    path = os.environ.get('DECIDE') or binary('decide')
+    if path and os.sep not in path:
+        path = shutil.which(path)
+    if not path or not os.access(path, os.X_OK):
+        return None, 'decide missing'
+    result = command([path, 'count'])
+    if result is None or result.returncode != 0:
+        return None, 'decide failed'
+    text = result.stdout.strip()
+    if not text:
+        return 0, None
+    try:
+        value = int(text)
+    except ValueError:
+        return None, 'decide malformed'
+    if value < 0:
+        return None, 'decide malformed'
+    return value, None
+
+
+def mrs(now):
+    del now
+    glab = binary('glab')
+    if not glab:
+        return None, 'glab missing'
+    result = command([glab, 'api', 'merge_requests?scope=created_by_me&state=opened&per_page=100'])
+    if result is None or result.returncode != 0:
+        return None, 'glab failed'
+    try:
+        opened = json.loads(result.stdout)
+    except (ValueError, RecursionError):
+        return None, 'glab malformed'
+    if not isinstance(opened, list):
+        return None, 'glab malformed'
+    pending = [mr for mr in opened if isinstance(mr, dict) and mr.get('draft') is False]
+    if len(pending) > 25:
+        return None, 'too many open MRs to check approvals'
+    count = unknown = 0
+    for mr in pending:
+        project, iid = mr.get('project_id'), mr.get('iid')
+        if project is None or iid is None:
+            unknown += 1
+            continue
+        approvals = command([glab, 'api', f'projects/{project}/merge_requests/{iid}/approvals'])
+        if approvals is None or approvals.returncode != 0:
+            unknown += 1
+            continue
+        try:
+            data = json.loads(approvals.stdout)
+        except (ValueError, RecursionError):
+            unknown += 1
+            continue
+        approved = data.get('approved_by') if isinstance(data, dict) else None
+        if not isinstance(approved, list):
+            unknown += 1
+            continue
+        if not approved:
+            count += 1
+    return count, (f'approvals unknown for {unknown} MRs' if unknown else None)
+
+
+def speculative(diary, now):
+    jt = binary('jt')
+    if not jt:
+        return None, 'jt missing'
+    result = command([jt, '--list', '-m'])
+    if result is None or result.returncode != 0:
+        return None, 'jt failed'
+    try:
+        plan = (diary / f'{now.astimezone().date().isoformat()}.md').read_text(
+            encoding='utf-8', errors='replace')
+    except OSError:
+        plan = ''
+    count = 0
+    for line in result.stdout.splitlines():
+        parts = line.split('\t')
+        if len(parts) < 2:
+            continue
+        key, status = parts[0].strip(), parts[1].strip()
+        if key and status in SPRINT and key not in plan:
+            count += 1
+    return count, None
+
+
+def collect(args, now, state, diary):
+    pi_sub = Path(os.environ['PI_SUB_STATE_DIR']) if os.environ.get('PI_SUB_STATE_DIR') else state.parent / 'pi-sub'
+    signals = {}
+    unavailable = {}
+    for name, finder in (('failures', lambda: failures(pi_sub, now)),
+                         ('decisions', lambda: decisions(now)),
+                         ('mrs', lambda: mrs(now)),
+                         ('speculative', lambda: speculative(diary, now))):
+        value, reason = finder()
+        signals[name] = value
+        if reason:
+            unavailable[name] = reason
+    triggered = [name for name, threshold in THRESHOLDS
+                 if signals[name] is not None and signals[name] >= threshold]
+    return signals, triggered, unavailable
+
+
+def observe(args, now, state, diary):
+    signals, triggered, unavailable = collect(args, now, state, diary)
+    row = {
+        'ts': now.astimezone(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+        'failures': signals['failures'],
+        'decisions': signals['decisions'],
+        'mrs': signals['mrs'],
+        'speculative': signals['speculative'],
+        'triggered': triggered,
+        'unavailable': unavailable,
+    }
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / 'backpressure.jsonl').open('a', encoding='utf-8') as out:
+        out.write(json.dumps(row) + '\n')
+    if triggered:
+        details = ', '.join(f'{name} ({signals[name]} >= {threshold})'
+                            for name, threshold in THRESHOLDS if name in triggered)
+        print(f'would pause: {details}')
+
+
+def report(args, now, state):
+    days = args.days or 7
+    today = now.astimezone().date()
+    cutoff = today - dt.timedelta(days=days - 1)
+    rows = {}
+    for row in records(state / 'backpressure.jsonl'):
+        stamp = moment(row.get('ts'))
+        if stamp is None:
+            continue
+        day = stamp.astimezone().date()
+        if not cutoff <= day <= today:
+            continue
+        bucket = rows.setdefault(day, {'checks': 0, 'pause': 0, 'thresholds': Counter()})
+        bucket['checks'] += 1
+        triggered = row.get('triggered')
+        names = {name for name in triggered if isinstance(name, str)} if isinstance(triggered, list) else set()
+        names &= {name for name, _ in THRESHOLDS}
+        if names:
+            bucket['pause'] += 1
+        bucket['thresholds'].update(names)
+    print('| day | checks | would pause | thresholds |')
+    print('| --- | --- | --- | --- |')
+    for day in sorted(rows):
+        bucket = rows[day]
+        counts = ', '.join(f'{name} {bucket["thresholds"][name]}'
+                           for name, _ in THRESHOLDS if bucket['thresholds'][name])
+        print(f'| {day.isoformat()} | {bucket["checks"]} | {bucket["pause"]} | {counts or "-"} |')
+    checks = sum(bucket['checks'] for bucket in rows.values())
+    paused = sum(bucket['pause'] for bucket in rows.values())
+    print()
+    print(f'would pause in {paused} of {checks} checks')
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description='A log-only queue backpressure for /run-day Keep busy: record '
+                    'failures, decisions, mrs and speculative tickets. Thresholds are '
+                    'hypotheses (failures >= 1, decisions >= 3, mrs >= 5, speculative >= 2); '
+                    'it only logs and never gates intake.')
+    parser.add_argument('--report', action='store_true', help='table the recorded checks instead of appending')
+    parser.add_argument('--days', type=positive, help='report window in days (default 7)')
+    parser.add_argument('--now', type=iso_moment, help='observation time, for tests')
+    parser.add_argument('--state-dir', help='run-day state directory override')
+    parser.add_argument('--diary', help='diary directory override')
+    args = parser.parse_args()
+    if args.days and not args.report:
+        parser.error('--days requires --report')
+    now = args.now or dt.datetime.now(dt.timezone.utc)
+    state = Path(args.state_dir).expanduser() if args.state_dir else Path.home() / '.local/state/run-day'
+    diary = Path(args.diary).expanduser() if args.diary else Path.home() / 'wiki/diary'
+    if args.report:
+        report(args, now, state)
+    else:
+        observe(args, now, state, diary)
+
+
+if __name__ == '__main__':
+    main()

@@ -522,6 +522,11 @@ if [ -f "$DOTFILES_DIR/bin/loop-week" ]; then
     create_symlink "$DOTFILES_DIR/bin/loop-week" "$HOME/.local/bin/loop-week"
 fi
 
+# backpressure records when optional sprint intake would pause; /run-day logs only.
+if [ -f "$DOTFILES_DIR/bin/backpressure" ]; then
+    create_symlink "$DOTFILES_DIR/bin/backpressure" "$HOME/.local/bin/backpressure"
+fi
+
 # diary-links moves the inline links in diary plan/report blocks to trailing refs.
 if [ -f "$DOTFILES_DIR/bin/diary-links" ]; then
     create_symlink "$DOTFILES_DIR/bin/diary-links" "$HOME/.local/bin/diary-links"

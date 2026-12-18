@@ -819,6 +819,8 @@ state's header), fill the free slots in this order:
 4. The sprint: the user's tickets first, then the team's unassigned To-Do tickets, highest rank
    first. Each line is `KEY<TAB>status<TAB>summary`:
 
+   Before pulling: `backpressure` — log only, never a gate; if it prints `would pause:`, note it in the run's notes and take tickets anyway.
+
 ```bash
 jt --list -m
 jt --list -u
