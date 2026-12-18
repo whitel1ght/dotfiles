@@ -33,8 +33,8 @@ class DayMetricsTest(unittest.TestCase):
     def user(self, stamp, content):
         return {'type': 'message', 'message': {'role': 'user', 'timestamp': stamp, 'content': content}}
 
-    def assistant(self, stamp, duration, tools=1, output=10, reasoning=4, error=False):
-        content = [{'type': 'toolCall', 'name': 'bash', 'arguments': {}} for _ in range(tools)]
+    def assistant(self, stamp, duration, tools=1, output=10, reasoning=4, error=False, args=None):
+        content = [{'type': 'toolCall', 'name': 'bash', 'arguments': args if isinstance(args, dict) else {}} for _ in range(tools)]
         return {'type': 'message', 'message': {
             'role': 'assistant', 'timestamp': stamp, 'durationMs': duration,
             'stopReason': 'error' if error else ('toolUse' if tools else 'stop'),
@@ -54,6 +54,7 @@ class DayMetricsTest(unittest.TestCase):
         self.write('main.jsonl', [
             self.session('main-session-secret'),
             self.user(1704153600000, [{'type': 'text', 'text': '# /run-day\n\nArguments:'}]),
+            {'type': 'thinking_level_change', 'timestamp': '2024-01-02T00:00:00Z', 'thinkingLevel': 'private-level'},
             self.assistant(1704153601000, 2000, tools=1, output=100, reasoning=40),
             self.tool_result(1704153604000, 500),
             self.assistant(1704153605000, 3000, tools=2, output=300, reasoning=60),
@@ -77,10 +78,41 @@ class DayMetricsTest(unittest.TestCase):
             'median_duration_s: 2.0', 'p90_duration_s: 3.0', 'max_duration_s: 3.0',
             'output_tokens: 450', 'reasoning_tokens: 110', 'reasoning_share_pct: 24.4',
             'avg_output_tokens: 150.0', 'cache_hit_pct: 90.0', 'tool_time_s: 1', 'errors: 0',
+            'thinking_level_changes: 1', 'thinking_level_calls: other=3', 'thinking_level_call_pct: other=100.0',
+            'inbox_wake_packets: 0', 'inbox_wake_files: 0', 'inbox_wake_truncated: 0',
+            'inbox_file_opens: 0', 'inbox_truncated_opens: 0', 'inbox_untruncated_opens: 0',
         ):
             self.assertIn(expected, out)
-        for forbidden in ('main-session-secret', 'do-not-print', 'small-session'):
+        for forbidden in ('main-session-secret', 'do-not-print', 'small-session', 'private-level'):
             self.assertNotIn(forbidden, out)
+
+    def test_thinking_levels_and_inbox_wake_packet_opens(self):
+        first = '20240102T000000-ECFX-1-abcd.md'
+        second = '20240102T000001-ECFX-2-efgh.md'
+        packet = (f'inbox: 2 new\n\n{first}\nsecret body\n\n{second}\n'
+                  + 'x' * 1200 + f'\n[+500 chars: {second}]')
+        self.write('day.jsonl', [
+            self.session('day-session'),
+            self.user(1704153600000, '# /run-day'),
+            {'type': 'custom_message', 'customType': 'daily-event', 'content': packet,
+             'display': True, 'timestamp': '2024-01-02T00:00:02Z'},
+            {'type': 'thinking_level_change', 'timestamp': '2024-01-02T00:00:03Z', 'thinkingLevel': 'high'},
+            self.assistant(1704153603000, 1000, tools=1, args={'path': f'/tmp/run-day/inbox/{second}'}),
+            {'type': 'thinking_level_change', 'timestamp': '2024-01-02T00:00:04Z', 'thinkingLevel': 'low'},
+            self.assistant(1704153605000, 1000, tools=1, args={'path': f'/tmp/run-day/inbox/{first}'}),
+        ])
+        result = self.run_metrics('2024-01-02')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = result.stdout
+        for expected in (
+            'thinking_level_changes: 2', 'thinking_level_calls: high=1 low=1',
+            'thinking_level_call_pct: high=50.0 low=50.0', 'inbox_wake_packets: 1',
+            'inbox_wake_files: 2', 'inbox_wake_truncated: 1', 'inbox_file_opens: 2',
+            'inbox_truncated_opens: 1', 'inbox_untruncated_opens: 1',
+        ):
+            self.assertIn(expected, out)
+        self.assertNotIn('secret body', out)
+        self.assertNotIn(first, out)
 
     def test_no_session_and_invalid_day(self):
         self.write('plain.jsonl', [

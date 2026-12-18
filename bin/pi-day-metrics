@@ -2,11 +2,12 @@
 """Offline metrics for the main Pi /run-day session on a local calendar day.
 
 Reads ~/.pi/agent/sessions/*.jsonl, picks the largest /run-day session on the
-day, and prints turn, batching, latency and token metrics. The /run-day marker
-may sit in any user message (a start-day plan prompt can precede it); an
-optional session id prefix measures that session instead, for continuation
-sessions that never carried the marker. No conversation text is printed; only
-the session id prefix and numeric measurements.
+day, and prints turn, batching, latency, token, thinking-level and inbox wake
+packet metrics. The /run-day marker may sit in any user message (a start-day
+plan prompt can precede it); an optional session id prefix measures that
+session instead, for continuation sessions that never carried the marker. No
+conversation text is printed; only the session id prefix, fixed metric labels
+and numbers.
 """
 import argparse
 import datetime as dt
@@ -18,6 +19,11 @@ import statistics
 from pathlib import Path
 
 RUN_DAY = re.compile(r'(?m)^\s*# /run-day\b|/daily:run-day')
+THINKING_LEVELS = ('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')
+INBOX_MESSAGE = re.compile(r'^\d{8}T\d{6}-[A-Za-z0-9-]+-[A-Za-z0-9]{4}\.md$')
+INBOX_FILE = re.compile(r'\d{8}T\d{6}-[A-Za-z0-9-]+-[A-Za-z0-9]{4}\.md')
+INBOX_MARKER = re.compile(r'^\[\+\d+ chars: ([^\]\n]+)\]$')
+INBOX_HEADER = re.compile(r'^inbox: \d+ new(?:\r?\n|$)')
 
 
 def records(path):
@@ -71,14 +77,44 @@ def session_metrics(path, day, force=False):
     session_id = None
     run_day = False
     assistants = []
+    assistant_levels = []
     tool_results = []
     all_stamps = []
+    thinking_changes = 0
+    thinking_level = 'unset'
+    inbox_packets = []
     for row in records(path):
-        if row.get('type') == 'session':
+        kind = row.get('type')
+        if kind == 'session':
             if isinstance(row.get('id'), str) and row['id']:
                 session_id = row['id']
             continue
-        if row.get('type') != 'message':
+        if kind == 'thinking_level_change':
+            value = row.get('thinkingLevel')
+            if isinstance(value, str) and value in THINKING_LEVELS:
+                thinking_level = value
+            elif isinstance(value, str):
+                thinking_level = 'other'
+            else:
+                thinking_level = 'unset'
+            if on_day(row.get('timestamp'), day):
+                thinking_changes += 1
+            continue
+        if kind == 'custom_message':
+            if row.get('customType') == 'daily-event' and on_day(row.get('timestamp'), day):
+                content = row.get('content')
+                if isinstance(content, str) and INBOX_HEADER.match(content):
+                    names = set()
+                    truncated = set()
+                    for line in content.splitlines():
+                        if INBOX_MESSAGE.fullmatch(line):
+                            names.add(line)
+                        marker = INBOX_MARKER.fullmatch(line)
+                        if marker:
+                            truncated.add(marker.group(1))
+                    inbox_packets.append((names, truncated & names))
+            continue
+        if kind != 'message':
             continue
         message = row.get('message')
         if not isinstance(message, dict):
@@ -92,6 +128,7 @@ def session_metrics(path, day, force=False):
                 run_day = True
         elif role == 'assistant' and on_day(stamp, day):
             assistants.append(message)
+            assistant_levels.append(thinking_level)
         elif role == 'toolResult' and on_day(stamp, day):
             tool_results.append(message)
     if (not force and not run_day) or not assistants:
@@ -102,6 +139,9 @@ def session_metrics(path, day, force=False):
         'assistants': assistants,
         'tool_results': tool_results,
         'stamps': all_stamps,
+        'thinking_levels': assistant_levels,
+        'thinking_changes': thinking_changes,
+        'inbox_packets': inbox_packets,
     }
 
 
@@ -236,6 +276,43 @@ def main():
     print('cache_hit_pct:', fmt(cache_tokens / (input_tokens + cache_tokens) * 100) if input_tokens + cache_tokens else 'n/a')
     print('tool_time_s:', fmt(tool_time, 0))
     print('errors:', errors)
+    level_counts = {}
+    for level in selected['thinking_levels']:
+        level_counts[level] = level_counts.get(level, 0) + 1
+    ordered_levels = sorted(level_counts, key=lambda name: (-level_counts[name], name))
+    print('thinking_level_changes:', selected['thinking_changes'])
+    print('thinking_level_calls:', ' '.join(f'{name}={level_counts[name]}' for name in ordered_levels) if ordered_levels else 'n/a')
+    print('thinking_level_call_pct:', ' '.join(f'{name}={fmt(level_counts[name] / calls * 100)}' for name in ordered_levels) if ordered_levels else 'n/a')
+    packet_names = {}
+    packet_files = packet_truncated = 0
+    for names, truncated in selected['inbox_packets']:
+        packet_files += len(names)
+        packet_truncated += len(truncated)
+        for name in names:
+            packet_names[name] = packet_names.get(name, False) or name in truncated
+    opened = set()
+    for message in assistants:
+        content = message.get('content')
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or part.get('type') != 'toolCall':
+                continue
+            arguments = part.get('arguments')
+            try:
+                blob = json.dumps(arguments, ensure_ascii=False, sort_keys=True)
+            except (TypeError, ValueError):
+                blob = str(arguments)
+            for name in INBOX_FILE.findall(blob):
+                if name in packet_names:
+                    opened.add(name)
+    opened_truncated = sum(1 for name in opened if packet_names[name])
+    print('inbox_wake_packets:', len(selected['inbox_packets']))
+    print('inbox_wake_files:', packet_files)
+    print('inbox_wake_truncated:', packet_truncated)
+    print('inbox_file_opens:', len(opened))
+    print('inbox_truncated_opens:', opened_truncated)
+    print('inbox_untruncated_opens:', len(opened) - opened_truncated)
     print('span_hours:', fmt(span_hours))
     if fit_fixed is not None:
         print('fit_fixed_s:', fmt(fit_fixed, 2))
