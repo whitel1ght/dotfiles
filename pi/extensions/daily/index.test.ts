@@ -619,6 +619,7 @@ test("wake thinking: timer wakes run low, new information runs high", () => {
     "[daily-plan] 2 new plan lines: run Keep busy of /run-day (section 11).",
     "[daily-slack] check 1/20: run /slack-check.",
     "[daily-idle] no agent running: run Keep busy of /run-day (section 11).",
+    "[daily-obligation] due/overdue: O-1 (ECFX-1, owner main, date:2026-01-01): answer Levi. Check them and reconcile them in /run-day.",
   ]) {
     assert.equal(thinkingForWake(text), "low", text);
   }

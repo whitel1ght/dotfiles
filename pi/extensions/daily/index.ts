@@ -454,7 +454,7 @@ type ThinkingPhase = "low" | "high";
 
 /** Timer wakes carry no new work and triage at low; anything that brings new information runs high. */
 export function thinkingForWake(content: string): ThinkingPhase {
-  return /^\[daily-(wake|plan|slack|idle)\]/.test(content) ? "low" : "high";
+  return /^\[daily-(wake|plan|slack|idle|obligation)\]/.test(content) ? "low" : "high";
 }
 
 function setThinking(pi: ExtensionAPI, level: ThinkingPhase) {

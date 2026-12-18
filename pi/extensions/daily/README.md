@@ -28,7 +28,7 @@ Three jobs, all reusing Claude Code's harness-free parsers in place
   woken; `watch.lock` in the state dir keeps a second pi session from consuming the same
   cursor. Stops on `stop`, on session shutdown, and by itself once the run state is gone.
   While the watcher runs it also sets the session's thinking level: timer wakes (`[daily-wake]`,
-  `[daily-plan]`, `[daily-slack]`, `[daily-idle]`) run at low; user input, a typed `/run-day`,
+  `[daily-plan]`, `[daily-slack]`, `[daily-idle]`, `[daily-obligation]`) run at low; user input, a typed `/run-day`,
   decision nudges and wakes that bring new information (`inbox: N new`, `[daily-event]`) run at
   high. The same rule is applied on `/daily-update` resume.
 - **Decisions questions in the session** ([`question.ts`](question.ts)) — a card this session
