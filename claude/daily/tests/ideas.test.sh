@@ -33,4 +33,13 @@ has "$C" "/daily:ideas" "commands: names its namespaced command"
 has "$P" "/ideas" "pi: names its command"
 lacks "$P" "/daily:" "pi: no Claude-only names"
 
+echo "== subtraction pass: both system prompts =="
+S="$TEST_DIR/../commands/system.md"
+SP="$TEST_DIR/../../../pi/prompts/system.md"
+for f in "$S" "$SP"; do
+  side="$(basename "$(dirname "$f")")"
+  has "$f" "## Subtraction pass" "$side: has the subtraction pass"
+  has "$f" "work/system/subtraction/" "$side: writes the monthly page"
+done
+
 finish
