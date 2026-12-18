@@ -18,6 +18,7 @@ assert_not_contains() { case "$1" in *"$2"*) fail "$3" "[$2] unexpectedly in [$1
 SANDBOX="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$SANDBOX"' EXIT
 export TZ=UTC
+unset PI_SUB_STATE_DIR
 NOW=2026-12-18T12:00:00Z
 STUBS="$SANDBOX/stubs"; HOME_DIR="$SANDBOX/home"; EMPTY="$SANDBOX/empty"
 BASE_PATH="/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
@@ -168,17 +169,38 @@ assert_eq "would pause: mrs (5 >= 5)" "$(DECIDE_OUT=0 run --now "$NOW")" \
     "five own MRs with zero approvals trip alone; a draft is ignored"
 assert_eq "5" "$(last_field mrs)" "only non-draft MRs are counted"
 
+new_case mrs_missing_draft
+mkdir -p "$CASE/approvals"
+python3 - "$CASE" <<'PY'
+import json, sys
+root = sys.argv[1]
+rows = [
+    {"id": 1, "iid": 1, "project_id": 7, "title": "older payload, no draft key"},
+    {"id": 2, "iid": 2, "project_id": 7, "draft": True, "title": "draft"},
+    {"id": 3, "iid": 3, "project_id": 7, "work_in_progress": True, "title": "WIP"},
+    {"id": 4, "iid": 4, "project_id": 7, "draft": False, "title": "open"},
+]
+json.dump(rows, open(f'{root}/glab-list.json', 'w'))
+for iid in (1, 4):
+    json.dump({"approved_by": []}, open(f'{root}/approvals/{iid}.json', 'w'))
+PY
+DECIDE_OUT=0 run --now "$NOW" >/dev/null
+assert_eq "2" "$(last_field mrs)" \
+    "an MR with no draft key is kept; draft and work_in_progress truthy are skipped"
+
 new_case speculative_only
-printf 'ECFX-100 is on today plan\n' > "$DIARY/2026-12-18.md"
-jtrow ECFX-100 "In Progress" "named today"
+printf 'ecfx-100 is on today plan; EcFx-107 is a follow-up\n' > "$DIARY/2026-12-18.md"
+jtrow ECFX-100 "In Progress" "named, lowercase plan key"
 jtrow ECFX-101 "In Progress " "unnamed"
 jtrow ECFX-102 "In MR" "unnamed"
 jtrow ECFX-103 "In Development" "unnamed"
 jtrow ECFX-104 "Done" "not in progress"
 jtrow ECFX-105 "To-Do" "not in progress"
+jtrow ecfx-107 "In MR" "named, case variant"
 assert_eq "would pause: speculative (3 >= 2)" "$(DECIDE_OUT=0 run --now "$NOW")" \
     "two unnamed in-progress sprint tickets trip alone"
-assert_eq "3" "$(last_field speculative)" "named, Done and To-Do rows are not counted"
+assert_eq "3" "$(last_field speculative)" \
+    "lowercase plan keys match uppercase jt keys, case variants match, unnamed still count"
 
 new_case together
 agent f failed 2026-12-18T11:00:00Z ECFX-1
@@ -267,6 +289,36 @@ assert_eq '"too many open MRs to check approvals"' \
     "$(get_field "$STATE/backpressure.jsonl" unavailable mrs)" "the too-many reason is exact"
 assert_not_contains "$(cat "$CASE/glab.log")" "/approvals" "no per-MR approvals call is made"
 
+echo "backpressure — pi-sub directory resolution"
+new_case pi_sub_resolution
+agent f failed 2026-12-18T11:00:00Z ECFX-1
+OTHER="$CASE/elsewhere/state"
+DECIDE_OUT=0 run --now "$NOW" --state-dir "$OTHER" >/dev/null
+assert_eq "null" "$(get_field "$OTHER/backpressure.jsonl" failures)" \
+    "a state dir with no pi-sub sibling leaves failures null"
+assert_eq '"no pi-sub state"' \
+    "$(get_field "$OTHER/backpressure.jsonl" unavailable failures)" \
+    "the derived tree is never assumed"
+DECIDE_OUT=0 run --now "$NOW" --state-dir "$OTHER" --pi-sub-dir "$PI_SUB" >/dev/null
+assert_eq "1" "$(get_field "$OTHER/backpressure.jsonl" failures)" \
+    "--pi-sub-dir points at the pi-sub tree"
+PI_SUB_STATE_DIR="$PI_SUB" DECIDE_OUT=0 run --now "$NOW" --state-dir "$OTHER" >/dev/null
+assert_eq "1" "$(get_field "$OTHER/backpressure.jsonl" failures)" \
+    "PI_SUB_STATE_DIR points at the pi-sub tree"
+
+echo "backpressure — unwritable state dir"
+new_case read_only
+chmod 500 "$STATE"
+err="$(DECIDE_OUT=0 run --now "$NOW")"
+code="$(DECIDE_OUT=0 status --now "$NOW")"
+chmod 700 "$STATE"
+assert_eq "0" "$code" "an unwritable state dir still exits 0"
+assert_eq "1" "$(printf '%s\n' "$err" | wc -l | tr -d ' ')" \
+    "the write failure is a single stderr line"
+assert_contains "$err" "backpressure: cannot write" "the write failure names itself"
+assert_eq "0" "$([ -e "$STATE/backpressure.jsonl" ] && echo 1 || echo 0)" \
+    "nothing is written into the read-only dir"
+
 echo "backpressure — report table"
 new_case report
 cat > "$STATE/backpressure.jsonl" <<'JSONL'
@@ -319,6 +371,7 @@ assert_contains "$help" "decisions >= 3" "help names the decisions threshold"
 assert_contains "$help" "mrs >= 5" "help names the MR threshold"
 assert_contains "$help" "speculative >= 2" "help names the sprint threshold"
 assert_contains "$help" "log-only" "help says it is log-only"
+assert_contains "$help" "--pi-sub-dir" "help documents the pi-sub directory override"
 assert_eq "0" "$(status -h)" "help exits 0"
 assert_eq "2" "$(status --bogus)" "an unknown option exits 2"
 assert_eq "2" "$(status --report --days 0)" "a zero report window exits 2"
