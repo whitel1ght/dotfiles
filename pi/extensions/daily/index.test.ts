@@ -626,6 +626,7 @@ test("wake thinking: timer wakes run low, new information runs high", () => {
   }
   for (const text of [
     "inbox: 2 new",
+    "inbox: 2 new\n\n20260101T090000-ECFX-1-ab12.md\nhello",
     "[daily-event] review | backend!870 | ECFX-1002 | nit | u",
     "[daily-event] comment | backend!870 | ECFX-1002 | a\n[daily-event] merged | backend!870 | ECFX-1002 | b",
     "unexpected wake",

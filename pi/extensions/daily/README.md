@@ -22,7 +22,9 @@ Three jobs, all reusing Claude Code's harness-free parsers in place
   `hooks/register.tsx` `watch`/`watchInbox` on the same code: the inbox every 30 s,
   `changes-since --cursor run-day` every 3 min, events classified by `mod/events.ts` into
   `[daily-event]` lines (start a turn) and `[daily-event:info]` lines (added for the next
-  turn), `inbox: N new` for new messages. One notice when event checks start failing and one
+  turn), and an `inbox: N new` wake packet with each fresh message's filename and content
+  (frontmatter stripped, capped at 1,000 chars per message and 4,000 total, with a
+  `[+N chars: <filename>]` marker when cut; stale messages are not repeated). One notice when event checks start failing and one
   when they recover; a timeout is logged as friction (changes-since logs its own outages).
   Started by `/run-day` in its own session, so other pi sessions open the same day are never
   woken; `watch.lock` in the state dir keeps a second pi session from consuming the same
@@ -31,7 +33,7 @@ Three jobs, all reusing Claude Code's harness-free parsers in place
   (watcher start and `/daily-update` resume set low). Timer wakes (`[daily-wake]`,
   `[daily-plan]`, `[daily-slack]`, `[daily-idle]`, `[daily-obligation]`, `[daily-recheck]`) run at
   low; user input, a typed `/run-day`, decision nudges and wakes that bring new information
-  (`inbox: N new`, `[daily-event]`) raise the next turn to high, and the end of that turn drops
+  (`inbox: N new` packets, `[daily-event]`) raise the next turn to high, and the end of that turn drops
   it back to low. A low request during a high turn waits for the turn to end.
 - **Decisions questions in the session** ([`question.ts`](question.ts)) — a card this session
   asks shows in the transcript with its options and as a widget line; the next typed message

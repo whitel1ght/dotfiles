@@ -54,25 +54,33 @@ test('informational kinds are notes even on a today MR', async () => {
 })
 
 test('formatPrompt is one compact pipe line with a fixed shape', async () => {
+  const at = '2026-10-08T15:42:00+03:00'
+  expect(formatPrompt({ ...review, at, project: 'ecfx' })).toBe(
+    `[daily-event] review | dashboard!2231 | ECFX-18169 | ${at} | bkeeling requested changes | https://x/2231`,
+  )
   expect(formatPrompt(review)).toBe('[daily-event] review | dashboard!2231 | ECFX-18169 | bkeeling requested changes | https://x/2231')
 })
 
-test('formatPrompt flattens newlines and pipes, truncates, and fills gaps with a dash', async () => {
+test('formatPrompt flattens newlines and pipes, truncates, and omits empty fields', async () => {
   const line = formatPrompt({ kind: 'comment', summary: `a | b\nc ${'x'.repeat(300)}` })
   expect(line.includes('\n')).toBe(false)
-  expect(line.startsWith('[daily-event] comment | - | - | a / b c ')).toBe(true)
-  expect(line.endsWith('… | -')).toBe(true)
-  expect(line.split(' | ').length).toBe(5)
+  expect(line.startsWith('[daily-event] comment | a / b c ')).toBe(true)
+  expect(line.endsWith('…')).toBe(true)
+  expect(line.split(' | ').length).toBe(2)
+  expect(formatPrompt({ kind: 'assigned', ticket: 'ECFX-5' })).toBe('[daily-event] assigned | ECFX-5')
 })
 
 test('a long summary keeps the whole reply-only prefix changes-since puts on MRs we approved', async () => {
   const prefix = '[approved by you — reply only, never review] '
-  const line = formatPrompt({ ...review, kind: 'comment', summary: `${prefix}@bob mentioned: ${'x'.repeat(300)}` })
-  expect(line.split(' | ')[3].startsWith(prefix.trim())).toBe(true)
+  const line = formatPrompt({ ...review, kind: 'comment', at: 't', summary: `${prefix}@bob mentioned: ${'x'.repeat(300)}` })
+  expect(line.split(' | ')[4].startsWith(prefix.trim())).toBe(true)
   expect(line.includes('… | https://x/2231')).toBe(true)
 })
 
-test('formatNote uses the info tag; formatToast is short and readable', async () => {
+test('formatNote uses the info tag and the same formatter; formatToast is short and readable', async () => {
+  expect(formatNote({ ...review, at: 't' })).toBe(
+    '[daily-event:info] review | dashboard!2231 | ECFX-18169 | t | bkeeling requested changes | https://x/2231',
+  )
   expect(formatNote(review).startsWith('[daily-event:info] review')).toBe(true)
   expect(formatToast(review)).toBe('review ECFX-18169 dashboard!2231: bkeeling requested changes')
   expect(formatToast({ kind: 'pipeline_failed' })).toBe('pipeline failed')

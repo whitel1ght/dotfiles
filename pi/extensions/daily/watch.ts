@@ -7,7 +7,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { agentMrKeys, agentPath } from "./mod/agentfile.ts";
 import { mrKeyFromRef, mrKeysOf, parseItems, ticketKey } from "./mod/diary.ts";
 import { classify, formatNote, formatPrompt, parseEvents } from "./mod/events.ts";
-import { inboxPrompt, messageFiles, nextInbox } from "./mod/inbox.ts";
+import { inboxPacket, messageFiles, nextInbox } from "./mod/inbox.ts";
 import { parseRunState } from "./mod/runstate.ts";
 import { eventWaitSuffix, recheckDue, recheckPrompt } from "./mod/waits.ts";
 import { isFullWake, outstanding, parseGraphics, parseLid, sleptBetween, WAKE_PREFIX } from "./mod/wake.ts";
@@ -53,6 +53,8 @@ export type WatchDeps = {
   /** changes-since --cursor run-day */
   changes: () => Promise<Exec>;
   listInbox: () => string[];
+  /** A message file's text, read only when waking for fresh inbox files. */
+  readInbox?: (name: string) => string;
   /** True while this session holds watch.lock. */
   holdsLock: () => boolean;
   /** Raw output of ioreg (lid) and pmset systemstate (display); an empty string when unreadable. */
@@ -214,6 +216,7 @@ export class DayWatcher {
     const since = this.pendingSince;
     if (since === null) return null;
     this.pendingSince = null;
+    // Only whether the inbox has anything: checkInbox sends fresh filenames and content on the same tick.
     const hasInbox = messageFiles(this.deps.listInbox()).length > 0;
     if (outstanding(parseRunState(readOr(this.deps.paths().runState))).length === 0 && !hasInbox) return null;
     return `${WAKE_PREFIX} woke after ${Math.round((now - since) / 60_000)} min: run the Wake check of /run-day (section 10).`;
@@ -354,14 +357,23 @@ export class DayWatcher {
     return true;
   }
 
-  /** True when it sent an `inbox: N new` prompt. */
+  /** True when it sent an `inbox: N new` packet. */
   checkInbox(): boolean {
     if (!this.active()) return false;
     this.ensureSeen();
     const { fresh, state } = nextInbox(this.deps.listInbox(), this.seen);
     this.seen = state.seen;
     this.saveSeen();
-    if (fresh.length > 0) this.deps.wake(inboxPrompt(fresh.length));
+    if (fresh.length > 0) {
+      const messages = fresh.map((name) => {
+        try {
+          return { name, content: this.deps.readInbox?.(name) ?? "" };
+        } catch {
+          return { name, content: "" };
+        }
+      });
+      this.deps.wake(inboxPacket(messages));
+    }
     return fresh.length > 0;
   }
 }

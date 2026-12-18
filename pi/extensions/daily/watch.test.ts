@@ -29,11 +29,14 @@ const BLIND = { lid: "", systemstate: "" };
 type Probe = { lid: string; systemstate: string };
 
 function setup(
-  opts: { runState?: boolean; state?: string; changes?: Exec[]; inbox?: string[][]; held?: boolean; probes?: Probe[]; report?: boolean; root?: string; obligations?: string } = {},
+  opts: { runState?: boolean; state?: string; changes?: Exec[]; inbox?: string[][]; inboxContents?: Record<string, string>; held?: boolean; probes?: Probe[]; report?: boolean; root?: string; obligations?: string } = {},
 ) {
   const root = opts.root ?? mkdtempSync(join(tmpdir(), "daily-watch-"));
   const stateDir = join(root, "state");
   mkdirSync(join(stateDir, "inbox"), { recursive: true });
+  for (const [name, content] of Object.entries(opts.inboxContents ?? {})) {
+    writeFileSync(join(stateDir, "inbox", name), content);
+  }
   mkdirSync(join(root, "diary"), { recursive: true });
   writeFileSync(join(root, "diary", `${DAY}.md`), PLAN);
   if (opts.report) writeFileSync(join(root, "diary", `${DAY}.md`), `${PLAN}\n<!-- daily-report:start -->\n`);
@@ -60,6 +63,13 @@ function setup(
       return changes.shift() ?? { code: 0, stdout: "", stderr: "" };
     },
     listInbox: () => listings.shift() ?? [],
+    readInbox: (name) => {
+      try {
+        return readFileSync(join(stateDir, "inbox", name), "utf8");
+      } catch {
+        return "";
+      }
+    },
     holdsLock: () => opts.held !== false,
     lidAndGraphics: async () => {
       calls.probes += 1;
@@ -79,7 +89,7 @@ test("a comment on an MR named only in the agent file wakes the session", async 
   mkdirSync(join(root, "diary", ".agent"), { recursive: true });
   writeFileSync(join(root, "diary", ".agent", `${DAY}.md`), `# agent notes ${DAY}\n## ecfx-9\n- mr: dashboard!2289 https://gitlab.com/ecfx/ecfx-dashboard/-/merge_requests/2289\n`);
   await watcher.checkEvents();
-  assert.deepEqual(calls.wakes, ["[daily-event] comment | dashboard!2289 | ECFX-9 | nit | u"]);
+  assert.deepEqual(calls.wakes, ["[daily-event] comment | dashboard!2289 | ECFX-9 | t | nit | u"]);
   assert.deepEqual(calls.notes, []);
   rmSync(root, { recursive: true, force: true });
 });
@@ -97,7 +107,7 @@ test("a thread event on a plan MR wakes the session with Claude's line", async (
   const stdout = ev({ kind: "comment", repo: "ecfx-backend", mr: 870, ticket: "ECFX-1002", summary: "please rename" });
   const { root, calls, watcher } = setup({ changes: [{ code: 0, stdout, stderr: "" }] });
   await watcher.checkEvents();
-  assert.deepEqual(calls.wakes, ["[daily-event] comment | backend!870 | ECFX-1002 | please rename | u"]);
+  assert.deepEqual(calls.wakes, ["[daily-event] comment | backend!870 | ECFX-1002 | t | please rename | u"]);
   assert.deepEqual(calls.notes, []);
   rmSync(root, { recursive: true });
 });
@@ -117,7 +127,7 @@ test("an event on a parked item names its wait and a future check", async () => 
   const { root, calls, watcher } = setup({ state, changes: [{ code: 0, stdout, stderr: "" }] });
   await watcher.checkEvents();
   assert.deepEqual(calls.wakes, [
-    "[daily-event] comment | dashboard!2239 | ECFX-1003 | s | u | waiting on approval | not due until 2026-10-20",
+    "[daily-event] comment | dashboard!2239 | ECFX-1003 | t | s | u | waiting on approval | not due until 2026-10-20",
   ]);
   rmSync(root, { recursive: true });
 });
@@ -127,7 +137,7 @@ test("an event on a parked item whose check is due today names only the reason",
   const stdout = ev({ kind: "pipeline_failed", repo: "ecfx-dashboard", mr: 2239, ticket: "ECFX-1003" });
   const { root, calls, watcher } = setup({ state, changes: [{ code: 0, stdout, stderr: "" }] });
   await watcher.checkEvents();
-  assert.deepEqual(calls.wakes, ["[daily-event] pipeline_failed | dashboard!2239 | ECFX-1003 | s | u | waiting on merge"]);
+  assert.deepEqual(calls.wakes, ["[daily-event] pipeline_failed | dashboard!2239 | ECFX-1003 | t | s | u | waiting on merge"]);
   rmSync(root, { recursive: true });
 });
 
@@ -198,7 +208,28 @@ test("new inbox messages wake the session once; other files are ignored", () => 
   watcher.checkInbox();
   watcher.checkInbox();
   watcher.checkInbox();
-  assert.deepEqual(calls.wakes, ["inbox: 1 new", "inbox: 1 new"]);
+  assert.deepEqual(calls.wakes, [`inbox: 1 new\n\n${a}`, `inbox: 1 new\n\n${b}`]);
+  rmSync(root, { recursive: true });
+});
+
+test("an inbox wake carries only fresh filenames and bodies, without frontmatter", () => {
+  const a = "20260101T090000-ecfx-1002-ab12.md";
+  const b = "20260101T091500-offplan-cd34.md";
+  const { root, calls, watcher } = setup({
+    inbox: [[a], [a, b]],
+    inboxContents: {
+      [a]: "---\nkey: ECFX-1002\nkind: done\n---\nFixed the export.",
+      [b]: "---\n---\nSecond note.",
+    },
+  });
+  watcher.checkInbox();
+  watcher.checkInbox();
+  assert.deepEqual(calls.wakes, [
+    `inbox: 1 new\n\n${a}\nFixed the export.`,
+    `inbox: 1 new\n\n${b}\nSecond note.`,
+  ]);
+  assert.ok(!calls.wakes[1].includes(a), "the stale message is not repeated");
+  assert.ok(!calls.wakes[1].includes("key:"), "frontmatter is stripped");
   rmSync(root, { recursive: true });
 });
 
@@ -259,11 +290,16 @@ test("no outstanding work and an empty inbox: no nudge", async () => {
   rmSync(root, { recursive: true });
 });
 
-test("inbox messages alone are enough", async () => {
+test("inbox messages alone are enough, and the wake check carries no inbox detail", async () => {
   const msg = "20260101T090000-ecfx-1002-ab12.md";
-  const { root, watcher } = setup({ inbox: [[msg]] });
+  const { root, watcher } = setup({
+    inbox: [[msg]],
+    inboxContents: { [msg]: "---\nkind: done\n---\nSECRET BODY" },
+  });
   await watcher.checkWake(T0);
-  assert.equal(await watcher.checkWake(T0 + 10 * MIN), NUDGE);
+  const nudge = await watcher.checkWake(T0 + 10 * MIN);
+  assert.equal(nudge, NUDGE);
+  assert.ok(nudge !== null && !nudge.includes(msg) && !nudge.includes("SECRET BODY"));
   rmSync(root, { recursive: true });
 });
 

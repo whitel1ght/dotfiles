@@ -48,8 +48,15 @@ const clean = (s: unknown, max: number): string => {
 }
 
 export function formatPrompt(ev: DayEvent, tag = 'daily-event'): string {
-  const mr = eventMrKey(ev) || '-'
-  return `[${tag}] ${ev.kind} | ${mr} | ${str(ev.ticket) || '-'} | ${clean(ev.summary, 160)} | ${str(ev.url) || '-'}`
+  const fields = [
+    str(ev.kind),
+    eventMrKey(ev),
+    str(ev.ticket),
+    str(ev.at),
+    clean(ev.summary, 160),
+    str(ev.url),
+  ].filter(field => field !== '')
+  return `[${tag}] ${fields.join(' | ')}`
 }
 
 export function formatNote(ev: DayEvent): string {

@@ -132,6 +132,7 @@ const isChangesSince = (argv: string[]) => argv[0] === '/bin/sh' && argv[2].incl
 const TIMED_OUT: Run = { exitCode: 75, stdout: '', stderr: 'changes-since: timed out waiting for Jira or GitLab\n' }
 const isInboxLs = (argv: string[]) => argv[0] === '/bin/sh' && argv[2].includes('run-day/inbox')
 const INBOX_MSG = '20261008T154200-ECFX-18169-ab12.md'
+const INBOX_PACKET = `inbox: 1 new\n\n${INBOX_MSG}`
 const EVENT = JSON.stringify({ kind: 'review', repo: 'ecfx/ecfx-backend', mr: 6576, ticket: 'ECFX-9190', summary: 'please fix', url: 'u' })
 const isDayPlan = (argv: string[]) => argv[0] === '/bin/sh' && argv[2].includes('day-plan')
 const SUBAGENTS = `/home/t/.claude/projects/-home-t/${ME}/subagents`
@@ -238,8 +239,24 @@ const pinged = { day: () => ({ exitCode: 0, stdout: `${EVENT}\n`, stderr: '' }),
 test('the owning session gets the inbox and event prompts', async ($, on) => {
   const s = await start($, on, pinged)
   await s.clock.advance(180_000)
-  expect(s.prompts).toContain('inbox: 1 new')
+  expect(s.prompts).toContain(INBOX_PACKET)
   expect(s.prompts.some(p => p.startsWith('[daily-event] review | backend!6576'))).toBe(true)
+})
+
+test('an inbox wake carries fresh filenames and bodies without frontmatter', async ($, on) => {
+  const a = '20261008T154200-ECFX-18169-ab12.md'
+  const b = '20261008T154300-offplan-cd34.md'
+  const dir = '/home/t/.local/state/run-day/inbox'
+  const s = await start($, on, {
+    day: OK,
+    inbox: `${a}\n${b}\n`,
+    files: {
+      [`${dir}/${a}`]: '---\nkey: ECFX-18169\nkind: done\n---\nFixed the retry button.',
+      [`${dir}/${b}`]: '---\n---\nSecond note.',
+    },
+  })
+  await s.clock.advance(30_000)
+  expect(s.prompts).toEqual([`inbox: 2 new\n\n${a}\nFixed the retry button.\n\n${b}\nSecond note.`])
 })
 
 test('an MR named only in the agent file makes its comment a prompt', async ($, on) => {
@@ -288,7 +305,7 @@ test('/daily:run-day records this session as the owner and pings start', async (
   await $.command.run({ command: 'daily:run-day', args: 'resume' })
   expect(s.files[OWNER]).toBe(`${ME}\n`)
   await s.clock.advance(30_000)
-  expect(s.prompts).toContain('inbox: 1 new')
+  expect(s.prompts).toContain(INBOX_PACKET)
 })
 
 test('/run-day under its bare name records the owner too', async ($, on) => {
@@ -312,10 +329,10 @@ test('a typed /daily:run-day prompt records the owner', async ($, on) => {
 test('when another session takes the day over, this one stops being pinged', async ($, on) => {
   const s = await start($, on, pinged)
   await s.clock.advance(30_000)
-  expect(s.prompts).toEqual(['inbox: 1 new'])
+  expect(s.prompts).toEqual([INBOX_PACKET])
   s.files[OWNER] = 'sess-other\n'
   await s.clock.advance(180_000)
-  expect(s.prompts).toEqual(['inbox: 1 new'])
+  expect(s.prompts).toEqual([INBOX_PACKET])
   expect(s.calls.filter(isChangesSince).length).toBe(0)
 })
 
@@ -695,13 +712,13 @@ const WAITING = RUN_STATE.replace(
   '- ECFX-9190 | class=me',
   '- ecfx-1003 | class=auto | agent=- | worktree=- | mr=ecfx/ecfx-dashboard!2239 | retries=0 | needs_you=no | owner=main | waiting=approval | check=2026-10-20',
 )
-const WAITING_EVENT = JSON.stringify({ kind: 'comment', repo: 'ecfx/ecfx-dashboard', mr: 2239, ticket: 'ECFX-1003', summary: 's', url: 'u' })
+const WAITING_EVENT = JSON.stringify({ kind: 'comment', repo: 'ecfx/ecfx-dashboard', mr: 2239, ticket: 'ECFX-1003', at: '2026-10-08T15:00:00+03:00', summary: 's', url: 'u' })
 
 test('an event on a parked item prints the same line pi prints', async ($, on) => {
   const s = await start($, on, { ...noNewLines, state: WAITING, day: { exitCode: 0, stdout: `${WAITING_EVENT}\n`, stderr: '' } })
   await s.clock.advance(180_000)
   expect(s.prompts).toContain(
-    '[daily-event] comment | dashboard!2239 | ECFX-1003 | s | u | waiting on approval | not due until 2026-10-20',
+    '[daily-event] comment | dashboard!2239 | ECFX-1003 | 2026-10-08T15:00:00+03:00 | s | u | waiting on approval | not due until 2026-10-20',
   )
 })
 

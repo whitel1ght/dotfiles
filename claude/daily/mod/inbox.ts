@@ -21,6 +21,36 @@ export function nextInbox(listing: string[], seen: string[]): { fresh: string[];
   return { fresh: files.filter(f => !known.has(f)), state: { pending: files.length, seen: files } }
 }
 
-export function inboxPrompt(n: number): string {
-  return `inbox: ${n} new`
+export type InboxMessage = { name: string; content: string }
+
+const MAX_MESSAGE_CHARS = 1000
+const MAX_PACKET_CHARS = 4000
+
+/** A message's body without its leading YAML frontmatter block. */
+export function stripFrontmatter(text: string): string {
+  return text.replace(/^---\r?\n(?:[\s\S]*?\r?\n)?---(?:\r?\n|$)/, '')
+}
+
+export function inboxPrompt(input: number | readonly InboxMessage[]): string {
+  if (typeof input === 'number') return `inbox: ${input} new`
+  return inboxPacket(input)
+}
+
+/** The wake packet: the count line, then each fresh message's name and capped body. */
+export function inboxPacket(messages: readonly InboxMessage[]): string {
+  const head = `inbox: ${messages.length} new`
+  if (messages.length === 0) return head
+  let budget = MAX_PACKET_CHARS
+  const blocks = [head]
+  for (const { name, content } of messages) {
+    const chars = stripFrontmatter(content).split('')
+    const take = Math.min(chars.length, MAX_MESSAGE_CHARS, budget)
+    budget -= take
+    const shown = chars.slice(0, take).join('')
+    const remaining = chars.length - take
+    const marker = remaining > 0 ? `[+${remaining} chars: ${name}]` : ''
+    const body = [shown, marker].filter(s => s !== '').join('\n')
+    blocks.push(body ? `${name}\n${body}` : name)
+  }
+  return blocks.join('\n\n')
 }

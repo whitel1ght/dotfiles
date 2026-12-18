@@ -4,7 +4,7 @@ import type { EngineInterface, Register } from 'claude-code'
 import { agentMrKeys, agentPath } from '../mod/agentfile.ts'
 import { mrKeyFromRef, mrKeysOf, parseItems, ticketKey } from '../mod/diary.ts'
 import { classify, formatNote, formatPrompt, formatToast, isTimeout, parseEvents } from '../mod/events.ts'
-import { EMPTY_INBOX, inboxPrompt, nextInbox, parseListing } from '../mod/inbox.ts'
+import { EMPTY_INBOX, inboxPacket, nextInbox, parseListing } from '../mod/inbox.ts'
 import { applyEdit, checkTicks, denyMessage, isTodaysDiary } from '../mod/guard.ts'
 import type { EditInput } from '../mod/guard.ts'
 import { claimsDay, claimsDayPrompt, formatOwner, ownerNote, ownerPath, parseOwner, receivesPings } from '../mod/owner.ts'
@@ -55,7 +55,7 @@ const EMPTY: ViewState = { active: false, status: '', groups: [] }
 const view = atom({ plugin: 'daily', key: 'view' } as const, EMPTY)
 const inbox = atom({ plugin: 'daily', key: 'inbox' } as const, EMPTY_INBOX as InboxState)
 
-type Day = { home: string; today: string; diaryPath: string; statePath: string; ownerPath: string; agentsPath: string; playbookPath: string; slackPath: string; obligationsPath: string; obligationsMarkerPath: string; recheckMarkerPath: string }
+type Day = { home: string; today: string; diaryPath: string; statePath: string; inboxPath: string; ownerPath: string; agentsPath: string; playbookPath: string; slackPath: string; obligationsPath: string; obligationsMarkerPath: string; recheckMarkerPath: string }
 
 async function today($: EngineInterface): Promise<Day | null> {
   const home = await $.env.get('HOME')
@@ -70,6 +70,7 @@ async function today($: EngineInterface): Promise<Day | null> {
     today: day,
     diaryPath: `${home}/wiki/diary/${day}.md`,
     statePath: `${stateDir}/${day}.md`,
+    inboxPath: `${stateDir}/inbox`,
     ownerPath: ownerPath(stateDir, day),
     agentsPath: `${stateDir}/${day}.agents`,
     playbookPath: playbookPath(stateDir, day),
@@ -735,7 +736,8 @@ async function watchInbox($: EngineInterface) {
     if (owns && !ctx.dayEnded && outstanding(ctx.runs).length > 0) await refreshAgents($, ctx)
     if (owns && fresh.length > 0) {
       $.ui.toast(`inbox: ${fresh.length} new`)
-      void $.prompt.submit({ text: inboxPrompt(fresh.length) }).catch(() => $.ui.toast('daily inbox: prompt submit failed'))
+      const messages = await Promise.all(fresh.map(async name => ({ name, content: (await readOr($, `${ctx.day.inboxPath}/${name}`)) ?? '' })))
+      void $.prompt.submit({ text: inboxPacket(messages) }).catch(() => $.ui.toast('daily inbox: prompt submit failed'))
     } else if (owns && !(await nudgePlan($, ctx)) && !(await nudgeSlack($, ctx)) && !(await nudgeObligations($, ctx)) && !(await nudgeRechecks($, ctx))) {
       await nudgeBusy($, ctx)
     }

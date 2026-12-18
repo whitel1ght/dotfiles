@@ -495,6 +495,13 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
         return [];
       }
     },
+    readInbox: (name) => {
+      try {
+        return readFileSync(join(paths().inbox, name), "utf8");
+      } catch {
+        return "";
+      }
+    },
     holdsLock: () => {
       try {
         return (JSON.parse(readFileSync(lockPath(), "utf8")) as { pid: number }).pid === process.pid;
@@ -584,8 +591,9 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     every(WATCH_MS, () => watcher.checkEvents());
     return (
       "Watching: the inbox every 30 s, GitLab/Jira events every 3 min. New inbox messages arrive " +
-      'as "inbox: N new"; events for today\'s MRs and tickets as [daily-event] lines that start a ' +
-      "turn; the rest as [daily-event:info] lines without one. It stops when the run state goes."
+      'as an "inbox: N new" packet with the fresh filenames and content; events for today\'s MRs and ' +
+      "tickets as [daily-event] lines that start a turn; the rest as [daily-event:info] lines without one. " +
+      "It stops when the run state goes."
     );
   };
 
