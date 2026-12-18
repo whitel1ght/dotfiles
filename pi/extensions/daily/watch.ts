@@ -9,6 +9,7 @@ import { mrKeyFromRef, mrKeysOf, parseItems, ticketKey } from "./mod/diary.ts";
 import { classify, formatNote, formatPrompt, parseEvents } from "./mod/events.ts";
 import { inboxPrompt, messageFiles, nextInbox } from "./mod/inbox.ts";
 import { parseRunState } from "./mod/runstate.ts";
+import { eventWaitSuffix, recheckDue, recheckMarkerPath, recheckPrompt } from "./mod/waits.ts";
 import { isFullWake, outstanding, parseGraphics, parseLid, sleptBetween, WAKE_PREFIX } from "./mod/wake.ts";
 import { REPORT_MARK } from "./mod/warm.ts";
 import { PI_BUSY_PROMPT, nextAgentAt, nextNudged, shouldNudgeBusy } from "./mod/busy.ts";
@@ -44,8 +45,10 @@ export type WatchDeps = {
     playbook: string;
     slack: string;
     seen: string;
+    today: string;
     obligations?: string;
     obligationsMarker?: string;
+    recheckMarker?: string;
   };
   /** changes-since --cursor run-day */
   changes: () => Promise<Exec>;
@@ -82,6 +85,7 @@ export class DayWatcher {
   private updateSent = false;
   private slackFailed = false;
   private obligationsFailed = false;
+  private recheckFailed = false;
   private deps: WatchDeps;
 
   constructor(deps: WatchDeps) {
@@ -151,7 +155,7 @@ export class DayWatcher {
         try {
           const matched = matchingObligations(obligations, ev);
           const isPrompt = classify(ev, ctx) === "prompt" || matched.length > 0;
-          if (isPrompt) prompts.push([formatPrompt(ev), ...matched.map(obligationEventPrompt)].join("\n"));
+          if (isPrompt) prompts.push([formatPrompt(ev) + eventWaitSuffix(runs, ev, p.today), ...matched.map(obligationEventPrompt)].join("\n"));
           else this.deps.note(formatNote(ev));
         } catch {
           // one malformed event never costs the others
@@ -278,6 +282,31 @@ export class DayWatcher {
         this.deps.friction("tool_error", `obligations check failed: ${err instanceof Error ? err.message : String(err)}`, "daily-obligations");
       }
       this.obligationsFailed = true;
+      return null;
+    }
+  }
+
+  /**
+   * Called on the 30 s tick, between turns: one prompt per date when a parked item's check date
+   * has arrived, recorded first in <date>.runstate (mod/waits.ts).
+   */
+  checkRechecks(turnRunning: boolean, date: string): string | null {
+    if (turnRunning || !this.deps.holdsLock() || !this.active()) return null;
+    const p = this.deps.paths();
+    if (readOr(p.diary).includes(REPORT_MARK)) return null;
+    try {
+      const due = recheckDue(parseRunState(readOr(p.runState)), date);
+      if (due.length === 0) return null;
+      const marker = p.recheckMarker ?? recheckMarkerPath(dirOf(p.runState), date);
+      if (existsSync(marker)) return null;
+      writeFileSync(marker, `${date}\n`);
+      this.recheckFailed = false;
+      return recheckPrompt(due);
+    } catch (err) {
+      if (!this.recheckFailed) {
+        this.deps.friction("tool_error", `recheck check failed: ${err instanceof Error ? err.message : String(err)}`, "daily-recheck");
+      }
+      this.recheckFailed = true;
       return null;
     }
   }

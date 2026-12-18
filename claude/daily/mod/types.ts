@@ -21,6 +21,7 @@ export type RunItem = {
   needsYou: boolean
   owner: string
   waiting: string
+  check: string
   round: string
 }
 

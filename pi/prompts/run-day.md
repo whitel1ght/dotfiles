@@ -295,8 +295,10 @@ For each `auto` item:
    dispatches and checks the item) or `external:<KEY>` (a side session works it after `/handoff`:
    never dispatched, no review-round agent, no agent id); it defaults to `main` on read, but always
    write it. `agent` is the ticket agent's id and `round` the review-round agent's id (step 5),
-   each set back to `-` once its report is processed. While an item is parked on an outage
-   (section 6) append ` | waiting=<gitlab|jira>` as the tenth field; drop it on resume.
+   each set back to `-` once its report is processed. While an item is parked (section 6) append
+   `waiting=<reason>`, one of `approval`, `merge`, `pipeline`, `release`, `decision`,
+   `external-session`, `human-response`, `scheduled`; for anything the watcher cannot observe also
+   append `check=YYYY-MM-DD`, the date the day may look again. Drop both when the item resumes.
 
 6. Set the diary line's marker to `[/]` (old format, no agent file: then run `~/.local/bin/diary-links ~/wiki/diary/$(date +%F).md`).
 7. End the turn. A `[pi-sub]` wake-up starts the next one when the agent finishes, fails, is
@@ -565,12 +567,10 @@ Then:
   and `The agent leaves it`); on `The agent adds it`, add one `- [ ] <key> <summary>` line under `**Today**` (never on
   your own) and triage it like step 1.
 - `[daily-obligation] ...` (from the watcher, due/overdue once per date, or attached to a matching `[daily-event]`): run `obligation check` and reconcile each listed ID; a matching event wakes even when its key is not on the plan. Close only with evidence or the user's explicit dismissal; a side-session obligation is surfaced, never dispatched or taken over.
+- `[daily-recheck] <N> item(s) due for a recheck: ...` (from the watcher, once per date, before the idle nudge): re-derive only the listed items: check the MR, the ticket, the inbox or the person named, then drop `waiting=` and `check=` or set the next `check`; do not re-derive any other item.
 - `[daily-event:info] ...` lines: no action. Mention them only if the user asks what changed.
-- GitLab or Jira unavailable (5xx, timeout, connection refused; not 401/403/404) → no retry. Add `waiting=<service>`
-  to the item's run-state line, run `wait-for <service> --detach --key <KEY>` (no-op if one is waiting) and move on.
-  A sub-agent that hits it reports back; park its item the same way and set its `agent=` or `round=` to `-` (step 3).
-  An item with `waiting=<service>` and no live `~/.local/state/wait-for/<service>.lock` (a pid that is a running
-  `wait-for`) was given up on: treat it as `gave up` (`needs_you=yes`, `day-agent note <key> blocked "<service> down"`; old format: `· blocked: <service> down`).
+- Parking an item: record why in `waiting=` and, when the watcher cannot observe it (`decision`, `external-session`, `human-response`, `scheduled`, `release`), the date to look again in `check=YYYY-MM-DD`. Observable waits (`approval`, `merge`, `pipeline`) need no `check`: the event wake names them. Do not poll an item whose `check` is later than today; drop both fields when it resumes.
+- GitLab or Jira unavailable (5xx, timeout, connection refused; not 401/403/404) → no retry. Park the item with `waiting=scheduled`, `check=` tomorrow and `day-agent note <key> blocked "<service> down"`, run `wait-for <service> --detach --key <KEY>` (no-op if one is waiting) and move on. A sub-agent that hits it reports back; park its item the same way and set its `agent=` or `round=` to `-` (step 3). An item parked this way whose `wait-for` lock (`~/.local/state/wait-for/<service>.lock`, a pid that is a running `wait-for`) is gone was given up on: treat it as `gave up` (`needs_you=yes`, `day-agent note <key> blocked "<service> down"`; old format: `· blocked: <service> down`).
 - `inbox: N new` → step 7.
 - `[daily-idle] no agent running: …` → step 11.
 - `[daily-plan] <N> new plan line…` (between turns, once per line with no run-state line) → step 11.
@@ -645,10 +645,7 @@ block. `decision` and `clarify` messages also carry `decision: D-<n>` and have n
    - `clarify` → answer with `decide reply <id> "<answer>"` (look it up first: code, MR, ticket;
      a cheap `researcher` subagent may help). Nothing in the thread but `<id>: answered your
      question`.
-   - `service` ending `gave up` → items with `waiting=<that service>` drop the field, get `needs_you=yes`, `[!]` and
-     `day-agent note <key> blocked "<service> down"` (old format: `· blocked: <service> down` on the diary line); no resume. Otherwise every item with `waiting=<that service>` drops the field and resumes where it stopped (re-dispatch
-     into its worktree, or redo the failed check), with no diary line change. No Unplanned line, no
-     memory block; `mv` to `inbox/done/$T/`.
+   - `service` ending `gave up` → every item parked on that outage (`waiting=scheduled` and the agent-file note `blocked "<service> down"`; old state files: `waiting=<service>`) loses `waiting=` and `check=`, gets `needs_you=yes`, `[!]` and `day-agent note <key> blocked "<service> down"` (old format: `· blocked: <service> down` on the diary line); no resume. Otherwise every item parked on that outage loses `waiting=` and `check=` and resumes where it stopped (re-dispatch into its worktree, or redo the failed check), with no diary line change. No Unplanned line, no memory block; `mv` to `inbox/done/$T/`.
    - `offplan`, or `done` / `progress` for a key not on the plan or an empty key → one line
      under `**Unplanned**`, the last group, immediately above `<!-- start-day:end -->`; when the
      group does not exist yet, create it in the same edit (oldText `<!-- start-day:end -->`):
@@ -728,7 +725,10 @@ EOF
 
 Run it on a `[daily-wake] woke after …` prompt (the `daily` extension sends one when the Mac wakes
 with agents outstanding) and on a resume (step 0). Never file a decision from this step and never
-ask: act, then say what you did. Items with `owner=external:<KEY>` are never touched here.
+ask: act, then say what you did. Items with `owner=external:<KEY>` are never touched here. Act only
+on what the wake says changed. An item whose `check` is later than today is not due: do not poll it
+and do not ask about it again before that date. A `[daily-event]` line ending
+` | waiting on <reason>` names what it waits for; ` | not due until <date>` says when to look.
 
 For each `owner=main` run-state line, call `subagent_result({id})` for its `agent=` id and its
 `round=` id (each is one row; the head line says `done`, `failed` or `stopped`, or `running`):

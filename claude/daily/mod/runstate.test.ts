@@ -15,6 +15,7 @@ test('parseRunState reads every field and lowercases the key', async () => {
     needsYou: true,
     owner: 'main',
     waiting: '',
+    check: '',
     round: '',
   })
 })
@@ -50,11 +51,18 @@ test('an absent, empty or dash owner reads as main', async () => {
   expect(parseRunState('- ecfx-1 | owner=-')[0].owner).toBe('main')
 })
 
-test('waiting reads the service an item is parked on; absent, empty or dash is none', async () => {
+test('waiting reads the reason an item is parked on; absent, empty or dash is none', async () => {
   const [parked] = parseRunState('- ecfx-1 | class=auto | owner=main | waiting=gitlab')
   expect(parked.waiting).toBe('gitlab')
   expect(parseRunState('- ecfx-1 | class=auto')[0].waiting).toBe('')
   expect(parseRunState('- ecfx-1 | waiting=-')[0].waiting).toBe('')
+})
+
+test('check reads the date the day may look again; absent, empty or dash is none', async () => {
+  expect(parseRunState('- ecfx-1 | waiting=release | check=2026-12-18')[0].check).toBe('2026-12-18')
+  expect(parseRunState('- ecfx-1 | waiting=release')[0].check).toBe('')
+  expect(parseRunState('- ecfx-1 | check=-')[0].check).toBe('')
+  expect(parseRunState('- ecfx-1 | check=')[0].check).toBe('')
 })
 
 test('round reads the id, and a dash or a missing field is empty', async () => {

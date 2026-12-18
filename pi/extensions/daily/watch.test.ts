@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -50,8 +50,10 @@ function setup(
       playbook: join(stateDir, `${DAY}.playbook`),
       slack: join(stateDir, `${DAY}.slack`),
       seen: join(stateDir, `${DAY}.seen`),
+      today: DAY,
       obligations: join(stateDir, "obligations.jsonl"),
       obligationsMarker: join(stateDir, `${DAY}.obligations`),
+      recheckMarker: join(stateDir, `${DAY}.runstate`),
     }),
     changes: async () => {
       calls.runs += 1;
@@ -106,6 +108,26 @@ test("an MR known only from the run state counts too", async () => {
   await watcher.checkEvents();
   assert.equal(calls.wakes.length, 1);
   assert.match(calls.wakes[0], /^\[daily-event\] pipeline_failed \| dashboard!2239 /);
+  rmSync(root, { recursive: true });
+});
+
+test("an event on a parked item names its wait and a future check", async () => {
+  const state = RUN_STATE.replace("| owner=main", "| owner=main | waiting=approval | check=2026-10-20");
+  const stdout = ev({ kind: "comment", repo: "ecfx-dashboard", mr: 2239, ticket: "ECFX-1003" });
+  const { root, calls, watcher } = setup({ state, changes: [{ code: 0, stdout, stderr: "" }] });
+  await watcher.checkEvents();
+  assert.deepEqual(calls.wakes, [
+    "[daily-event] comment | dashboard!2239 | ECFX-1003 | s | u | waiting on approval | not due until 2026-10-20",
+  ]);
+  rmSync(root, { recursive: true });
+});
+
+test("an event on a parked item whose check is due today names only the reason", async () => {
+  const state = RUN_STATE.replace("| owner=main", `| owner=main | waiting=merge | check=${DAY}`);
+  const stdout = ev({ kind: "pipeline_failed", repo: "ecfx-dashboard", mr: 2239, ticket: "ECFX-1003" });
+  const { root, calls, watcher } = setup({ state, changes: [{ code: 0, stdout, stderr: "" }] });
+  await watcher.checkEvents();
+  assert.deepEqual(calls.wakes, ["[daily-event] pipeline_failed | dashboard!2239 | ECFX-1003 | s | u | waiting on merge"]);
   rmSync(root, { recursive: true });
 });
 
@@ -527,5 +549,38 @@ test("no obligation wake during a turn, outside the lock, after the report or wi
   }
   const { root, watcher } = setup({ obligations: `${DUE}\n` });
   assert.equal(watcher.checkObligations(true, DAY), null, "turn running");
+  rmSync(root, { recursive: true });
+});
+
+const PARKED = `# run-day ${DAY}\nmax_agents: 3\n- ecfx-2 | class=wait | agent=- | waiting=human-response | check=2025-12-31\n- ecfx-1 | class=wait | agent=- | waiting=release | check=${DAY}\n- ecfx-3 | class=wait | agent=- | waiting=decision | check=2026-01-02\n`;
+
+test("due run-state checks wake once per date and write the marker before waking", () => {
+  const { root, stateDir, watcher } = setup({ state: PARKED });
+  const first = watcher.checkRechecks(false, DAY);
+  assert.equal(first, "[daily-recheck] 2 items due for a recheck: ecfx-2 (human-response, 12-31), ecfx-1 (release, 01-01)");
+  assert.equal(readFileSync(join(stateDir, `${DAY}.runstate`), "utf8"), `${DAY}\n`);
+  assert.equal(watcher.checkRechecks(false, DAY), null);
+  rmSync(root, { recursive: true });
+});
+
+test("a future check wakes nothing and writes no marker; a read-only day has nothing", () => {
+  const future = `# run-day ${DAY}\n- ecfx-3 | class=wait | waiting=decision | check=2026-01-02\n`;
+  const { root, stateDir, watcher } = setup({ state: future });
+  assert.equal(watcher.checkRechecks(false, DAY), null);
+  assert.equal(existsSync(join(stateDir, `${DAY}.runstate`)), false);
+  rmSync(root, { recursive: true });
+  const empty = setup({ runState: false });
+  assert.equal(empty.watcher.checkRechecks(false, DAY), null);
+  rmSync(empty.root, { recursive: true });
+});
+
+test("no recheck wake during a turn, outside the lock or after the report", () => {
+  for (const opts of [{ held: false }, { report: true }]) {
+    const { root, watcher } = setup({ state: PARKED, ...opts });
+    assert.equal(watcher.checkRechecks(false, DAY), null, JSON.stringify(opts));
+    rmSync(root, { recursive: true });
+  }
+  const { root, watcher } = setup({ state: PARKED });
+  assert.equal(watcher.checkRechecks(true, DAY), null, "turn running");
   rmSync(root, { recursive: true });
 });

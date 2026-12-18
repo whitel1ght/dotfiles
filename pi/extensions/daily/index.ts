@@ -15,6 +15,7 @@ import { parseRunState } from "./mod/runstate.ts";
 import { acquireLock, DayWatcher, INBOX_MS, releaseLock, WATCH_MS, type Exec } from "./watch.ts";
 import { slackPath } from "./mod/slack.ts";
 import { obligationMarkerPath, obligationsPath, runDayStateDir } from "./mod/obligations.ts";
+import { recheckMarkerPath } from "./mod/waits.ts";
 import { IdeasNudger } from "./ideas.ts";
 import { pruneDayState } from "./prune.ts";
 import { AskBackstop, piSubRunning } from "./ask.ts";
@@ -68,6 +69,7 @@ type Paths = {
   seen: string;
   obligations: string;
   obligationsMarker: string;
+  recheckMarker: string;
 };
 
 function paths(): Paths {
@@ -89,6 +91,7 @@ function paths(): Paths {
     slack: slackPath(stateDir, today),
     obligations: obligationsPath(stateDir),
     obligationsMarker: obligationMarkerPath(stateDir, today),
+    recheckMarker: recheckMarkerPath(stateDir, today),
     // what this session already announced, so a reload does not announce it twice
     seen: join(stateDir, `${today}.seen`),
   };
@@ -454,7 +457,7 @@ type ThinkingPhase = "low" | "high";
 
 /** Timer wakes carry no new work and triage at low; anything that brings new information runs high. */
 export function thinkingForWake(content: string): ThinkingPhase {
-  return /^\[daily-(wake|plan|slack|idle|obligation)\]/.test(content) ? "low" : "high";
+  return /^\[daily-(wake|plan|slack|idle|obligation|recheck)\]/.test(content) ? "low" : "high";
 }
 
 function setThinking(pi: ExtensionAPI, level: ThinkingPhase) {
@@ -561,11 +564,13 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
       const now = new Date();
       const slack = told || plan ? null : watcher.checkSlack(activity.turnRunning, now.getHours() * 60 + now.getMinutes());
       const obligations = told || plan || slack ? null : watcher.checkObligations(activity.turnRunning, paths().today);
-      const busy = told || plan || slack || obligations ? null : watcher.checkBusy(Date.now(), activity);
+      const rechecks = told || plan || slack || obligations ? null : watcher.checkRechecks(activity.turnRunning, paths().today);
+      const busy = told || plan || slack || obligations || rechecks ? null : watcher.checkBusy(Date.now(), activity);
       if (!told) activity.userWrote = false;
       if (plan) send(plan, true);
       if (slack) send(slack, true);
       if (obligations) send(obligations, true);
+      if (rechecks) send(rechecks, true);
       if (busy) send(busy, true);
       // a merge changed the playbook or this extension: reload and resume the day with it
       const print = piPrintStamp();

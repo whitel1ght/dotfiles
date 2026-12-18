@@ -690,6 +690,41 @@ test('an event matching an open obligation wakes even when its key is not in the
   expect(hit).toContain('follow up with Bob')
 })
 
+const RECHECK = '/home/t/.local/state/run-day/2026-10-08.runstate'
+const WAITING = RUN_STATE.replace(
+  '- ECFX-9190 | class=me',
+  '- ecfx-1003 | class=auto | agent=- | worktree=- | mr=ecfx/ecfx-dashboard!2239 | retries=0 | needs_you=no | owner=main | waiting=approval | check=2026-10-20',
+)
+const WAITING_EVENT = JSON.stringify({ kind: 'comment', repo: 'ecfx/ecfx-dashboard', mr: 2239, ticket: 'ECFX-1003', summary: 's', url: 'u' })
+
+test('an event on a parked item prints the same line pi prints', async ($, on) => {
+  const s = await start($, on, { ...noNewLines, state: WAITING, day: { exitCode: 0, stdout: `${WAITING_EVENT}\n`, stderr: '' } })
+  await s.clock.advance(180_000)
+  expect(s.prompts).toContain(
+    '[daily-event] comment | dashboard!2239 | ECFX-1003 | s | u | waiting on approval | not due until 2026-10-20',
+  )
+})
+
+test('a due recheck wakes once per date, recorded before the prompt', async ($, on) => {
+  const state = RUN_STATE.replace('- ECFX-9190 | class=me', '- ecfx-9190 | class=wait | waiting=human-response | check=2026-10-08')
+  const s = await start($, on, { ...noNewLines, state, day: OK })
+  await s.clock.advance(31_000)
+  expect(s.prompts.filter(p => p.startsWith('[daily-recheck]'))).toEqual([
+    '[daily-recheck] 1 item due for a recheck: ecfx-9190 (human-response, 10-08)',
+  ])
+  expect(s.files[RECHECK]).toBe('2026-10-08\n')
+  await s.clock.advance(31_000)
+  expect(s.prompts.filter(p => p.startsWith('[daily-recheck]'))).toHaveLength(1)
+})
+
+test('a future recheck is not woken and writes no marker', async ($, on) => {
+  const state = RUN_STATE.replace('- ECFX-9190 | class=me', '- ecfx-9190 | class=wait | waiting=decision | check=2026-10-09')
+  const s = await start($, on, { ...noNewLines, state, day: OK })
+  await s.clock.advance(31_000)
+  expect(s.prompts.filter(p => p.startsWith('[daily-recheck]'))).toEqual([])
+  expect(s.files[RECHECK]).toBeUndefined()
+})
+
 test('a plan line with no run-state line gets one prompt, and the idle nudge waits that tick', async ($, on) => {
   const s = await start($, on, idleDay)
   await s.clock.advance(31_000)

@@ -9,6 +9,7 @@ import { applyEdit, checkTicks, denyMessage, isTodaysDiary } from '../mod/guard.
 import type { EditInput } from '../mod/guard.ts'
 import { claimsDay, claimsDayPrompt, formatOwner, ownerNote, ownerPath, parseOwner, receivesPings } from '../mod/owner.ts'
 import { parseRunState } from '../mod/runstate.ts'
+import { eventWaitSuffix, recheckDue, recheckMarkerPath, recheckPrompt } from '../mod/waits.ts'
 import { isWarm, nextWarm, pingFailure, REPORT_MARK, TTL_MS, WARM_PROMPT } from '../mod/warm.ts'
 import { agentRows, formatAgents, isFullWake, outstanding, parseGraphics, parseLid, sleptBetween, STUCK_MS, stuckPrompt, stuckRows, wakePrompt } from '../mod/wake.ts'
 import type { AgentRow } from '../mod/wake.ts'
@@ -54,7 +55,7 @@ const EMPTY: ViewState = { active: false, status: '', groups: [] }
 const view = atom({ plugin: 'daily', key: 'view' } as const, EMPTY)
 const inbox = atom({ plugin: 'daily', key: 'inbox' } as const, EMPTY_INBOX as InboxState)
 
-type Day = { home: string; today: string; diaryPath: string; statePath: string; ownerPath: string; agentsPath: string; playbookPath: string; slackPath: string; obligationsPath: string; obligationsMarkerPath: string }
+type Day = { home: string; today: string; diaryPath: string; statePath: string; ownerPath: string; agentsPath: string; playbookPath: string; slackPath: string; obligationsPath: string; obligationsMarkerPath: string; recheckMarkerPath: string }
 
 async function today($: EngineInterface): Promise<Day | null> {
   const home = await $.env.get('HOME')
@@ -75,6 +76,7 @@ async function today($: EngineInterface): Promise<Day | null> {
     slackPath: slackPath(stateDir, day),
     obligationsPath: obligationsPath(stateDir),
     obligationsMarkerPath: obligationMarkerPath(stateDir, day),
+    recheckMarkerPath: recheckMarkerPath(stateDir, day),
   }
 }
 
@@ -332,6 +334,27 @@ async function nudgeObligations($: EngineInterface, ctx: DayCtx): Promise<boolea
   } catch (err) {
     if (!hasObligationsFailed) friction($, 'tool_error', `obligations check failed: ${err instanceof Error ? err.message : String(err)}`, 'daily-obligations')
     hasObligationsFailed = true
+    return false
+  }
+}
+
+// Once per date, between turns: parked items whose check date has arrived (mod/waits.ts).
+// The marker is written before the prompt goes out, so a reload or a later tick never repeats it.
+let hasRecheckFailed = false
+
+async function nudgeRechecks($: EngineInterface, ctx: DayCtx): Promise<boolean> {
+  if (ctx.dayEnded || isTurnRunning(await $.clock.now())) return false
+  try {
+    const due = recheckDue(ctx.runs, ctx.day.today)
+    if (due.length === 0) return false
+    if ((await readOr($, ctx.day.recheckMarkerPath)) !== null) return false
+    await $.fs.write(ctx.day.recheckMarkerPath, `${ctx.day.today}\n`)
+    hasRecheckFailed = false
+    void $.prompt.submit({ text: recheckPrompt(due) }).catch(() => $.ui.toast('daily recheck: prompt submit failed'))
+    return true
+  } catch (err) {
+    if (!hasRecheckFailed) friction($, 'tool_error', `recheck check failed: ${err instanceof Error ? err.message : String(err)}`, 'daily-recheck')
+    hasRecheckFailed = true
     return false
   }
 }
@@ -654,7 +677,7 @@ async function watch($: EngineInterface) {
         const toast = formatToast(ev)
         const matched = matchingObligations(obligations, ev)
         const isPrompt = classify(ev, eventCtx) === 'prompt' || matched.length > 0
-        const text = isPrompt ? [formatPrompt(ev), ...matched.map(obligationEventPrompt)].join('\n') : formatNote(ev)
+        const text = isPrompt ? [formatPrompt(ev) + eventWaitSuffix(ctx.runs, ev, ctx.day.today), ...matched.map(obligationEventPrompt)].join('\n') : formatNote(ev)
         $.ui.toast(toast)
         if (isPrompt) prompts.push(text)
         else notes.push(text)
@@ -713,7 +736,7 @@ async function watchInbox($: EngineInterface) {
     if (owns && fresh.length > 0) {
       $.ui.toast(`inbox: ${fresh.length} new`)
       void $.prompt.submit({ text: inboxPrompt(fresh.length) }).catch(() => $.ui.toast('daily inbox: prompt submit failed'))
-    } else if (owns && !(await nudgePlan($, ctx)) && !(await nudgeSlack($, ctx)) && !(await nudgeObligations($, ctx))) {
+    } else if (owns && !(await nudgePlan($, ctx)) && !(await nudgeSlack($, ctx)) && !(await nudgeObligations($, ctx)) && !(await nudgeRechecks($, ctx))) {
       await nudgeBusy($, ctx)
     }
   } catch (err) {
