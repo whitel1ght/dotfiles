@@ -376,7 +376,15 @@ export function obligationEventPrompt(o: Obligation): string {
   return `${OBLIGATION_PREFIX} ${formatObligation(o)}`
 }
 
+const PROMPT_ACTION_MAX = 240
+
+function promptAction(action: string): string {
+  const one = String(action ?? '').replace(/\s+/g, ' ').trim() || '-'
+  const chars = [...one]
+  return chars.length > PROMPT_ACTION_MAX ? `${chars.slice(0, PROMPT_ACTION_MAX - 1).join('')}…` : one
+}
+
 export function obligationDuePrompt(items: readonly Obligation[], cmd = '/run-day'): string {
-  const list = items.map(o => `${o.id} (${o.key || '-'}, owner ${o.owner || '-'}, ${o.trigger || '-'}): ${o.action || '-'}`).join('; ')
+  const list = items.map(o => `${o.id} (${o.key || '-'}, owner ${o.owner || '-'}, ${o.trigger || '-'}): ${promptAction(o.action)}`).join('; ')
   return `${OBLIGATION_PREFIX} due/overdue: ${list}. Check them and reconcile them in ${cmd}.`
 }

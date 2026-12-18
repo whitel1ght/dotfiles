@@ -142,6 +142,20 @@ test('event matching uses the event ticket key and normalized MR key, exact kind
   expect(prompt).toContain('/daily:run-day')
 })
 
+test('a long verification contract is clipped in the due wake but whole in check output', async () => {
+  const action = `verify: measure ${'x'.repeat(260)}; expected Index Only Scan; window hourly; after deploy`
+  const contract: Obligation = {
+    id: 'O-1', key: 'ECFX-20203', action, owner: 'run-day', trigger: 'check:deployed', checkBy: '2026-01-02', created: '2026-01-01', status: 'open',
+  }
+  const prompt = obligationDuePrompt([contract], '/run-day')
+  expect(prompt.startsWith('[daily-obligation] due/overdue: O-1 (ECFX-20203, owner run-day, check:deployed): verify: measure ')).toBe(true)
+  expect(prompt).toContain('…')
+  expect(prompt.includes(action)).toBe(false)
+  expect(formatObligationCheck(contract, '2026-01-02')).toContain(action)
+  const short = 'verify: measure hourly EXPLAIN; expected Index Only Scan; window hourly; after deploy V1100'
+  expect(obligationDuePrompt([{ ...contract, action: short }], '/run-day')).toContain(short)
+})
+
 test('strict validation rejects malformed lines and open records missing owner, trigger or check_by, but allows future items', async () => {
   const future = foldObligations([add({ id: 'O-1', trigger: 'date:2099-01-01' }), add({ id: 'O-2', trigger: 'check: reply', check_by: '2099-01-02' })].join('\n'))
   expect(invalidObligations(future)).toEqual([])
