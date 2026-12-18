@@ -154,6 +154,15 @@ test('a long verification contract is clipped in the due wake but whole in check
   expect(formatObligationCheck(contract, '2026-01-02')).toContain(action)
   const short = 'verify: measure hourly EXPLAIN; expected Index Only Scan; window hourly; after deploy V1100'
   expect(obligationDuePrompt([{ ...contract, action: short }], '/run-day')).toContain(short)
+  const at240 = 'x'.repeat(240)
+  const tail = '. Check them and reconcile them in /run-day.'
+  const prompt240 = obligationDuePrompt([{ ...contract, action: at240 }], '/run-day')
+  expect(prompt240.endsWith(`${at240}${tail}`)).toBe(true)
+  expect(prompt240.includes('…')).toBe(false)
+  const at241 = 'x'.repeat(241)
+  const prompt241 = obligationDuePrompt([{ ...contract, action: at241 }], '/run-day')
+  expect(prompt241.endsWith(`${'x'.repeat(239)}…${tail}`)).toBe(true)
+  expect(prompt241.includes(at241)).toBe(false)
 })
 
 test('strict validation rejects malformed lines and open records missing owner, trigger or check_by, but allows future items', async () => {

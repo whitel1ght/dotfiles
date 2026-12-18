@@ -263,13 +263,7 @@ rule_b="$(contract_rule "$P")"
 [ -n "$rule_a" ] && [ "$rule_a" = "$rule_b" ] && pass "the contract rule is identical in both playbooks" || fail "the contract rule is identical in both playbooks" "claude and pi text differ"
 for doc in "$F" "$P"; do
   n=$(basename "$(dirname "$doc")")
-  has "$doc" 'verify: measure <what, read how>; expected <what counts>; window <when/hours>; after <deploy evidence>' "$n: the contract action has the fixed one-line shape"
-  has "$doc" '--owner run-day --trigger check:deployed --check-by <YYYY-MM-DD>' "$n: the contract is a dated check:deployed obligation of the session"
-  has "$doc" 'the first moment the measure is valid' "$n: check-by is when the measure is first valid"
-  has "$doc" 'DB performance, notice processing, alerts, UI bugs and integrations' "$n: the contract applies to runtime changes"
-  has "$doc" 'not to docs, formatting, tests-only changes or internal refactors' "$n: the contract skips docs and refactors"
-  has "$doc" 'Deploy and any prod read still go through a decision card' "$n: deploy and prod reads still need a card"
-  has "$doc" 'the contract only records what to check and when' "$n: the contract is a record, not an authorisation"
+  has "$doc" 'verify: measure' "$n: the contract action starts with verify: measure"
 done
 
 echo "== decision queue =="

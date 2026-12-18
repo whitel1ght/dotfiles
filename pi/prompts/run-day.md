@@ -409,7 +409,7 @@ too; a `me` item you tick on the user's word gets `· note: <what the user said>
 **Post-deploy verification contract.** When a change will be verified after deploy, at plan-step close file an obligation with `~/.local/bin/obligation add --key <KEY> --action "verify: measure <what, read how>; expected <what counts>; window <when/hours>; after <deploy evidence>" --owner run-day --trigger check:deployed --check-by <YYYY-MM-DD>`.
 `--check-by` is the first moment the measure is valid: the window's end, or the next morning for an off-peak measurement.
 It applies to DB performance, notice processing, alerts, UI bugs and integrations, not to docs, formatting, tests-only changes or internal refactors.
-Deploy and any prod read still go through a decision card; the contract only records what to check and when.
+Deploy and any prod read still go through a decision card; the contract only records what to check and when. If the deploy has not landed by `--check-by`, move the date with `obligation checkin <id> --note "<why>" --next <YYYY-MM-DD>`; if the deploy is dropped or the measure no longer applies, `obligation dismiss <id> --reason "<why>"` and say why in the day's record.
 
 Failed or wrong work: one retry with more effort — the same child model with `:max` thinking
 (`:max` again if it already ran with it): a fresh `worker` in the same
