@@ -27,10 +27,12 @@ Three jobs, all reusing Claude Code's harness-free parsers in place
   Started by `/run-day` in its own session, so other pi sessions open the same day are never
   woken; `watch.lock` in the state dir keeps a second pi session from consuming the same
   cursor. Stops on `stop`, on session shutdown, and by itself once the run state is gone.
-  While the watcher runs it also sets the session's thinking level: timer wakes (`[daily-wake]`,
-  `[daily-plan]`, `[daily-slack]`, `[daily-idle]`, `[daily-obligation]`) run at low; user input, a typed `/run-day`,
-  decision nudges and wakes that bring new information (`inbox: N new`, `[daily-event]`) run at
-  high. The same rule is applied on `/daily-update` resume.
+  While the watcher runs it also sets the session's thinking level: low is the daily default
+  (watcher start and `/daily-update` resume set low). Timer wakes (`[daily-wake]`,
+  `[daily-plan]`, `[daily-slack]`, `[daily-idle]`, `[daily-obligation]`, `[daily-recheck]`) run at
+  low; user input, a typed `/run-day`, decision nudges and wakes that bring new information
+  (`inbox: N new`, `[daily-event]`) raise the next turn to high, and the end of that turn drops
+  it back to low. A low request during a high turn waits for the turn to end.
 - **Decisions questions in the session** ([`question.ts`](question.ts)) — a card this session
   asks shows in the transcript with its options and as a widget line; the next typed message
   answers it through `decide answer`/`tell`, and an answer from the deck closes it here. How it

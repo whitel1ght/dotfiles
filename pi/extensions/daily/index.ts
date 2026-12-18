@@ -468,16 +468,18 @@ function setThinking(pi: ExtensionAPI, level: ThinkingPhase) {
   }
 }
 
+type Think = (level: ThinkingPhase) => void;
+
 /**
  * The run_day_watch tool: /run-day starts the watcher in its own session, so other pi
  * sessions open the same day (side sessions, unrelated work) are never woken by it. A lock
  * file in the state dir keeps a second pi session from consuming the same event cursor.
  */
-function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => string) {
+function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => string, think: Think) {
   let timers: ReturnType<typeof setInterval>[] = [];
   const lockPath = () => join(paths().stateDir, "watch.lock");
   const send = (content: string, wake: boolean) => {
-    if (wake) setThinking(pi, thinkingForWake(content));
+    if (wake) think(thinkingForWake(content));
     pi.sendMessage(
       { customType: "daily-event", content, display: true },
       wake ? { triggerTurn: true, deliverAs: "followUp" } : { deliverAs: "nextTurn" },
@@ -513,7 +515,7 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     if (event.source === "extension") return;
     activity.userWrote = true;
     const text = String((event as { text?: unknown }).text ?? "");
-    if (timers.length > 0 || /^\/run-day\b/.test(text.trim())) setThinking(pi, "high");
+    if (timers.length > 0 || /^\/run-day\b/.test(text.trim())) think("high");
   });
   pi.on("agent_start", () => {
     activity.turnRunning = true;
@@ -542,7 +544,7 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     if (timers.length > 0) return "Already watching this day in this session.";
     const refused = acquireLock(lockPath(), { pid: process.pid, session: getSession() });
     if (refused) return `Not started: ${refused}. Only one pi session watches a day.`;
-    setThinking(pi, "high");
+    think("low");
     try {
       watcher.recordPlaybook(piPrint());
     } catch {
@@ -642,6 +644,18 @@ export default function daily(pi: ExtensionAPI) {
       // Capture must never interfere with tool execution.
     }
   });
+  // Daily sessions default to low; a high turn drops back when it ends.
+  let highTurn = false;
+  const think: Think = (level) => {
+    if (level === "low" && highTurn) return;
+    highTurn = level === "high";
+    setThinking(pi, level);
+  };
+  pi.on("turn_end", () => {
+    if (!highTurn) return;
+    highTurn = false;
+    setThinking(pi, "low");
+  });
   pi.on("session_info_changed", (event) => nameSession((event as { name?: string }).name));
   pi.on("session_start", (event, ctx) => {
     ui = ctx?.ui as Ui;
@@ -657,7 +671,7 @@ export default function daily(pi: ExtensionAPI) {
     } catch {
       return;
     }
-    setThinking(pi, "high");
+    think("low");
     void pi.sendUserMessage(`/run-day ${UPDATE_ARGS}`, { expandPromptTemplates: true, deliverAs: "followUp" });
   });
 
@@ -669,7 +683,7 @@ export default function daily(pi: ExtensionAPI) {
       await ctx.reload();
     },
   });
-  const watch = registerWatch(pi, () => ui, () => session);
+  const watch = registerWatch(pi, () => ui, () => session, think);
 
   // "the system" session reviews ideas when idle (ideas.ts, mod/ideas.ts)
   const ideas = new IdeasNudger({
@@ -702,7 +716,7 @@ export default function daily(pi: ExtensionAPI) {
       agentsRunning: () => piSubRunning(session),
       note: (content) => pi.sendMessage({ customType: "decisions", content, display: false }, { deliverAs }),
       nudge: (content) => {
-        if (watch.active()) setThinking(pi, "high");
+        if (watch.active()) think("high");
         pi.sendMessage({ customType: "decisions", content, display: true }, { triggerTurn: true, deliverAs: "followUp" });
       },
     });
@@ -790,7 +804,7 @@ export default function daily(pi: ExtensionAPI) {
       list: decideList,
       session: decisionsSession(),
       send: (content) => {
-        if (watch.active()) setThinking(pi, "high");
+        if (watch.active()) think("high");
         pi.sendMessage({ customType: "decisions", content, display: true }, { triggerTurn: true, deliverAs: "followUp" });
       },
     });

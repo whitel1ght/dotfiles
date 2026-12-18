@@ -634,24 +634,44 @@ test("wake thinking: timer wakes run low, new information runs high", () => {
   }
 });
 
-test("thinking switches on user input only in a watched day, and on a typed /run-day", async () => {
+test("thinking: daily default low, high triggers drop back after their turn", async () => {
   const { root } = sandbox();
   fakeDotfiles(root);
   const { run, handlers, thinking, thinkingChanges, setLevel } = fakePi();
   setLevel("low");
   handlers.input({ source: "user", text: "hello" });
   assert.equal(thinking(), "low", "outside a run the user's level is left alone");
-  handlers.input({ source: "user", text: "/run-day" });
-  assert.equal(thinking(), "high", "a typed /run-day starts at high");
-  thinkingChanges.length = 0;
+  handlers.turn_end({});
+  assert.equal(thinking(), "low", "outside a run turn_end leaves it alone");
+  setLevel("high");
+  handlers.turn_end({});
+  assert.equal(thinking(), "high", "turn_end leaves a level the extension did not raise alone");
   setLevel("low");
+  handlers.input({ source: "user", text: "/run-day" });
+  assert.equal(thinking(), "high", "a typed /run-day raises its first turn");
+  handlers.turn_end({});
+  assert.equal(thinking(), "low", "the turn returns to low");
+  setLevel("low");
+  thinkingChanges.length = 0;
   await run("start");
-  assert.equal(thinking(), "high", "starting the watcher starts the day at high");
+  assert.equal(thinking(), "low", "starting the watcher sets the default low");
+  assert.deepEqual(thinkingChanges, ["low"]);
   setLevel("low");
   thinkingChanges.length = 0;
   handlers.input({ source: "user", text: "hello" });
-  assert.equal(thinking(), "high", "user input while watching runs at high");
-  assert.deepEqual(thinkingChanges, ["high"]);
+  assert.equal(thinking(), "high", "user input while watching raises the next turn");
+  handlers.turn_end({});
+  assert.equal(thinking(), "low", "after the turn the watched day returns to low");
+  assert.deepEqual(thinkingChanges, ["high", "low"]);
+  await run("stop");
+  setLevel("low");
+  handlers.input({ source: "user", text: "/run-day" });
+  thinkingChanges.length = 0;
+  await run("start");
+  assert.equal(thinking(), "high", "starting the watcher does not cut a high turn short");
+  assert.deepEqual(thinkingChanges, []);
+  handlers.turn_end({});
+  assert.equal(thinking(), "low", "the high turn still returns to low");
   await run("stop");
   delete process.env.DOTFILES_DIR;
   cleanup(root);
@@ -668,7 +688,7 @@ test("/daily-update reloads, and the reloaded extension resumes the day in the s
   after.setLevel("low");
   await after.handlers.session_start({ type: "session_start", reason: "reload" }, ctxFor("sess-1"));
   assert.deepEqual(after.userMessages, [{ content: "/run-day resume updated", expand: true }]);
-  assert.equal(after.thinking(), "high", "a resumed day starts at high");
+  assert.equal(after.thinking(), "low", "a resumed day starts low");
   assert.ok(!existsSync(join(stateDir, `${DAY}.pi-resume`)), "marker consumed");
   await after.handlers.session_start({ type: "session_start", reason: "reload" }, ctxFor("sess-1"));
   assert.equal(after.userMessages.length, 1, "resumes once");
