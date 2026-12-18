@@ -27,11 +27,11 @@ tests off. `with: ["web"]` adds pi-web-access; `with: ["playwright"]` adds its s
 
 State lives in `~/.local/state/pi-sub/<id>/` (`PI_SUB_STATE_DIR`): `meta.json`,
 `events.jsonl`, `result.md`, `exit.json`, and `delivered` once the owner has been told.
-A watcher in the owning session sends one `[pi-sub]` message per sweep of exits with
-`triggerTurn` (several finishes are batched into one wake; a single finish is unchanged),
-carrying the last 30 lines/2,500 chars of `result.md` (with `… (truncated)` when cut) and
+A watcher in the owning session sends one `[pi-sub]` message per finished child with
+`triggerTurn`, carrying the last 30 lines/2,500 chars of `result.md` (with `… (truncated)` when cut) and
 the result/activity paths, so the session reacts without anyone typing; the `delivered`
-marker keeps it to one delivery across reopenings. A user input that reaches pi without a
+marker keeps it to one delivery across reopenings. Exits missed while the session was closed
+arrive together in one `[pi-sub]` wake at `session_start` (`deliverPending`). A user input that reaches pi without a
 `streamingBehavior` (the CLI's initial prompt) waits for a streaming wake turn to end
 instead of making pi reject it. A child quiet for `idle_minutes` (10) flags the
 session; one past `max_minutes` (60) is stopped. Agents whose owner is gone appear as

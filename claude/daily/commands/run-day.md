@@ -162,7 +162,7 @@ LOGF=~/wiki/work/projects/$P/log/$Q.md
 
 ## 5. Review rounds (automatic, one decision per round)
 
-Trigger: a prompt line `[daily-event] review | ...` or `[daily-event] comment | ...` for an MR attached to a today item (the watcher only sends those; event line format: `[daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>`, empty fields omitted, URL last).
+Trigger: a prompt line `[daily-event] review | ...` or `[daily-event] comment | ...` for an MR attached to a today item (the watcher only sends those; event line format: `[daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>`, empty fields omitted; the wait suffix, when present, follows the URL).
 
 If the item's run-state `owner` is `external:<KEY>`, do not spawn a review-round agent for it: its branch is in a side session. Tell the user the review arrived (MR link per the rule) and that `/daily:pickup` in that session can address it, set `needs_you=yes`, and stop here.
 
@@ -173,7 +173,7 @@ If the summary starts with `[approved by you — reply only, never review]` (`ch
 
 Read the note before anything else. A note with no finding, no question and no action asked of us (a confirmation pass, `no blockers`, `ready to approve`) gets nothing at all: no agent, no draft, no reply, no acknowledgement and no decision, ever, also when the digest marks it as awaiting a reply (D-489). A reply child for it is ticked `not needed`. Stop here.
 
-1. Take the GitLab project path and iid from the event's `url` field (the last field of the event line; empty fields are omitted), never from the short `<repo>!<iid>` form, which has no group. For `https://gitlab.com/ecfx/ecfx-dashboard/-/merge_requests/2231` the path is `ecfx/ecfx-dashboard` and the iid is `2231`:
+1. Take the GitLab project path and iid from the event's `url` field (the field after summary; a wait suffix may follow it; empty fields are omitted), never from the short `<repo>!<iid>` form, which has no group. For `https://gitlab.com/ecfx/ecfx-dashboard/-/merge_requests/2231` the path is `ecfx/ecfx-dashboard` and the iid is `2231`:
 
 ```bash
 URL='<url from the event line>'
@@ -206,7 +206,7 @@ glab api --method POST "projects/<urlencoded path>/merge_requests/<iid>/discussi
 - `[daily-recheck] <N> item(s) due for a recheck: ...` (from the mod, once per date, before the idle nudge): re-derive only the listed items: check the MR, the ticket, the inbox or the person named, then drop `waiting=` and `check=` or set the next `check`; do not re-derive any other item.
 - `[daily-event:info] ...` lines: no action. Mention them only if the user asks what changed.
 - Parking an item: record why in `waiting=` and, when the watcher cannot observe it (`decision`, `external-session`, `human-response`, `scheduled`, `release`), the date to look again in `check=YYYY-MM-DD`. Observable waits (`approval`, `merge`, `pipeline`) need no `check`: the event wake names them. Do not poll an item whose `check` is later than today; drop both fields when it resumes.
-- `inbox: <N> new` (from the mod), with the fresh file names and content in the wake packet (frontmatter stripped; capped at 1,000 chars per file and 4,000 total): process the inbox, section 7. A truncated or omitted file ends with `[+N chars: <filename>]` (N remaining chars); open that full file only when the marker appears.
+- `inbox: <N> new` (from the mod), with the fresh file names and content in the wake packet (capped at 1,000 chars per file and 4,000 total): process the inbox, section 7. A truncated or omitted file ends with `[+N chars: <filename>]` (N remaining chars); open that full file only when the marker appears.
 - `[daily-idle] no agent running: run Keep busy of /daily:run-day (section 11).` (from the mod, once per idle stretch after 10 minutes with no agent outstanding): run section 11.
 - `[daily-plan] <N> new plan line…: run Keep busy of /daily:run-day (section 11).` (from the mod, between turns, once per line with no run-state line): run section 11.
 - `[daily-slack] check <N>/20: run /daily:slack-check.` (from the mod, between turns, from 15:00 local time every 20 min, 20 checks, the last at 21:20): run `/daily:slack-check` (Skill tool, `daily:slack-check`). It ticks plan lines whose Slack message the user has sent and puts new requests on the plan.
@@ -217,8 +217,7 @@ glab api --method POST "projects/<urlencoded path>/merge_requests/<iid>/discussi
 
 Other Claude sessions and the terminal leave messages in `~/.local/state/run-day/inbox/` (`day-note`, `/daily:report-back`). Process them when the prompt line `inbox: <N> new` arrives (with its wake packet), when you start or resume, before handling any other event (section 6), and on every `/loop` tick when the mod is not active.
 
-The inbox wake packet carries each fresh file's name and content with YAML frontmatter stripped,
-capped at 1,000 chars per file and 4,000 chars total; a truncated or omitted file ends with
+The inbox wake packet carries each fresh file's name and full content, including YAML frontmatter, capped at 1,000 chars per file and 4,000 chars total; a truncated or omitted file ends with
 `[+N chars: <filename>]` (N remaining chars). Use the packet and open the full file only for a
 file carrying that marker; when no packet came (start, resume, a `[daily-wake]` check, `/loop`
 fallback), list the inbox below and batch the reads.

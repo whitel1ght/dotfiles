@@ -468,7 +468,7 @@ events count). As a line, for the brief's `{{EVENT_LINE}}`:
 [daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>
 ```
 
-Empty fields are omitted; the URL is the last field.
+Empty fields are omitted; the URL follows the summary, with any wait suffix after it.
 
 When the run state says `owner=external:<KEY>` for that ticket, start no round: its branch is in
 a side session. Tell the user the review arrived (MR link per the rule) and that `/pickup` in that
@@ -542,12 +542,12 @@ It sorts the events the way Claude Code's daily plugin does (same code), and sen
 
 - `[daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>`, which starts a turn: a
   `review`, `comment`, `pipeline_failed` or `merged` on an MR or ticket of today's plan, or a new
-  `assigned` ticket that is not on it. Empty fields are omitted and the URL is the last field.
+  `assigned` ticket that is not on it. Empty fields are omitted; the URL follows the summary, with any wait suffix after it.
   Several arrive as one message, one line each.
 - `[daily-event:info] ...` lines, added without a turn: everything else (approvals, merges of
   other MRs, pipelines fixed, ticket moves, mentions, other MRs); same fields.
 - `inbox: <N> new` when report-backs or hand-offs land, followed by the fresh file names and
-  their content (frontmatter stripped), capped at 1,000 chars per file and 4,000 total. A
+  their content (frontmatter included), capped at 1,000 chars per file and 4,000 total. A
   truncated or omitted file ends with `[+N chars: <filename>]` (N remaining chars); open that
   full file only when the marker appears.
 - `[daily-idle] no agent running: run Keep busy of /run-day (section 11).` once per idle stretch,
@@ -602,7 +602,7 @@ Other sessions and the terminal leave messages here (`day-note`, `/report-back`)
 `inbox: N new` (from its wake packet), when you start or resume, and before any other event or
 agent report.
 
-The inbox wake packet carries each fresh file's name and content with YAML frontmatter stripped,
+The inbox wake packet carries each fresh file's name and full content, including YAML frontmatter,
 capped at 1,000 chars per file and 4,000 chars total; a truncated or omitted file ends with
 `[+N chars: <filename>]` (N remaining chars). Use the packet and open the full file only for a
 file carrying that marker; when no packet came (start, resume, a `[daily-wake]` check, `/loop`

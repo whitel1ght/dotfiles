@@ -212,7 +212,7 @@ test("new inbox messages wake the session once; other files are ignored", () => 
   rmSync(root, { recursive: true });
 });
 
-test("an inbox wake carries only fresh filenames and bodies, without frontmatter", () => {
+test("an inbox wake carries fresh filenames and full content, including frontmatter", () => {
   const a = "20260101T090000-ecfx-1002-ab12.md";
   const b = "20260101T091500-offplan-cd34.md";
   const { root, calls, watcher } = setup({
@@ -225,11 +225,11 @@ test("an inbox wake carries only fresh filenames and bodies, without frontmatter
   watcher.checkInbox();
   watcher.checkInbox();
   assert.deepEqual(calls.wakes, [
-    `inbox: 1 new\n\n${a}\nFixed the export.`,
-    `inbox: 1 new\n\n${b}\nSecond note.`,
+    `inbox: 1 new\n\n${a}\n---\nkey: ECFX-1002\nkind: done\n---\nFixed the export.`,
+    `inbox: 1 new\n\n${b}\n---\n---\nSecond note.`,
   ]);
   assert.ok(!calls.wakes[1].includes(a), "the stale message is not repeated");
-  assert.ok(!calls.wakes[1].includes("key:"), "frontmatter is stripped");
+  assert.ok(calls.wakes[0].includes("key: ECFX-1002"), "frontmatter is kept");
   rmSync(root, { recursive: true });
 });
 

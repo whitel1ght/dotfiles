@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { inboxPacket, inboxPrompt, messageFiles, nextInbox, parseListing, stripFrontmatter } from './inbox.ts'
+import { inboxPacket, inboxPrompt, messageFiles, nextInbox, parseListing } from './inbox.ts'
 
 const A = '20261008T154200-ECFX-18169-ab12.md'
 const B = '20261008T154300-offplan-cd34.md'
@@ -43,19 +43,12 @@ test('inboxPrompt is the count line the main session recognises', async () => {
   expect(inboxPrompt([])).toBe('inbox: 0 new')
 })
 
-test('stripFrontmatter removes the leading YAML block, including an empty one', async () => {
-  expect(stripFrontmatter('---\nkey: ECFX-1\nkind: done\n---\nbody text')).toBe('body text')
-  expect(stripFrontmatter('---\n---\nbody text')).toBe('body text')
-  expect(stripFrontmatter('no frontmatter')).toBe('no frontmatter')
-  expect(stripFrontmatter('---\nunclosed')).toBe('---\nunclosed')
-})
-
-test('inboxPacket lists fresh names and bodies without frontmatter', async () => {
+test('inboxPacket lists fresh names and full content', async () => {
   const packet = inboxPacket([
     { name: A, content: '---\nkey: ECFX-18169\nkind: done\n---\nRetry button fixed.' },
     { name: B, content: 'Second note' },
   ])
-  expect(packet).toBe(`inbox: 2 new\n\n${A}\nRetry button fixed.\n\n${B}\nSecond note`)
+  expect(packet).toBe(`inbox: 2 new\n\n${A}\n---\nkey: ECFX-18169\nkind: done\n---\nRetry button fixed.\n\n${B}\nSecond note`)
 })
 
 test('inboxPacket caps each message at 1000 chars and marks the remainder for that file', async () => {

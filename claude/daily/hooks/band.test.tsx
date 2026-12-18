@@ -243,7 +243,7 @@ test('the owning session gets the inbox and event prompts', async ($, on) => {
   expect(s.prompts.some(p => p.startsWith('[daily-event] review | backend!6576'))).toBe(true)
 })
 
-test('an inbox wake carries fresh filenames and bodies without frontmatter', async ($, on) => {
+test('an inbox wake carries fresh filenames and full content, including frontmatter', async ($, on) => {
   const a = '20261008T154200-ECFX-18169-ab12.md'
   const b = '20261008T154300-offplan-cd34.md'
   const dir = '/home/t/.local/state/run-day/inbox'
@@ -256,7 +256,7 @@ test('an inbox wake carries fresh filenames and bodies without frontmatter', asy
     },
   })
   await s.clock.advance(30_000)
-  expect(s.prompts).toEqual([`inbox: 2 new\n\n${a}\nFixed the retry button.\n\n${b}\nSecond note.`])
+  expect(s.prompts).toEqual([`inbox: 2 new\n\n${a}\n---\nkey: ECFX-18169\nkind: done\n---\nFixed the retry button.\n\n${b}\n---\n---\nSecond note.`])
 })
 
 test('an MR named only in the agent file makes its comment a prompt', async ($, on) => {

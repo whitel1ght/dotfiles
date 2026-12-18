@@ -36,9 +36,9 @@ has "$F" "_templates/decision.md" "decision frontmatter comes from the vault tem
 
 echo "== contract with the mod =="
 has "$F" "[daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>" "event line format matches mod/events.ts formatPrompt"
-has "$F" "empty fields omitted, URL last" "event fields are optional and the URL is last"
+has "$F" "empty fields omitted; the wait suffix, when present, follows the URL" "event fields are optional and a wait suffix follows the URL"
 has "$F" "[+N chars: <filename>]" "inbox wake packet truncation marker is named"
-has "$F" "wake packet carries each fresh file's name and content" "inbox wake packet carries filenames and content"
+has "$F" "including YAML frontmatter" "inbox wake packet keeps full content including frontmatter"
 has "$F" "open the full file only for a" "full inbox file is opened only on the truncation marker"
 has "$F" "[daily-event:info]" "informational lines"
 line="$(grep -m1 '^- ecfx-18169 | class=auto' "$F")"

@@ -23,7 +23,7 @@ Three jobs, all reusing Claude Code's harness-free parsers in place
   `changes-since --cursor run-day` every 3 min, events classified by `mod/events.ts` into
   `[daily-event]` lines (start a turn) and `[daily-event:info]` lines (added for the next
   turn), and an `inbox: N new` wake packet with each fresh message's filename and content
-  (frontmatter stripped, capped at 1,000 chars per message and 4,000 total, with a
+  (full content including frontmatter, capped at 1,000 chars per message and 4,000 total, with a
   `[+N chars: <filename>]` marker when cut; stale messages are not repeated). One notice when event checks start failing and one
   when they recover; a timeout is logged as friction (changes-since logs its own outages).
   Started by `/run-day` in its own session, so other pi sessions open the same day are never
