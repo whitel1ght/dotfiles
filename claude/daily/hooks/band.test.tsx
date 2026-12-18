@@ -725,6 +725,13 @@ test('a future recheck is not woken and writes no marker', async ($, on) => {
   expect(s.files[RECHECK]).toBeUndefined()
 })
 
+test('a day with no run state emits no recheck', async ($, on) => {
+  const s = await start($, on, { ...noNewLines, state: null, day: OK })
+  await s.clock.advance(31_000)
+  expect(s.prompts.filter(p => p.startsWith('[daily-recheck]'))).toEqual([])
+  expect(s.files[RECHECK]).toBeUndefined()
+})
+
 test('a plan line with no run-state line gets one prompt, and the idle nudge waits that tick', async ($, on) => {
   const s = await start($, on, idleDay)
   await s.clock.advance(31_000)

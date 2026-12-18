@@ -7,31 +7,9 @@ import { mrKeyFromRef } from './diary.ts'
 import { eventMrKey } from './events.ts'
 import type { DayEvent, RunItem } from './types.ts'
 
-export const WAIT_REASONS = [
-  'approval',
-  'merge',
-  'pipeline',
-  'release',
-  'decision',
-  'external-session',
-  'human-response',
-  'scheduled',
-] as const
-
-export type WaitReason = (typeof WAIT_REASONS)[number]
 export type Recheck = { key: string; reason: string; check: string }
 
-const OBSERVABLE = new Set<string>(['approval', 'merge', 'pipeline'])
-
-export const isObservable = (reason: string): boolean => OBSERVABLE.has(reason)
-
 const future = (run: RunItem, today: string): boolean => run.check !== '' && run.check > today
-
-export function waitNote(run: RunItem, today: string): string {
-  if (!future(run, today)) return ''
-  const until = `not due until ${run.check}`
-  return run.waiting !== '' ? `waiting on ${run.waiting}, ${until}` : until
-}
 
 export function recheckDue(runs: readonly RunItem[], today: string): Recheck[] {
   return runs
@@ -41,7 +19,7 @@ export function recheckDue(runs: readonly RunItem[], today: string): Recheck[] {
 }
 
 export function recheckPrompt(due: readonly Recheck[]): string {
-  const list = due.map(d => `${d.key} (${d.reason || '-'}, ${d.check.slice(5)})`).join(', ')
+  const list = due.map(d => `${d.key} (${d.reason !== '' ? `${d.reason}, ` : ''}${d.check.slice(5)})`).join(', ')
   return `[daily-recheck] ${due.length} item${due.length === 1 ? '' : 's'} due for a recheck: ${list}`
 }
 

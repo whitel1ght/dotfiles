@@ -1,15 +1,8 @@
 import { test, expect } from 'claude-code/testing'
 import { formatPrompt } from './events.ts'
+import { parseRunState } from './runstate.ts'
 import type { DayEvent, RunItem } from './types.ts'
-import {
-  eventWaitSuffix,
-  isObservable,
-  recheckDue,
-  recheckMarkerPath,
-  recheckPrompt,
-  WAIT_REASONS,
-  waitNote,
-} from './waits.ts'
+import { eventWaitSuffix, recheckDue, recheckMarkerPath, recheckPrompt } from './waits.ts'
 
 const run = (o: Partial<RunItem> = {}): RunItem => ({
   key: 'ecfx-1',
@@ -28,25 +21,10 @@ const run = (o: Partial<RunItem> = {}): RunItem => ({
 
 const ev = (o: Partial<DayEvent> = {}): DayEvent => ({ kind: 'review', ...o })
 
-test('the eight wait reasons are the only ones a playbook writes; unknown values still read', async () => {
-  expect([...WAIT_REASONS]).toEqual(['approval', 'merge', 'pipeline', 'release', 'decision', 'external-session', 'human-response', 'scheduled'])
-  expect(run({ waiting: 'reviewers' }).waiting).toBe('reviewers')
-})
-
-test('isObservable is true only for approval, merge and pipeline', async () => {
-  for (const reason of ['approval', 'merge', 'pipeline']) expect(isObservable(reason)).toBe(true)
-  for (const reason of ['release', 'decision', 'external-session', 'human-response', 'scheduled', '', 'reviewers']) {
-    expect(isObservable(reason)).toBe(false)
-  }
-})
-
-test('waitNote names the reason only when the check is still in the future', async () => {
-  expect(waitNote(run({ check: '2026-12-18' }), '2026-12-17')).toBe('not due until 2026-12-18')
-  expect(waitNote(run({ waiting: 'release', check: '2026-12-18' }), '2026-12-17')).toBe('waiting on release, not due until 2026-12-18')
-  expect(waitNote(run({ waiting: 'release', check: '2026-12-17' }), '2026-12-17')).toBe('')
-  expect(waitNote(run({ waiting: 'release', check: '2026-12-16' }), '2026-12-17')).toBe('')
-  expect(waitNote(run({ waiting: 'release' }), '2026-12-17')).toBe('')
-  expect(waitNote(run({ check: '2026-12-18' }), '2026-12-17').includes('\n')).toBe(false)
+test('an old state file that says waiting=gitlab still reads and renders', async () => {
+  const runs = parseRunState('# run-day 2026-10-08\n- ecfx-1 | class=wait | waiting=gitlab | check=2026-10-20\n')
+  expect(eventWaitSuffix(runs, ev({ ticket: 'ECFX-1' }), '2026-10-08')).toBe(' | waiting on gitlab | not due until 2026-10-20')
+  expect(recheckPrompt(recheckDue(runs, '2026-10-20'))).toBe('[daily-recheck] 1 item due for a recheck: ecfx-1 (gitlab, 10-20)')
 })
 
 test('recheckDue returns empty, due and overdue checks sorted by check then key', async () => {
@@ -72,7 +50,7 @@ test('recheckPrompt is one line with the count and MM-DD dates', async () => {
   ]
   expect(recheckPrompt(due)).toBe('[daily-recheck] 2 items due for a recheck: ecfx-20129 (release, 12-18), ecfx-19460 (human-response, 12-17)')
   expect(recheckPrompt([due[0]])).toBe('[daily-recheck] 1 item due for a recheck: ecfx-20129 (release, 12-18)')
-  expect(recheckPrompt([])).toBe('[daily-recheck] 0 items due for a recheck: ')
+  expect(recheckPrompt([{ key: 'ecfx-1', reason: '', check: '2026-10-08' }])).toBe('[daily-recheck] 1 item due for a recheck: ecfx-1 (10-08)')
   expect(recheckPrompt(due).includes('\n')).toBe(false)
 })
 

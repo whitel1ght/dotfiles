@@ -9,7 +9,7 @@ import { mrKeyFromRef, mrKeysOf, parseItems, ticketKey } from "./mod/diary.ts";
 import { classify, formatNote, formatPrompt, parseEvents } from "./mod/events.ts";
 import { inboxPrompt, messageFiles, nextInbox } from "./mod/inbox.ts";
 import { parseRunState } from "./mod/runstate.ts";
-import { eventWaitSuffix, recheckDue, recheckMarkerPath, recheckPrompt } from "./mod/waits.ts";
+import { eventWaitSuffix, recheckDue, recheckPrompt } from "./mod/waits.ts";
 import { isFullWake, outstanding, parseGraphics, parseLid, sleptBetween, WAKE_PREFIX } from "./mod/wake.ts";
 import { REPORT_MARK } from "./mod/warm.ts";
 import { PI_BUSY_PROMPT, nextAgentAt, nextNudged, shouldNudgeBusy } from "./mod/busy.ts";
@@ -48,7 +48,7 @@ export type WatchDeps = {
     today: string;
     obligations?: string;
     obligationsMarker?: string;
-    recheckMarker?: string;
+    recheckMarker: string;
   };
   /** changes-since --cursor run-day */
   changes: () => Promise<Exec>;
@@ -297,9 +297,8 @@ export class DayWatcher {
     try {
       const due = recheckDue(parseRunState(readOr(p.runState)), date);
       if (due.length === 0) return null;
-      const marker = p.recheckMarker ?? recheckMarkerPath(dirOf(p.runState), date);
-      if (existsSync(marker)) return null;
-      writeFileSync(marker, `${date}\n`);
+      if (existsSync(p.recheckMarker)) return null;
+      writeFileSync(p.recheckMarker, `${date}\n`);
       this.recheckFailed = false;
       return recheckPrompt(due);
     } catch (err) {
