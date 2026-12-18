@@ -115,15 +115,19 @@ def unavailable(label, reason):
 
 def repeat_keys(cards, lo, hi):
     try:
-        paths = sorted(cards.glob('*.md')) + sorted((cards / 'done').glob('*/D-*.md'))
+        paths = (sorted(cards.glob('*.md')) + sorted((cards / 'done').glob('*/D-*.md'))
+                 + sorted((cards / 'done').glob('*/D-*/D-*.md')))
     except OSError:
         return None
-    counts = {}
+    counts, seen = {}, set()
     for path in paths:
+        if path.name in seen:
+            continue
+        seen.add(path.name)
         fields = frontmatter(path)
         if not fields:
             continue
-        day = fields.get('day') or fields.get('asked', '')[:10]
+        day = fields.get('day', '')
         key = fields.get('key', '')
         if not (lo <= day <= hi) or not key:
             continue
@@ -294,10 +298,10 @@ def response_lag(root, lo, hi):
             stamp = moment(row.get('timestamp'))
             if stamp is None:
                 continue
-            for wake in pending:
-                if stamp >= wake:
-                    lags.append((stamp - wake).total_seconds())
-            pending = []
+            before = [wake for wake in pending if wake <= stamp]
+            pending = [wake for wake in pending if wake > stamp]
+            if before:
+                lags.append((stamp - max(before)).total_seconds())
     return (wakes, lags), None
 
 
@@ -305,7 +309,8 @@ def decisions_line(result):
     totals, median, repeats = result
     line = (f'- Decisions: {totals["asked"]} asked, {totals["answered"]} answered, '
             f'{totals["withdrawn"]} withdrawn, {totals["open"]} open')
-    line += f'; per-day median {duration(median) if median is not None else "unavailable"}'
+    line += ('; per-day median '
+             f'{duration(median) if median is not None else "unavailable (no answers)"}')
     if repeats:
         line += '; repeated by ticket: ' + ', '.join(f'{key} ×{count}' for key, count in repeats)
     return line
