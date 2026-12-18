@@ -8,7 +8,10 @@
 // codemode are outside what this hook can promise.
 
 import {
+  ApprovalError,
   createApprovalGate,
+  isReviewScript,
+  MAX_REVIEW_SCRIPT_BYTES,
   type ApprovalGate,
   type Card,
   type CardRef,
@@ -16,6 +19,10 @@ import {
 } from "./approval.ts";
 import { resolveProdKubeConfig } from "./config.ts";
 import { createDecideAdapter, type DecideAdapter } from "./deck.ts";
+import {
+  createDevRunner, createDevWorkflow, createNodeDevSpawn, DEV_EXEC_TOOL_NAME, DEV_SCRIPT_INDEX, matchDevVector,
+  type DevRunnerResult,
+} from "./dev-exec.ts";
 import {
   createLoginRunner,
   createLoginWorkflow,
@@ -85,6 +92,8 @@ const INDEX_OWNER_MESSAGE =
   "Refused: the staging01 index build is available only to the owner interactive model. Nothing ran.";
 const PROD_INDEX_OWNER_MESSAGE =
   "Refused: the prod01 index build is available only to the owner interactive model. Nothing ran.";
+const DEV_OWNER_MESSAGE =
+  "Refused: dev01 exec is available only to the owner interactive model. Nothing ran.";
 
 // This is the JSON Schema shape TypeBox emits for an exact two-value enum; Pi validates
 // any JSON Schema from the tool definition.
@@ -118,6 +127,7 @@ export type ProdKubeGuardRegistration = {
   readonly planWorkflow: PlanWorkflow;
   readonly indexWorkflow: IndexWorkflow;
   readonly prodIndexWorkflow: IndexWorkflow;
+  readonly devWorkflow: ReturnType<typeof createDevWorkflow>;
 };
 
 /** Route a prod01 vector to the prod runner; every other frozen target stays staging. */
@@ -148,9 +158,10 @@ export function realDeps(): ProdKubeGuardDeps {
   const stagingIndexRunner = createIndexRunner(config.commands, INDEX_TARGETS.staging01, { spawn: nodePlanSpawn, runner: indexRunnerText });
   const prodIndexRunner = createIndexRunner(config.commands, INDEX_TARGETS.prod01, { spawn: nodePlanSpawn, runner: indexRunnerText });
   const indexRunner = createIndexDispatch(stagingIndexRunner, prodIndexRunner);
+  const devRunner = createDevRunner(config.commands, { spawn: createNodeDevSpawn() });
   return {
     operations,
-    gate: createGuardGate(operations, loginRunner, deck, planRunner, indexRunner),
+    gate: createGuardGate(operations, loginRunner, deck, planRunner, indexRunner, devRunner),
     planSources,
     indexRunnerText,
   };
@@ -163,8 +174,9 @@ export function createGuardGate(
   deck: DecideAdapter,
   planRunner?: { runApproved(argv: readonly string[], signal: AbortSignal): Promise<PlanRunnerResult> },
   indexRunner?: { runApproved(argv: readonly string[], signal: AbortSignal): Promise<IndexRunnerResult> },
+  devRunner?: { runApproved(argv: readonly string[], signal: AbortSignal): Promise<DevRunnerResult> },
 ): ApprovalGate {
-  return createApprovalGate({
+  const gate = createApprovalGate({
     now: () => Date.now(),
     fileCard: (card: Card, signal: AbortSignal): Promise<CardRef> =>
       deck.fileCard(card, signal),
@@ -181,7 +193,20 @@ export function createGuardGate(
           ? (planRunner?.runApproved(argv, signal) ?? Promise.resolve(null))
           : matchIndexVector(argv)
             ? (indexRunner?.runApproved(argv, signal) ?? Promise.resolve(null))
-            : operations.runApproved(argv, signal) as Promise<ApprovedOutcome>,
+            : matchDevVector(argv)
+              ? (devRunner?.runApproved(argv, signal) ?? Promise.resolve(null))
+              : operations.runApproved(argv, signal) as Promise<ApprovedOutcome>,
+  });
+  return Object.freeze({
+    request(input, options) {
+      // A dev runner can never be reached via the ordinary JSON-only card path.
+      if (matchDevVector(input?.argv) && input.verbatimScriptIndex !== DEV_SCRIPT_INDEX) {
+        throw new ApprovalError("bad-script", "dev01 requires a verbatim script card");
+      }
+      return gate.request(input, options);
+    },
+    cancel: gate.cancel,
+    current: gate.current,
   });
 }
 
@@ -203,6 +228,7 @@ export function registerProdKubeGuard(
     ttlMs: deps.ttlMs,
   });
   const loginWorkflow = createLoginWorkflow(deps.gate, deps.ttlMs);
+  const devWorkflow = createDevWorkflow(deps.gate, { isSignedIn: loginWorkflow.hasDevSignIn, ttlMs: deps.ttlMs });
   const planWorkflow = createPlanWorkflow(deps.gate, {
     sources: deps.planSources ?? loadPlanSources(),
     ttlMs: deps.ttlMs,
@@ -223,6 +249,7 @@ export function registerProdKubeGuard(
   let planRegistered = false;
   let indexRegistered = false;
   let prodIndexRegistered = false;
+  let devRegistered = false;
 
   const productionCardPending = (): boolean => {
     try {
@@ -234,6 +261,12 @@ export function registerProdKubeGuard(
   };
 
   pi.on("tool_call", (event, ctx) => {
+    if (event.toolName === DEV_EXEC_TOOL_NAME) {
+      if (!isOwnerTui(ctx) || ctx.hasUI !== true || event.parentToolCallId !== undefined) {
+        return { block: true, reason: DEV_OWNER_MESSAGE };
+      }
+      return;
+    }
     if (event.toolName === DUPLO_LOGIN_TOOL_NAME) {
       if (!isOwnerTui(ctx) || ctx.hasUI !== true || event.parentToolCallId !== undefined) {
         return { block: true, reason: LOGIN_OWNER_MESSAGE };
@@ -326,8 +359,8 @@ export function registerProdKubeGuard(
     const setActive = pi.setActiveTools?.bind(pi);
     if (getActive && setActive) {
       const active = getActive();
-      if (active.includes(PROD_TOOL_NAME) || active.includes(DUPLO_LOGIN_TOOL_NAME) || active.includes(PLAN_TOOL_NAME) || active.includes(INDEX_BUILD_TOOL_NAME) || active.includes(PROD_INDEX_BUILD_TOOL_NAME)) {
-        setActive(active.filter((name) => name !== PROD_TOOL_NAME && name !== DUPLO_LOGIN_TOOL_NAME && name !== PLAN_TOOL_NAME && name !== INDEX_BUILD_TOOL_NAME && name !== PROD_INDEX_BUILD_TOOL_NAME));
+      if (active.includes(PROD_TOOL_NAME) || active.includes(DUPLO_LOGIN_TOOL_NAME) || active.includes(PLAN_TOOL_NAME) || active.includes(INDEX_BUILD_TOOL_NAME) || active.includes(PROD_INDEX_BUILD_TOOL_NAME) || active.includes(DEV_EXEC_TOOL_NAME)) {
+        setActive(active.filter((name) => name !== PROD_TOOL_NAME && name !== DUPLO_LOGIN_TOOL_NAME && name !== PLAN_TOOL_NAME && name !== INDEX_BUILD_TOOL_NAME && name !== PROD_INDEX_BUILD_TOOL_NAME && name !== DEV_EXEC_TOOL_NAME));
       }
     }
   });
@@ -350,10 +383,14 @@ export function registerProdKubeGuard(
         prodIndexRegistered = true;
         pi.registerTool(indexTool(prodIndexWorkflow, INDEX_TARGETS.prod01));
       }
+      if (!devRegistered) {
+        devRegistered = true;
+        pi.registerTool(devTool(devWorkflow));
+      }
     } else {
       const active = pi.getActiveTools?.();
-      if (active?.includes(DUPLO_LOGIN_TOOL_NAME) || active?.includes(PLAN_TOOL_NAME) || active?.includes(INDEX_BUILD_TOOL_NAME) || active?.includes(PROD_INDEX_BUILD_TOOL_NAME)) {
-        pi.setActiveTools?.(active.filter((name) => name !== DUPLO_LOGIN_TOOL_NAME && name !== PLAN_TOOL_NAME && name !== INDEX_BUILD_TOOL_NAME && name !== PROD_INDEX_BUILD_TOOL_NAME));
+      if (active?.includes(DUPLO_LOGIN_TOOL_NAME) || active?.includes(PLAN_TOOL_NAME) || active?.includes(INDEX_BUILD_TOOL_NAME) || active?.includes(PROD_INDEX_BUILD_TOOL_NAME) || active?.includes(DEV_EXEC_TOOL_NAME)) {
+        pi.setActiveTools?.(active.filter((name) => name !== DUPLO_LOGIN_TOOL_NAME && name !== PLAN_TOOL_NAME && name !== INDEX_BUILD_TOOL_NAME && name !== PROD_INDEX_BUILD_TOOL_NAME && name !== DEV_EXEC_TOOL_NAME));
       }
     }
   });
@@ -364,6 +401,8 @@ export function registerProdKubeGuard(
     planWorkflow.cancel("cancelled");
     indexWorkflow.cancel("cancelled");
     prodIndexWorkflow.cancel("cancelled");
+    devWorkflow.cancel("cancelled");
+    loginWorkflow.forgetDevSignIn();
     prodIndexWorkflow.forgetIdentity();
   });
   pi.on("session_before_switch", () => {
@@ -372,6 +411,8 @@ export function registerProdKubeGuard(
     planWorkflow.cancel("switched");
     indexWorkflow.cancel("switched");
     prodIndexWorkflow.cancel("switched");
+    devWorkflow.cancel("switched");
+    loginWorkflow.forgetDevSignIn();
     prodIndexWorkflow.forgetIdentity();
   });
   pi.on("session_before_fork", () => {
@@ -380,25 +421,27 @@ export function registerProdKubeGuard(
     planWorkflow.cancel("switched");
     indexWorkflow.cancel("switched");
     prodIndexWorkflow.cancel("switched");
+    devWorkflow.cancel("switched");
+    loginWorkflow.forgetDevSignIn();
     prodIndexWorkflow.forgetIdentity();
   });
 
-  return { workflow, loginWorkflow, planWorkflow, indexWorkflow, prodIndexWorkflow };
+  return { workflow, loginWorkflow, planWorkflow, indexWorkflow, prodIndexWorkflow, devWorkflow };
 }
 
 function loginTool(loginWorkflow: ReturnType<typeof createLoginWorkflow>): ToolDefinition {
   return {
     name: DUPLO_LOGIN_TOOL_NAME,
     label: "Duplo browser sign-in",
-    description: "Start a standalone Duplo browser sign-in for exactly prod01 or staging01, after a separate target-specific Decisions approval. No cluster or database read. Owner interactive TUI only.",
-    promptSnippet: "Request approved standalone Duplo sign-in for prod01 or staging01",
+    description: "Start a standalone Duplo browser sign-in for exactly prod01, staging01 or dev01, after a separate target-specific Decisions approval. No cluster or database read. Owner interactive TUI only.",
+    promptSnippet: "Request approved standalone Duplo sign-in for prod01, staging01 or dev01",
     promptGuidelines: [
-      "Use duplo_login only for a requested prod01 or staging01 sign-in; it files its own exact-target approval card.",
+      "Use duplo_login for a requested prod01, staging01 or dev01 sign-in; it files its own exact-target approval card. dev01_exec requires a successful dev01 sign-in in this session.",
       "If duplo_login is denied, cancelled, times out or fails, stop and do not retry through bash, a child or another tool.",
     ],
     parameters: {
       type: "object", additionalProperties: false, required: ["target"],
-      properties: { target: { type: "string", enum: ["prod01", "staging01"] } },
+      properties: { target: { type: "string", enum: ["prod01", "staging01", "dev01"] } },
     },
     exposure: "model-only",
     executionMode: "sequential",
@@ -408,7 +451,7 @@ function loginTool(loginWorkflow: ReturnType<typeof createLoginWorkflow>): ToolD
       }
       if (!params || typeof params !== "object" || Array.isArray(params) ||
           Object.keys(params).length !== 1 || !Object.hasOwn(params, "target") || !isDuploTarget(params.target)) {
-        return blockedToolResult("Refused: target must be exactly prod01 or staging01, with no other arguments. Nothing ran.", "bad-target");
+        return blockedToolResult("Refused: target must be exactly prod01, staging01 or dev01, with no other arguments. Nothing ran.", "bad-target");
       }
       const result = await loginWorkflow.run(params.target, signal);
       if (result.kind === "blocked") return blockedToolResult(result.message, result.reason);
@@ -416,6 +459,35 @@ function loginTool(loginWorkflow: ReturnType<typeof createLoginWorkflow>): ToolD
         content: [{ type: "text", text: result.message }],
         details: { kind: result.kind, target: result.target, cardId: result.cardId },
       };
+    },
+  };
+}
+
+function devTool(workflow: ReturnType<typeof createDevWorkflow>): ToolDefinition {
+  return {
+    name: DEV_EXEC_TOOL_NAME,
+    label: "Approved dev01 Python exec",
+    description: `Run an exact agent-proposed Python script on dev01 only, after a successful dev01 duplo_login in this session and a Decisions card showing the full script and SHA-256. Writes are allowed. The card must be approved and retired before any discovery or exec. Only fully captured successful output returns, fenced as untrusted; recognizable credential patterns, stderr and failures are suppressed. Script limit: ${MAX_REVIEW_SCRIPT_BYTES} UTF-8 bytes. Owner interactive TUI only.`,
+    promptSnippet: "Request approval to run an exact Python script on dev01",
+    promptGuidelines: [
+      "Use dev01_exec only for requested dev01 work; provide the complete Python script and let the owner review its full Decisions card. It can write and runs with the pod's permissions.",
+      "If dev01_exec is denied, cancelled, times out or fails, stop and do not retry through bash, a child or another tool; do not print credentials.",
+    ],
+    parameters: {
+      type: "object", additionalProperties: false, required: ["script"],
+      properties: { script: { type: "string", description: "Exact Python source for the owner's review; no target or other arguments." } },
+    },
+    exposure: "model-only",
+    executionMode: "sequential",
+    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      if (!isOwnerTui(ctx) || ctx.hasUI !== true) return blockedToolResult(DEV_OWNER_MESSAGE, "owner-only");
+      if (!params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).length !== 1 ||
+          !Object.hasOwn(params, "script") || !isReviewScript(params.script)) {
+        return blockedToolResult("Refused: provide exactly one non-empty, display-safe Python script within the size limit. Nothing ran.", "bad-input");
+      }
+      const result = await workflow.run(params.script, signal);
+      if (result.kind === "blocked") return blockedToolResult(result.message, result.reason);
+      return { content: [{ type: "text", text: result.content }], details: { kind: "dev01-exec", cardId: result.cardId } };
     },
   };
 }

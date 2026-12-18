@@ -2,16 +2,18 @@
 
 D-1712 owner-side production read path plus a separate standalone Duplo sign-in tool,
 the approval-gated ECFX-20203 dashboard plan check, and the two approval-gated V1100
-index builders.
+index builders, and the approval-gated dev01 Python exec.
 `prod_kube_read({ resource })` accepts exactly `pods` or `deployments` and keeps the
-existing read workflow. `duplo_login({ target })` accepts exactly `prod01` or `staging01`.
+existing read workflow. `duplo_login({ target })` accepts exactly `prod01`, `staging01`
+or `dev01`.
 `ecfx_plan_check({ target, largeFirm, smallFirm })` captures the reviewed ECFX-20203
 EXPLAIN plans on exactly `prod01` or `staging01`. `staging_index_build({ action })` and
 `prod_index_build({ action })` accept exactly `inspect`, `build` or `rollback` for their
-fixed target.
-The read is owner-TUI-only; sign-in, the plan check and both index builders additionally
-require `hasUI` and reject nested calls. Other modes, subagents and codemode cannot
-invoke them.
+fixed target. `dev01_exec({ script })` takes the exact Python source to be reviewed and
+runs only on dev01; writes are allowed.
+The read is owner-TUI-only; sign-in, the plan check, both index builders and dev exec
+additionally require `hasUI` and reject nested calls. Other modes, subagents and codemode
+cannot invoke them.
 
 ## Production read flow, unchanged
 
@@ -39,6 +41,7 @@ on that card within the four-minute lease runs one of these immutable commands:
 ```text
 /opt/homebrew/bin/duploctl jit k8s --host https://duplo.cloud-prod.ecfxglobal.net/ --tenant prod01 --interactive
 /opt/homebrew/bin/duploctl jit k8s --host https://duplo.cloud.ecfxglobal.net/ --tenant staging01 --interactive
+/opt/homebrew/bin/duploctl jit k8s --host https://duplo.cloud.ecfxglobal.net/ --tenant dev01 --interactive
 ```
 
 The host/tenant mapping comes from the team duploctl skill, not kubeconfig, model input,
@@ -53,10 +56,53 @@ The existing Decisions gate records an option, not the identity of the person an
 An interrupted card filing can leave an unknown card; check the deck if filing fails or is
 cancelled. A browser already opened may remain open after cancellation.
 
-This feature is on the `pi-duplo-login` branch, not live, and has only been tested offline.
+The dev01 addition is on branch `pi-dev01-exec`, not live, and has only been tested offline.
 The existing `prod_kube_read` login still uses the preflight helper, whose kubeconfig exec
 validation checks argument shape rather than pinning host and tenant; this new tool does not
 change or validate that older path.
+
+## dev01 Python exec (branch `pi-dev01-exec`, offline-tested only)
+
+`dev01_exec` is an owner-interactive-TUI, `model-only` tool. The agent supplies only
+`{ script: string }`; it cannot choose the context, namespace, pod, executable or env.
+The exact nonempty UTF-8 Python source is limited to 24 KiB and rejected if it contains
+NUL, carriage returns, display/transport control characters or invalid surrogate pairs.
+Line feeds and tabs are allowed. **Dev01 writes are allowed**: no read-only transaction,
+rollback or SQL restrictions are imposed.
+
+1. First use the separately approved `duplo_login({ target: "dev01" })` in this session.
+   A successful exit records only an in-memory sign-in flag, not credential validity.
+   Without it, dev exec refuses before filing a card; session shutdown, switch or fork
+   clears it. Signing in to prod01 or staging01 does not satisfy this requirement.
+2. Each request files one four-minute Decisions card naming the fixed context `dev01`,
+   namespace `duploservices-dev01`, the `ecfx-admin` pod-prefix rule, SHA-256 and the
+   **entire source verbatim** in a Markdown fence. The source is agent-proposed; review
+   all of it and any intended writes. Do not put credentials in the script: the card
+   and session may retain its contents. The deck records an option, not the answerer's
+   identity. Only the exact option-1 answer on that card within the lease proceeds.
+   The card must retire successfully before any discovery or exec. If filing fails or
+   is cancelled, a card whose id was not returned could remain open; check the deck.
+3. Trusted code discovers running pods, selects the first sorted, fully ready `ecfx-admin`
+   pod, rechecks the approved source and digest, and sends that source unchanged on stdin:
+
+   ```text
+   kubectl --context dev01 -n duploservices-dev01 exec -i <pod> -- env PYTHONPATH=/app python -
+   ```
+
+   There is no preflight, automatic login or shell/child fallback. Discovery has a 20 s
+   deadline and an 8 MiB capture cap; exec has a 600 s deadline and a shared 64 KiB
+   stdout/stderr cap. Transport is `shell:false`, uses the fixed allowlisted environment,
+   and kills the local process group on timeout, cancellation or overflow. Cancellation
+   after launch cannot guarantee that remote work has stopped or undo writes already made.
+4. Only a fully captured exit-0 run returns stdout, fenced and labelled untrusted dev01
+   output. Stderr, raw errors, partial output and recognizable credential forms are
+   suppressed. Credential detection is heuristic, **not a guarantee**: scripts must not
+   print secrets. Denial, expiry, cancellation, no ready pod or failure stops the request;
+   do not retry through bash or a child. The lexical shell guard remains unchanged and
+   still blocks the dev01 exec shape from a model shell.
+
+The tool has only fake-backed offline coverage; no real dev01 sign-in, kubectl, pod or
+DB has been exercised. It is not landed or live.
 
 ## ECFX-20203 dashboard plan check (landed-pending-live-verification)
 
@@ -216,7 +262,10 @@ suppression and firm-id validation with fake transports, plus offline python run
 generated script against a fake psycopg2 (no DB). `index-build.test.ts` covers both
 index targets' vectors, budgets, identity and replica-lag guards, inspect-first gating,
 the prod login preflight, the corrected rollback definitions, the shared gate dispatch
-and offline python runs against the fake psycopg2. No test invokes a real Duplo login,
+and offline python runs against the fake psycopg2. `dev-exec.test.ts` uses fake cards,
+processes and streams to cover exact source/digest review, the fixed target and transport,
+sign-in/session isolation, cancellation, caps, suppression and guard refusal. No test
+invokes a real Duplo login,
 cluster, database, credential, kubeconfig, cache, `decide`, `kubectl`, or preflight helper.
 
 ## Assumptions for review
@@ -228,4 +277,4 @@ cluster, database, credential, kubeconfig, cache, `decide`, `kubectl`, or prefli
 - The owner session is the interactive TUI; pi-sub children run with `--mode json` and load
   `child-guard.ts` explicitly.
 - The existing production-read auth happens inside the fixed helper's browser sign-in;
-  the standalone tool instead runs the two explicitly pinned Duplo vectors above.
+  the standalone tool instead runs one of the three explicitly pinned Duplo vectors above.

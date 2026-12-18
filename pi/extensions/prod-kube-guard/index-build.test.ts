@@ -10,6 +10,7 @@ import childGuard, { CHILD_BLOCK_MESSAGE } from "./child-guard.ts";
 import {
   buildIndexScript,
   canonicalIndexIdentity,
+  createIndexChildExec,
   createIndexRunner,
   createIndexWorkflow,
   fenceIndexOutput,
@@ -167,6 +168,26 @@ async function waitFor(predicate: () => boolean) {
   }
   assert.fail("timed out waiting for fake");
 }
+
+test("shared exec treats stderr overflow or stream failure as incomplete capture", async () => {
+  for (const mode of ["overflow", "broken"] as const) {
+    let kills = 0;
+    const stderr = (async function* () {
+      yield new TextEncoder().encode(mode === "overflow" ? "abcdefghij" : "x");
+      if (mode === "broken") throw new Error("private stderr error");
+    })();
+    const spawn: PlanSpawn = () => ({
+      stdout: streamOf("DONE\n"), stderr,
+      exited: Promise.resolve({ code: 0, signal: null }),
+      write() {}, end() {}, kill() { kills++; },
+    });
+    const exec = createIndexChildExec(CONFIG, { spawn, setTimer: () => () => {} });
+    const result = await exec({ argv: ["/fake/kubectl"], deadlineMs: 1000, capBytes: 12 });
+    assert.equal(result.truncated, true);
+    assert.equal(result.stdout, "");
+    assert.equal(kills, 1);
+  }
+});
 
 // ---------------------------------------------------------------------------
 // Pinned runner and script generation

@@ -12,6 +12,7 @@
 // tool `model-only` so codemode cannot call it.
 
 import { DUPLO_LOGIN_TOOL_NAME } from "./duplo-login.ts";
+import { DEV_EXEC_TOOL_NAME } from "./dev-exec.ts";
 import { blockReason } from "./guard.ts";
 import type { ExtensionApi } from "./host.ts";
 import { INDEX_BUILD_TOOL_NAME, PROD_INDEX_BUILD_TOOL_NAME } from "./index-build.ts";
@@ -23,7 +24,7 @@ export const CHILD_BLOCK_MESSAGE =
 
 export default function prodKubeChildGuard(pi: ExtensionApi): void {
   pi.on("tool_call", (event) => {
-    if (event.toolName === PROD_TOOL_NAME || event.toolName === DUPLO_LOGIN_TOOL_NAME || event.toolName === PLAN_TOOL_NAME || event.toolName === INDEX_BUILD_TOOL_NAME || event.toolName === PROD_INDEX_BUILD_TOOL_NAME) {
+    if (event.toolName === PROD_TOOL_NAME || event.toolName === DUPLO_LOGIN_TOOL_NAME || event.toolName === PLAN_TOOL_NAME || event.toolName === INDEX_BUILD_TOOL_NAME || event.toolName === PROD_INDEX_BUILD_TOOL_NAME || event.toolName === DEV_EXEC_TOOL_NAME) {
       return { block: true, reason: CHILD_BLOCK_MESSAGE };
     }
     const reason = blockReason(

@@ -6,7 +6,7 @@ import type { ApprovalGate, CancelReason } from "./approval.ts";
 import { APPROVAL_TTL_MS } from "./workflow.ts";
 
 export const DUPLO_LOGIN_TOOL_NAME = "duplo_login";
-export type DuploTarget = "prod01" | "staging01";
+export type DuploTarget = "prod01" | "staging01" | "dev01";
 export const DUPLO_LOGIN_DEADLINE_MS = 180_000;
 
 // Verified against the team duploctl skill. Neither model input nor local configuration
@@ -21,10 +21,14 @@ export const LOGIN_VECTORS: Readonly<Record<DuploTarget, readonly string[]>> = O
     BINARY, "jit", "k8s", "--host", "https://duplo.cloud.ecfxglobal.net/",
     "--tenant", "staging01", "--interactive",
   ]),
+  dev01: Object.freeze([
+    BINARY, "jit", "k8s", "--host", "https://duplo.cloud.ecfxglobal.net/",
+    "--tenant", "dev01", "--interactive",
+  ]),
 });
 
 export function isDuploTarget(value: unknown): value is DuploTarget {
-  return value === "prod01" || value === "staging01";
+  return value === "prod01" || value === "staging01" || value === "dev01";
 }
 
 function sameArgv(left: readonly string[], right: readonly string[]): boolean {
@@ -36,7 +40,7 @@ function sameArgv(left: readonly string[], right: readonly string[]): boolean {
 }
 
 export function matchLoginVector(argv: readonly string[]): DuploTarget | null {
-  for (const target of ["prod01", "staging01"] as const) {
+  for (const target of ["prod01", "staging01", "dev01"] as const) {
     if (sameArgv(argv, LOGIN_VECTORS[target])) return target;
   }
   return null;
@@ -157,14 +161,18 @@ export type DuploLoginResult =
 
 export function createLoginWorkflow(gate: ApprovalGate, ttlMs = APPROVAL_TTL_MS) {
   let active: AbortController | null = null;
+  let devSignedIn = false;
+  let generation = 0;
   function cancel(reason: CancelReason = "cancelled") {
     if (!active) return;
     active.abort(reason);
   }
   async function run(target: DuploTarget, signal?: AbortSignal): Promise<DuploLoginResult> {
     const blocked = (reason: string, message: string): DuploLoginResult => ({ kind: "blocked", reason, message });
-    if (!isDuploTarget(target)) return blocked("bad-target", "Refused: target must be exactly prod01 or staging01. Nothing ran.");
+    if (!isDuploTarget(target)) return blocked("bad-target", "Refused: target must be exactly prod01, staging01 or dev01. Nothing ran.");
     if (active) return blocked("busy", "Blocked: a Duplo sign-in is already in progress. Nothing else ran.");
+    if (target === "dev01") devSignedIn = false;
+    const currentGeneration = generation;
     const controller = new AbortController();
     active = controller;
     const onAbort = () => cancel();
@@ -193,6 +201,7 @@ export function createLoginWorkflow(gate: ApprovalGate, ttlMs = APPROVAL_TTL_MS)
         const reason = result.status === "timeout" || result.status === "cancelled" ? result.status : "failed";
         return blocked(reason, "Stopped: Duplo sign-in failed, timed out or was cancelled. Output was suppressed; no fallback was attempted.");
       }
+      if (target === "dev01" && generation === currentGeneration) devSignedIn = true;
       return {
         kind: "completed", target, cardId: approval.cardId,
         message: `${target} Duplo sign-in command exited successfully. Cached authentication may have skipped the browser; credential validity was not inspected.`,
@@ -204,5 +213,9 @@ export function createLoginWorkflow(gate: ApprovalGate, ttlMs = APPROVAL_TTL_MS)
       if (active === controller) active = null;
     }
   }
-  return Object.freeze({ run, cancel, current: () => active !== null });
+  return Object.freeze({
+    run, cancel, current: () => active !== null,
+    hasDevSignIn: () => devSignedIn,
+    forgetDevSignIn: () => { generation += 1; devSignedIn = false; },
+  });
 }

@@ -76,6 +76,8 @@ export type RequestInput = {
   readonly ttlMs: number;
   readonly note?: string;
   readonly question?: string;
+  /** Show the UTF-8 script encoded in this argv element verbatim, and retire before launch. */
+  readonly verbatimScriptIndex?: number;
 };
 
 export type RequestOptions = {
@@ -89,6 +91,7 @@ export type FrozenRequest = {
   readonly ttlMs: number;
   readonly stagedAt: number;
   readonly expiresAt: number;
+  readonly retireBeforeRun: boolean;
 };
 
 export type RefusalReason =
@@ -147,6 +150,7 @@ export type ApprovalErrorCode =
   | "bad-ttl"
   | "bad-note"
   | "bad-question"
+  | "bad-script"
   | "bad-clock"
   | "aborted";
 
@@ -240,10 +244,10 @@ export function freezeRequest(
     throw new ApprovalError("unsupported-input", "request requires { argv, ttlMs }");
   }
   for (const key of Object.keys(input)) {
-    if (key !== "argv" && key !== "ttlMs" && key !== "note" && key !== "question") {
+    if (key !== "argv" && key !== "ttlMs" && key !== "note" && key !== "question" && key !== "verbatimScriptIndex") {
       throw new ApprovalError(
         "unsupported-input",
-        `${key} is not accepted; pass argv, ttlMs and optional note and question only`,
+        `${key} is not accepted; pass argv, ttlMs and supported card options only`,
       );
     }
   }
@@ -268,9 +272,17 @@ export function freezeRequest(
   if (question !== undefined && (typeof question !== "string" || question.length === 0 || question.length > 200 || !/^[\x20-\x7e]*$/.test(question))) {
     throw new ApprovalError("bad-question", "question must be printable ASCII and 1 to 200 characters");
   }
+  const index = input.verbatimScriptIndex;
+  let script: string | undefined;
+  if (index !== undefined) {
+    if (!Number.isInteger(index) || index < 0 || index >= argv.length) {
+      throw new ApprovalError("bad-script", "invalid script element index");
+    }
+    script = decodeReviewScript(argv[index]);
+  }
   const expiresAt = stagedAt + ttlMs;
-  const card = buildCard(requestId, expiresAt, argv, note, question);
-  return Object.freeze({ requestId, argv, card, ttlMs, stagedAt, expiresAt });
+  const card = buildCard(requestId, expiresAt, argv, note, question, index, script);
+  return Object.freeze({ requestId, argv, card, ttlMs, stagedAt, expiresAt, retireBeforeRun: script !== undefined });
 }
 
 async function execute(
@@ -355,17 +367,30 @@ async function execute(
         if (isCardId(lateId)) usedCardIds.add(lateId);
         void retireOnce(lateId, cancelReason);
       },
-      () => {},
+      (error) => {
+        const lateId = cardIdFromError(error);
+        if (!lateId || !cancelReason) return;
+        usedCardIds.add(lateId);
+        void retireOnce(lateId, cancelReason);
+      },
     );
 
     let ref: CardRef;
     try {
       ref = await raceAbort(filePromise, controller.signal);
-    } catch {
+    } catch (error) {
+      // decide add may fail after printing its id, including after an abort.
+      // A known id must be retired; an unknown one is disclosed by the caller.
+      const failedId = cardIdFromError(error);
+      if (failedId) {
+        cardId = failedId;
+        usedCardIds.add(failedId);
+        await retireOnce(failedId, cancelReason ?? "card-failed");
+      }
       if (cancelReason) return cancelled(cancelReason);
       return {
         kind: "error",
-        cardId: null,
+        cardId,
         reason: "card-failed",
         launched: false,
         retire: retireStatus,
@@ -523,6 +548,19 @@ async function execute(
       };
     }
 
+    // Verbatim-script cards must be known retired before any remote action. The
+    // lease and cancellation are checked again after the bounded retirement.
+    if (req.retireBeforeRun) {
+      await retireOnce(cardId, "approved");
+      if (retireStatus === "retire-failed") {
+        return { kind: "error", cardId, reason: "run-failed", launched: false, retire: retireStatus };
+      }
+      if (cancelReason || controller.signal.aborted) return cancelled(cancelReason ?? "cancelled");
+      if (expired()) {
+        return { kind: "refused", cardId, reason: "expired", launched: false, retire: retireStatus };
+      }
+    }
+
     // Consume before the runner so a duplicate request cannot reach it.
     entry.launched = true;
     launched = true;
@@ -569,16 +607,24 @@ async function execute(
   }
 }
 
-function buildCard(requestId: number, expiresAt: number, argv: readonly string[], note?: string, question?: string): Card {
+function buildCard(
+  requestId: number, expiresAt: number, argv: readonly string[], note?: string, question?: string,
+  scriptIndex?: number, script?: string,
+): Card {
   const options = Object.freeze([
     APPROVE_OPTION_TEXT,
     DECLINE_OPTION_TEXT,
   ]) as readonly [string, string];
+  const shownArgv = scriptIndex === undefined ? argv : argv.map((arg, i) =>
+    i === scriptIndex ? "script-base64=<omitted; exact source below>" : arg);
   const context = [
     `Request ${requestId}; lease ends at ${expiresAt} (epoch ms).`,
-    "Frozen argv (JSON array; the decoded array elements are exactly what the runner receives):",
-    JSON.stringify(argv),
+    script === undefined
+      ? "Frozen argv (JSON array; the decoded array elements are exactly what the runner receives):"
+      : "Frozen argv (JSON array; encoded script omitted, exact source below):",
+    JSON.stringify(shownArgv),
     ...(note === undefined ? [] : [note]),
+    ...(script === undefined ? [] : scriptCardBlock(script)),
     "The deck records the selected option, not an author.",
     "This is not authentication and not a sandbox.",
     "The gate does not enforce no-shell/no-stdin; those are runner obligations.",
@@ -589,6 +635,49 @@ function buildCard(requestId: number, expiresAt: number, argv: readonly string[]
     context,
     source: CARD_SOURCE,
   });
+}
+
+/** Fits the deck's 64 KiB context even with adversarial Markdown fence runs. */
+export const MAX_REVIEW_SCRIPT_BYTES = 24 * 1024;
+export const SCRIPT_ARG_PREFIX = "script-base64=";
+
+/** Only display-safe UTF-8 is accepted; no newline normalization or lossy encoding. */
+export function isReviewScript(value: unknown): value is string {
+  if (typeof value !== "string" || value.trim().length === 0) return false;
+  const bytes = Buffer.from(value, "utf8");
+  return bytes.length <= MAX_REVIEW_SCRIPT_BYTES && bytes.toString("utf8") === value &&
+    !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value.replace(/[\t\n]/g, ""));
+}
+
+export function decodeReviewScript(arg: string): string {
+  if (typeof arg !== "string" || !arg.startsWith(SCRIPT_ARG_PREFIX)) throw new ApprovalError("bad-script");
+  const encoded = arg.slice(SCRIPT_ARG_PREFIX.length);
+  if (encoded.length === 0 || encoded.length > Math.ceil(MAX_REVIEW_SCRIPT_BYTES / 3) * 4 ||
+      !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) {
+    throw new ApprovalError("bad-script");
+  }
+  const bytes = Buffer.from(encoded, "base64");
+  const text = bytes.toString("utf8");
+  if (bytes.toString("base64") !== encoded || !isReviewScript(text) || !bytes.equals(Buffer.from(text, "utf8"))) {
+    throw new ApprovalError("bad-script");
+  }
+  return text;
+}
+
+function scriptCardBlock(script: string): string[] {
+  const longest = (char: string) => {
+    let run = 0, max = 0;
+    for (const c of script) { run = c === char ? run + 1 : 0; max = Math.max(max, run); }
+    return max;
+  };
+  const backticks = longest("`");
+  const tildes = longest("~");
+  const char = backticks <= tildes ? "`" : "~";
+  const fence = char.repeat(Math.max(3, Math.min(backticks, tildes) + 1));
+  return [
+    `Full Python source, exactly ${Buffer.byteLength(script, "utf8")} UTF-8 bytes; final LF ${script.endsWith("\n") ? "present" : "absent"}. The separator before the closing fence is not source:`,
+    `${fence}python\n${script}\n${fence}`,
+  ];
 }
 
 function freezeArgv(input: unknown): readonly string[] {
@@ -635,6 +724,12 @@ function isWaitResult(value: unknown): value is WaitResult {
       (typeof result.code === "number" && Number.isInteger(result.code))) &&
     typeof result.stdout === "string"
   );
+}
+
+function cardIdFromError(error: unknown): string | null {
+  if (error === null || typeof error !== "object") return null;
+  const id = (error as { readonly cardId?: unknown }).cardId;
+  return typeof id === "string" && isCardId(id) ? id : null;
 }
 
 function idOf(ref: unknown): string {

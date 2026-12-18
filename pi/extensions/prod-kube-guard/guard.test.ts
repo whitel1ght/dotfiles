@@ -174,6 +174,7 @@ test("kubeconfig and credential overrides are refused", () => {
 });
 
 test("exec is refused even on the permitted development context", () => {
+  assertBlocked("kubectl --context dev01 -n duploservices-dev01 exec -i ecfx-admin-0 -- env PYTHONPATH=/app python - < ./script.py", "kubectl-exec");
   assertBlocked("kubectl --context dev01 exec -it pod -- sh", "kubectl-exec");
   assertBlocked("kubectl exec --context dev01 -it pod -- sh", "kubectl-exec");
   assertBlocked("kubectl --context dev01 -- exec -it pod -- sh", "kubectl-exec");

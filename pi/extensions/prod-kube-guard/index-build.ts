@@ -451,12 +451,12 @@ export function createIndexChildExec(
     }
 
     void Promise.all([exitedPromise, stdoutPromise, stderrPromise]).then(
-      ([exit, stdout]) => {
+      ([exit, stdout, stderr]) => {
         if (settled) return;
         finish({
           code: exit.code,
           stdout: stdout.text,
-          truncated: stdout.truncated,
+          truncated: stdout.truncated || stderr.truncated,
           timedOut: false,
           cancelled: false,
           spawnError: exit.signal === "spawn-error",
@@ -493,6 +493,7 @@ async function readCapped(stream: AsyncIterable<Uint8Array> | null, budget: Budg
     }
   } catch {
     truncated = true;
+    onLimit();
   }
   return { text: new TextDecoder().decode(concat(chunks)), truncated };
 }

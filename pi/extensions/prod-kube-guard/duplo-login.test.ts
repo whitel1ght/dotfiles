@@ -68,13 +68,14 @@ async function waitFor(predicate: () => boolean) {
   assert.fail("timed out waiting for fake");
 }
 
-test("only the immutable team-skill targets produce the two exact login vectors", () => {
+test("only the immutable team-skill targets produce the three exact login vectors", () => {
   assert.deepEqual(LOGIN_VECTORS, {
     prod01: ["/opt/homebrew/bin/duploctl", "jit", "k8s", "--host", "https://duplo.cloud-prod.ecfxglobal.net/", "--tenant", "prod01", "--interactive"],
     staging01: ["/opt/homebrew/bin/duploctl", "jit", "k8s", "--host", "https://duplo.cloud.ecfxglobal.net/", "--tenant", "staging01", "--interactive"],
+    dev01: ["/opt/homebrew/bin/duploctl", "jit", "k8s", "--host", "https://duplo.cloud.ecfxglobal.net/", "--tenant", "dev01", "--interactive"],
   });
   assert.ok(Object.isFrozen(LOGIN_VECTORS));
-  for (const target of ["prod01", "staging01"] as const) {
+  for (const target of ["prod01", "staging01", "dev01"] as const) {
     assert.ok(Object.isFrozen(LOGIN_VECTORS[target]));
     assert.equal(matchLoginVector([...LOGIN_VECTORS[target]]), target);
     assert.throws(() => { (LOGIN_VECTORS[target] as string[])[4] = "https://attacker.invalid/"; });
@@ -86,6 +87,7 @@ test("only the immutable team-skill targets produce the two exact login vectors"
     [...LOGIN_VECTORS.prod01, "--tenant-id", "other"],
     LOGIN_VECTORS.prod01.map((v) => v === "prod01" ? "staging01" : v),
     LOGIN_VECTORS.staging01.map((v) => v.includes("duplo.cloud.") ? "https://attacker.invalid/" : v),
+    LOGIN_VECTORS.dev01.map((v) => v === "dev01" ? "prod01" : v),
     ["duploctl", ...LOGIN_VECTORS.prod01.slice(1)],
     ["/trusted/prod-kube-preflight", "login", "prod01"],
   ]) assert.equal(matchLoginVector(bad), null);
@@ -105,7 +107,7 @@ test("the target-specific card question is frozen and invalid questions fail clo
 
 test("each approved target gets its own exact card and no preflight, cluster or DB process", async () => {
   const h = gated();
-  for (const target of ["prod01", "staging01"] as const) {
+  for (const target of ["prod01", "staging01", "dev01"] as const) {
     const result = await h.workflow.run(target);
     assert.equal(result.kind, "completed");
     assert.match(result.message, /credential validity was not inspected/);
@@ -117,9 +119,35 @@ test("each approved target gets its own exact card and no preflight, cluster or 
     assert.match(card.context, /not an author/);
     assert.deepEqual(h.specs.at(-1)?.argv, LOGIN_VECTORS[target]);
   }
-  assert.equal(h.cards.length, 2);
-  assert.equal(h.specs.length, 2);
-  assert.equal(h.retired.length, 2);
+  assert.equal(h.cards.length, 3);
+  assert.equal(h.specs.length, 3);
+  assert.equal(h.retired.length, 3);
+});
+
+test("only a completed, retired dev01 login records sign-in, and old session completions cannot restore it", async () => {
+  for (const options of [{ line: "answered: 2 — no\n" }, { code: 1 }, { retireThrows: true }]) {
+    const h = gated(options);
+    assert.equal((await h.workflow.run("dev01")).kind, "blocked");
+    assert.equal(h.workflow.hasDevSignIn(), false);
+  }
+  const h = gated();
+  assert.equal((await h.workflow.run("prod01")).kind, "completed");
+  assert.equal((await h.workflow.run("staging01")).kind, "completed");
+  assert.equal(h.workflow.hasDevSignIn(), false);
+  assert.equal((await h.workflow.run("dev01")).kind, "completed");
+  assert.equal(h.workflow.hasDevSignIn(), true);
+  h.workflow.forgetDevSignIn();
+  assert.equal(h.workflow.hasDevSignIn(), false);
+
+  let approve!: (result: { cardId: string; code: number; stdout: string }) => void;
+  let id = "";
+  const old = gated({ wait: (cardId) => { id = cardId; return new Promise((resolve) => { approve = resolve; }); } });
+  const pending = old.workflow.run("dev01");
+  await waitFor(() => !!id);
+  old.workflow.forgetDevSignIn();
+  approve({ cardId: id, code: 0, stdout: GOOD });
+  assert.equal((await pending).kind, "completed");
+  assert.equal(old.workflow.hasDevSignIn(), false);
 });
 
 test("subprocess is no-shell, no-stdin and discards both token-bearing streams; ambient overrides are absent", async () => {
@@ -160,7 +188,7 @@ test("wrong argv, missing/extra parameters and denials fail without spawning", a
   assert.equal(h.specs.length, 0);
   assert.equal(h.retired.length, 1);
   assert.equal(await h.runner.runApproved([...LOGIN_VECTORS.prod01, "--admin"], new AbortController().signal), null);
-  assert.equal((await h.workflow.run("dev01" as never)).kind, "blocked");
+  assert.equal((await h.workflow.run("other" as never)).kind, "blocked");
   assert.equal(h.cards.length, 1);
   assert.equal(h.specs.length, 0);
 });
@@ -369,10 +397,10 @@ test("owner interactive model-only tool enforces context and exact input at runt
     assert.equal(p.tools.filter((t) => t.name === DUPLO_LOGIN_TOOL_NAME).length, 1);
     assert.equal(tool.exposure, "model-only");
     assert.equal(tool.executionMode, "sequential");
-    assert.deepEqual((tool.parameters as any).properties.target.enum, ["prod01", "staging01"]);
+    assert.deepEqual((tool.parameters as any).properties.target.enum, ["prod01", "staging01", "dev01"]);
     assert.equal(tool.parameters.additionalProperties, false);
     const invoke = (params: any, ctx = { mode: "tui", hasUI: true }) => tool.execute("id", params, undefined, undefined, ctx);
-    for (const input of [{}, { target: "dev01" }, { target: "prod01", host: "https://attacker.invalid" }, { target: "prod01", tenant: "staging01" }, { target: null }]) {
+    for (const input of [{}, { target: "other" }, { target: "prod01", host: "https://attacker.invalid" }, { target: "prod01", tenant: "staging01" }, { target: null }]) {
       assert.equal((await invoke(input)).isError, true);
     }
     for (const ctx of [{ mode: "json", hasUI: true }, { mode: "rpc", hasUI: true }, { mode: "tui", hasUI: false }]) assert.equal((await invoke({ target: "prod01" }, ctx)).isError, true);
