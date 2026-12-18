@@ -15,6 +15,10 @@ Tools (main session only; none are registered when `PI_SUBAGENT` is set):
 
 `acp_delegate*` are removed from the main model's tools in `before_agent_start`.
 
+Independent agents launch in parallel: make one `subagent` call per child as sibling calls
+in the same message where the harness supports it. pi-sub has no concurrency cap or launch
+queue; each call returns its id immediately.
+
 The child runs `pi --mode json --no-session --no-extensions --no-skills --no-context-files
 --no-prompt-templates --tools <role tools> --append-system-prompt <role body>` under
 `run.mjs`, spawned detached in its own process group, so closing or crashing the window
@@ -23,9 +27,11 @@ tests off. `with: ["web"]` adds pi-web-access; `with: ["playwright"]` adds its s
 
 State lives in `~/.local/state/pi-sub/<id>/` (`PI_SUB_STATE_DIR`): `meta.json`,
 `events.jsonl`, `result.md`, `exit.json`, and `delivered` once the owner has been told.
-A watcher in the owning session sends one `[pi-sub]` message per exit with
-`triggerTurn`, so the session reacts without anyone typing; the `delivered` marker keeps
-it to one delivery across reopenings. A user input that reaches pi without a
+A watcher in the owning session sends one `[pi-sub]` message per sweep of exits with
+`triggerTurn` (several finishes are batched into one wake; a single finish is unchanged),
+carrying the last 30 lines/2,500 chars of `result.md` (with `… (truncated)` when cut) and
+the result/activity paths, so the session reacts without anyone typing; the `delivered`
+marker keeps it to one delivery across reopenings. A user input that reaches pi without a
 `streamingBehavior` (the CLI's initial prompt) waits for a streaming wake turn to end
 instead of making pi reject it. A child quiet for `idle_minutes` (10) flags the
 session; one past `max_minutes` (60) is stopped. Agents whose owner is gone appear as

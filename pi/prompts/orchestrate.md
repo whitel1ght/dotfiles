@@ -21,8 +21,9 @@ each piece, write the briefs, check what comes back, settle conflicts, talk to t
 Dispatch through `subagent` (registered by `pi/extensions/pi-sub`). One call per child —
 `subagent({ role, model, task, cwd, label })` — returns an id at once; parallel work is
 several calls in the same reply, each with its own `cwd`. When a child finishes, a
-`[pi-sub]` message wakes this session and names its result file: `read` that. So after
-dispatching, end the turn — never wait, sleep or poll. `subagent_result({ id })` shows a
+`[pi-sub]` message wakes this session with a tail of its result and the result file path:
+use the tail, and `read` the full result file only when the wake carries the `… (truncated)`
+marker. So after dispatching, end the turn — never wait, sleep or poll. `subagent_result({ id })` shows a
 result or the live activity tail; `ctrl+space` shows every child to the user. When
 independent pieces can run at the same time, launch them in parallel rather than serially.
 
@@ -38,9 +39,14 @@ decisions, not code.
 
 **Batch independent work:** when a turn needs several reads, lookups or shell checks
 that do not depend on each other, make them as multiple tool calls in the same assistant
-message (the harness runs sibling calls concurrently) or combine them into one shell
-call. Do not spend separate turns on independent checks. Keep dependent steps and edits
-to the same file sequential.
+message (Pi runs sibling calls concurrently) or combine them into one shell call. Do not
+spend separate turns on independent checks. Keep dependent steps and edits to the same
+file sequential; sibling calls run concurrently, so keep mutating calls sequential unless
+the harness queues them.
+
+**Unknown CLI syntax:** when a CLI tool or command's syntax is unknown, pair the call with a
+local probe (`--help`, its skill or its docs) in the same turn instead of guessing and
+retrying blindly.
 
 ## Picking the agent and model
 

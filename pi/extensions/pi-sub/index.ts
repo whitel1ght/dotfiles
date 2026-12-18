@@ -267,7 +267,8 @@ export default function piSub(pi: ExtensionAPI) {
     label: "Subagent",
     description:
       "Launch a subagent that runs a task in the background and wakes this session with the result when it finishes. " +
-      "Give it a complete, self-contained task; you will be told when it is done — do not poll it.",
+      "Launch independent subagents in parallel as sibling calls in the same message where the harness supports it; " +
+      "there is no concurrency cap. Give it a complete, self-contained task; you will be told when it is done — do not poll it.",
     promptSnippet: "subagent: launch a background subagent for a self-contained task",
     parameters: obj(
       {

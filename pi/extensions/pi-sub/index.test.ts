@@ -179,6 +179,15 @@ test("registers the five tools and the lifecycle handlers", (t) => {
   }
 });
 
+test("subagent description advertises parallel launches with no concurrency cap", (t) => {
+  clearSubagentEnv(t);
+  const { pi, tools } = stubPi();
+  piSub(pi);
+  assert.match(tools[0].description, /parallel/i);
+  assert.match(tools[0].description, /sibling calls in the same message/i);
+  assert.match(tools[0].description, /no concurrency cap/i);
+});
+
 test("rejects an unlisted model without spawning", async (t) => {
   const root = sandbox(t);
   const { pi, tools } = stubPi();

@@ -22,6 +22,17 @@ Global instructions applied across all projects. Keep this short — project-lev
 - A post in #flyway goes out without asking when it claims, moves or answers for a migration
   on my own ticket (`flyway-migration-preflight`). Never hand it to me or put it on a card.
 
+## Tool calls
+
+- **Batch independent tool calls.** Issue reads, searches, probes and other independent calls
+  as multiple tool calls in one turn/message where the harness supports it; run dependent
+  calls sequentially, and launch independent (especially read-only) workers in parallel.
+  Sibling calls may run concurrently: keep edits and other mutating calls sequential or use
+  the harness's queue for them.
+- **Unknown CLI syntax:** when a CLI tool or command's syntax is unknown, pair the call with a
+  local probe (`--help`, its skill or its docs) in the same turn instead of guessing and
+  retrying blindly.
+
 ## Questions
 
 - Anything you wait on me for (a decision, an approval, a clarification) goes to the decisions

@@ -36,8 +36,9 @@ The plan block is the user's document, not yours: they reviewed and tweaked it a
 - Before the first `kubectl --context prod01` call of a step, run `prod-kube-preflight`. Exit 3 means the Duplo sign-in expired and a card is filed: stop that step and report it blocked, don't call kubectl (it would hang on the login).
 - Every MR number in text you show the user is a markdown link with the repo in the link text, e.g. `[dashboard!2202](https://gitlab.com/ecfx/ecfx-dashboard/-/merge_requests/2202)`, never a bare `!2202`. Known paths: `ecfx/ecfx-backend`, `ecfx/ecfx-dashboard`, `ecfx/ecfx-admin`, `ecfx/ecfx-protobufs`, `ecfx/claude-components`.
 - Each Bash call is a new shell: re-set the variables a block uses in that same call, or use literal values. Nothing set in an earlier block is still there.
-- Batch independent work: when a turn needs several reads, status checks or shell commands that do not depend on each other, make them as multiple tool calls in the same assistant message (the harness runs sibling calls concurrently) or combine them into one Bash call. Do not spend separate turns on independent checks. Keep dependent steps and edits to the same file sequential.
-- On a wake (inbox message, agent completion, GitLab/Jira event), batch the catch-up reads: the run state, the diary plan block and the new result or inbox files go as multiple tool calls in one assistant message, then act. Do not spend one turn per file.
+- Batch independent work: when a turn needs several reads, status checks or shell commands that do not depend on each other, make them as multiple tool calls in the same assistant message (the harness runs sibling calls concurrently) or combine them into one Bash call. Do not spend separate turns on independent checks. Keep dependent steps and edits to the same file sequential; sibling calls run concurrently, so keep mutating calls sequential unless the harness queues them.
+- Unknown CLI syntax: when a CLI tool or command's syntax is unknown, pair the call with a local probe (`--help`, its skill or its docs) in the same turn instead of guessing and retrying blindly.
+- On a wake (inbox message, agent completion, GitLab/Jira event), use the filenames and content carried in the wake packet; open the full inbox or result file only when the packet shows its truncation marker (`[+N chars: <filename>]` for inbox, `… (truncated)` for a result). Then batch the catch-up reads: those full files plus the run state and plan block go as multiple tool calls in one assistant message, then act. Do not spend one turn per file.
 - Fold sparingly: every compress re-bills the prefix cache from the fold point on. Compress only consumed ranges, batch all ranges into one compress call, and never fold mid-step or to tidy up at the end of a turn; on a routine nudge leave the live range alone or fold only the consumed whole.
 - A GitLab API merge returns 405 on these repos: for a merge item, give the user the MR link to merge in the UI.
 - **Obligations.** Record an obligation with `~/.local/bin/obligation add --key K --action "<what is owed>" --owner <owner> --trigger <trigger>` (add `--check-by YYYY-MM-DD` for a `check:` trigger) whenever pausing, blocking or handing off work whose next event is outside today (a date, a Jira/GitLab event, or a condition to check by a date) or that is owned by a side session (`owner=external:<KEY>`). Include the matching owner, action and an observable trigger or check-by; never use it for plan carry already served by plan-open. Before ticking or delivering, check open obligations (`~/.local/bin/obligation check`): close one only with evidence (`~/.local/bin/obligation done ID --evidence "..."`) or the user's explicit dismissal (`~/.local/bin/obligation dismiss ID --reason "the user said: ..."`); `~/.local/bin/obligation checkin ID --note "..." [--next YYYY-MM-DD]` records that the trigger has not happened yet. Side-session items stay visible: surface them, never auto-dispatch or take them over.
@@ -161,7 +162,7 @@ LOGF=~/wiki/work/projects/$P/log/$Q.md
 
 ## 5. Review rounds (automatic, one decision per round)
 
-Trigger: a prompt line `[daily-event] review | ...` or `[daily-event] comment | ...` for an MR attached to a today item (the watcher only sends those; event line format: `[daily-event] <kind> | <repo>!<iid> | <TICKET> | <summary> | <url>`).
+Trigger: a prompt line `[daily-event] review | ...` or `[daily-event] comment | ...` for an MR attached to a today item (the watcher only sends those; event line format: `[daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>`, empty fields omitted, URL last).
 
 If the item's run-state `owner` is `external:<KEY>`, do not spawn a review-round agent for it: its branch is in a side session. Tell the user the review arrived (MR link per the rule) and that `/daily:pickup` in that session can address it, set `needs_you=yes`, and stop here.
 
@@ -172,7 +173,7 @@ If the summary starts with `[approved by you — reply only, never review]` (`ch
 
 Read the note before anything else. A note with no finding, no question and no action asked of us (a confirmation pass, `no blockers`, `ready to approve`) gets nothing at all: no agent, no draft, no reply, no acknowledgement and no decision, ever, also when the digest marks it as awaiting a reply (D-489). A reply child for it is ticked `not needed`. Stop here.
 
-1. Take the GitLab project path and iid from the event's `url` field (the fifth field of the event line), never from the short `<repo>!<iid>` form, which has no group. For `https://gitlab.com/ecfx/ecfx-dashboard/-/merge_requests/2231` the path is `ecfx/ecfx-dashboard` and the iid is `2231`:
+1. Take the GitLab project path and iid from the event's `url` field (the last field of the event line; empty fields are omitted), never from the short `<repo>!<iid>` form, which has no group. For `https://gitlab.com/ecfx/ecfx-dashboard/-/merge_requests/2231` the path is `ecfx/ecfx-dashboard` and the iid is `2231`:
 
 ```bash
 URL='<url from the event line>'
@@ -205,16 +206,22 @@ glab api --method POST "projects/<urlencoded path>/merge_requests/<iid>/discussi
 - `[daily-recheck] <N> item(s) due for a recheck: ...` (from the mod, once per date, before the idle nudge): re-derive only the listed items: check the MR, the ticket, the inbox or the person named, then drop `waiting=` and `check=` or set the next `check`; do not re-derive any other item.
 - `[daily-event:info] ...` lines: no action. Mention them only if the user asks what changed.
 - Parking an item: record why in `waiting=` and, when the watcher cannot observe it (`decision`, `external-session`, `human-response`, `scheduled`, `release`), the date to look again in `check=YYYY-MM-DD`. Observable waits (`approval`, `merge`, `pipeline`) need no `check`: the event wake names them. Do not poll an item whose `check` is later than today; drop both fields when it resumes.
-- `inbox: <N> new` (from the mod): process the inbox, section 7.
+- `inbox: <N> new` (from the mod), with the fresh file names and content in the wake packet (frontmatter stripped; capped at 1,000 chars per file and 4,000 total): process the inbox, section 7. A truncated or omitted file ends with `[+N chars: <filename>]` (N remaining chars); open that full file only when the marker appears.
 - `[daily-idle] no agent running: run Keep busy of /daily:run-day (section 11).` (from the mod, once per idle stretch after 10 minutes with no agent outstanding): run section 11.
 - `[daily-plan] <N> new plan line…: run Keep busy of /daily:run-day (section 11).` (from the mod, between turns, once per line with no run-state line): run section 11.
 - `[daily-slack] check <N>/20: run /daily:slack-check.` (from the mod, between turns, from 15:00 local time every 20 min, 20 checks, the last at 21:20): run `/daily:slack-check` (Skill tool, `daily:slack-check`). It ticks plan lines whose Slack message the user has sent and puts new requests on the plan.
-- Before handling any other event or agent report, list the inbox (section 7) and process what is waiting. Then re-read the plan block: the user edits the diary too. An item they ticked or removed is theirs; do not touch it.
+- Before handling any other event or agent report, process the fresh inbox from the wake packet (or list the inbox, section 7, when the wake carried no filenames) and process what is waiting. Open a full inbox or result file only when its packet shows a truncation marker; batch those full reads. Then re-read the plan block: the user edits the diary too. An item they ticked or removed is theirs; do not touch it.
 - No mod (the status line stays empty): there is no watcher and no inbox listing. Start `/loop 5m` with the prompt `check the run-day inbox (section 7), then run changes-since --cursor run-day and handle each line it prints as an event`, and keep the rule above.
 
 ## 7. Inbox (hand-offs, report-backs, off-plan work)
 
-Other Claude sessions and the terminal leave messages in `~/.local/state/run-day/inbox/` (`day-note`, `/daily:report-back`). Process them when the prompt line `inbox: <N> new` arrives, when you start or resume, before handling any other event (section 6), and on every `/loop` tick when the mod is not active.
+Other Claude sessions and the terminal leave messages in `~/.local/state/run-day/inbox/` (`day-note`, `/daily:report-back`). Process them when the prompt line `inbox: <N> new` arrives (with its wake packet), when you start or resume, before handling any other event (section 6), and on every `/loop` tick when the mod is not active.
+
+The inbox wake packet carries each fresh file's name and content with YAML frontmatter stripped,
+capped at 1,000 chars per file and 4,000 chars total; a truncated or omitted file ends with
+`[+N chars: <filename>]` (N remaining chars). Use the packet and open the full file only for a
+file carrying that marker; when no packet came (start, resume, a `[daily-wake]` check, `/loop`
+fallback), list the inbox below and batch the reads.
 
 ```bash
 INBOX=~/.local/state/run-day/inbox

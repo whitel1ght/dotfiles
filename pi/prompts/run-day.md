@@ -128,10 +128,16 @@ written.
   that do not depend on each other, make them as multiple tool calls in the same assistant
   message (Pi runs sibling calls concurrently) or combine them into one bash call. Do not
   spend separate turns on independent checks. Keep dependent steps and edits to the same
-  file sequential.
-- On a wake (inbox message, agent completion, GitLab/Jira event), batch the catch-up reads:
-  the run state, the diary plan block and the new result or inbox files go as multiple tool
-  calls in one assistant message, then act. Do not spend one turn per file.
+  file sequential; sibling calls run concurrently, so keep mutating calls sequential unless
+  the harness queues them.
+- Unknown CLI syntax: when a CLI tool or command's syntax is unknown, pair the call with a
+  local probe (`--help`, its skill or its docs) in the same turn instead of guessing and
+  retrying blindly.
+- On a wake (inbox message, agent completion, GitLab/Jira event), use the filenames and
+  content carried in the wake packet; open the full inbox or result file only when the packet
+  shows its truncation marker (`[+N chars: <filename>]` for inbox, `… (truncated)` for a
+  result), then batch the catch-up reads: those full files plus the run state and plan block
+  go as multiple tool calls in one assistant message, then act. Do not spend one turn per file.
 - Fold sparingly: every compress re-bills the prefix cache from the fold point on. Compress
   only consumed ranges, batch all ranges into one compress call, and never fold mid-step or
   to tidy up at the end of a turn; on a routine nudge leave the live range alone or fold only
@@ -302,7 +308,8 @@ For each `auto` item:
 
 6. Set the diary line's marker to `[/]` (old format, no agent file: then run `~/.local/bin/diary-links ~/wiki/diary/$(date +%F).md`).
 7. End the turn. A `[pi-sub]` wake-up starts the next one when the agent finishes, fails, is
-   stopped, or goes quiet for 10 minutes — never wait, sleep or poll for it.
+   stopped, or goes quiet for 10 minutes — it carries the result tail and path (open `result.md`
+   only on `… (truncated)`); never wait, sleep or poll for it.
 
 A review item, at its own place in that plan order and under the same cap of `max_agents`: first `review-gate <project path> <iid>`; exit 1
 (already approved by us, D-011): re-class the item `me` with `already approved`, dispatch nothing; exit 3
@@ -458,8 +465,10 @@ Triggered by a `review` or `comment` event on an MR attached to a today item (st
 events count). As a line, for the brief's `{{EVENT_LINE}}`:
 
 ```
-[daily-event] <kind> | <repo>!<iid> | <TICKET> | <summary> | <url>
+[daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>
 ```
+
+Empty fields are omitted; the URL is the last field.
 
 When the run state says `owner=external:<KEY>` for that ticket, start no round: its branch is in
 a side session. Tell the user the review arrived (MR link per the rule) and that `/pickup` in that
@@ -531,19 +540,25 @@ whether it runs; never start a loop of your own.
 
 It sorts the events the way Claude Code's daily plugin does (same code), and sends:
 
-- `[daily-event] <kind> | <repo>!<iid> | <TICKET> | <summary> | <url>`, which starts a turn: a
+- `[daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>`, which starts a turn: a
   `review`, `comment`, `pipeline_failed` or `merged` on an MR or ticket of today's plan, or a new
-  `assigned` ticket that is not on it. Several arrive as one message, one line each.
+  `assigned` ticket that is not on it. Empty fields are omitted and the URL is the last field.
+  Several arrive as one message, one line each.
 - `[daily-event:info] ...` lines, added without a turn: everything else (approvals, merges of
-  other MRs, pipelines fixed, ticket moves, mentions, other MRs).
-- `inbox: <N> new` when report-backs or hand-offs land.
+  other MRs, pipelines fixed, ticket moves, mentions, other MRs); same fields.
+- `inbox: <N> new` when report-backs or hand-offs land, followed by the fresh file names and
+  their content (frontmatter stripped), capped at 1,000 chars per file and 4,000 total. A
+  truncated or omitted file ends with `[+N chars: <filename>]` (N remaining chars); open that
+  full file only when the marker appears.
 - `[daily-idle] no agent running: run Keep busy of /run-day (section 11).` once per idle stretch,
   after 10 minutes with no agent outstanding and no turn running.
 - A notice (not a message) when event checks start failing, and again when they work again.
 
-On every wake — a watcher message or a `[pi-sub]` agent report — first list the inbox (step 7)
-and process what is waiting, then re-read the plan block: the user edits the diary too. An item
-they ticked or removed is theirs; do not touch it.
+On every wake — a watcher message or a `[pi-sub]` agent report — process the fresh inbox
+items the wake packet carries (or list the inbox, step 7, when the wake carried no filenames),
+then re-read the plan block: the user edits the diary too. Open a full inbox or result file
+only when its packet shows a truncation marker; batch those full reads. An item they ticked
+or removed is theirs; do not touch it.
 
 Then:
 
@@ -584,7 +599,14 @@ Then:
 ## 7. Inbox
 
 Other sessions and the terminal leave messages here (`day-note`, `/report-back`). Process them on
-`inbox: N new`, when you start or resume, and before any other event or agent report.
+`inbox: N new` (from its wake packet), when you start or resume, and before any other event or
+agent report.
+
+The inbox wake packet carries each fresh file's name and content with YAML frontmatter stripped,
+capped at 1,000 chars per file and 4,000 chars total; a truncated or omitted file ends with
+`[+N chars: <filename>]` (N remaining chars). Use the packet and open the full file only for a
+file carrying that marker; when no packet came (start, resume, a `[daily-wake]` check, `/loop`
+fallback), list the inbox below and batch the reads.
 
 ```bash
 ls -1 ~/.local/state/run-day/inbox/ 2>/dev/null \

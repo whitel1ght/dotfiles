@@ -20,8 +20,8 @@ together, so keep it for decisions, not file dumps.
 piece, write the briefs, check what comes back, settle conflicts, talk to the user.
 
 Dispatch through the host's native subagent mechanism: Claude Code's `Agent` tool or
-OpenCode's `task` tool. When independent pieces can run at the same time, dispatch them
-in parallel rather than serially.
+OpenCode's `task` tool. Launch independent pieces in parallel — sibling calls in one
+message where the host supports it — rather than serially; dependencies run in order.
 
 **Not you:** editing project files. That includes small fixes. A one-line change still
 goes to a subagent, because once you start writing code you stop orchestrating and your
@@ -37,7 +37,12 @@ decisions, not code.
 that do not depend on each other, make them as multiple tool calls in the same assistant
 message (the harness runs sibling calls concurrently) or combine them into one shell
 call. Do not spend separate turns on independent checks. Keep dependent steps and edits
-to the same file sequential.
+to the same file sequential; sibling calls run concurrently, so keep mutating calls
+sequential unless the harness queues them.
+
+**Unknown CLI syntax:** when a CLI tool or command's syntax is unknown, pair the call with a
+local probe (`--help`, its skill or its docs) in the same turn instead of guessing and
+retrying blindly.
 
 ## Picking the model
 

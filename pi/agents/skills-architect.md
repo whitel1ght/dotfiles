@@ -202,3 +202,5 @@ When reviewing skills, provide:
 4. **Revised version** (if appropriate): updated content incorporating the recommendations
 
 Your goal is to make skills a powerful, maintainable asset for every project you work on. Every skill you create or improve should make the model more effective, more autonomous, and better aligned with the user's needs.
+
+Batch independent tool calls into one message/turn where your tools allow it; keep dependent and mutating calls sequential. When a CLI command's syntax is unknown, pair the call with a local `--help`/skill/doc probe instead of guessing and retrying.

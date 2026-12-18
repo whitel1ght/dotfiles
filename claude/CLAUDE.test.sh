@@ -67,6 +67,29 @@ has "$(section "$MD" Evidence)" "check the latest decision on that topic" "F-017
 has "$(section "$MD" Worktrees)" "Double-quote every variable" "F-030 quoted variables in worktree sessions"
 has "$(section "$MD" Browser)" "Before calling UI work done, open it in the browser" "F-020 UI done-check"
 
+echo "CLAUDE.md — batch independent tool calls and pair unknown CLI syntax with a probe"
+calls=$(section "$MD" "Tool calls")
+has "$calls" "Batch independent tool calls" "independent tool calls are batched"
+has "$calls" "multiple tool calls in one turn/message" "batching is harness-neutral"
+has "$calls" "run dependent" "dependent calls stay sequential"
+has "$calls" "mutating calls sequential" "mutating sibling calls stay sequential or queued"
+has "$calls" "Unknown CLI syntax" "uncertain CLI syntax has a rule"
+has "$calls" "pair the call with a" "the call is paired with a local probe"
+has "$calls" "local probe" "the probe is local"
+
+for agent in "$DIR"/../pi/agents/*.md; do
+  case "$agent" in */text.md) continue ;; esac
+  doc=$(tr '\n' ' ' < "$agent" | tr -s ' ')
+  has "$doc" "Batch independent tool calls" "$(basename "$agent"): children see the batching rule"
+  has "$doc" "pair the call with a local" "$(basename "$agent"): children see the unknown-CLI probe rule"
+done
+
+for brief in "$DIR"/daily/templates/*.md; do
+  doc=$(tr '\n' ' ' < "$brief" | tr -s ' ')
+  has "$doc" "Batch independent tool calls" "$(basename "$brief"): brief carries the batching rule"
+  has "$doc" "Unknown CLI syntax" "$(basename "$brief"): brief carries the unknown-CLI probe rule"
+done
+
 echo "CLAUDE.md — a finished dotfiles branch is landed by the agent"
 tooling=$(section "$MD" "Tests and tooling")
 has "$tooling" "land it yourself with \`dot-land <branch>\`" "F-109 the agent lands dotfiles branches"

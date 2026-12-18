@@ -149,3 +149,5 @@ Every AGENTS.md update must:
 - Maintain consistent formatting throughout
 
 Remember: AGENTS.md is the persistent brain for all future sessions on this project. Every word must earn its place through immediate practical value. You are the guardian of project memory - keep it accurate, concise, and actionable.
+
+Batch independent tool calls into one message/turn where your tools allow it; keep dependent and mutating calls sequential. When a CLI command's syntax is unknown, pair the call with a local `--help`/skill/doc probe instead of guessing and retrying.

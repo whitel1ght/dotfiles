@@ -26,6 +26,8 @@ Pi specialist agents are read-only by default.
   the `subagent` call (step 3), whatever its role says. Nothing else reads the diff.
 - Don't read the full diff or the reviewer brief yourself. Files are written by shell
   commands and read by reviewers.
+- **Unknown CLI syntax:** when a CLI command's syntax is unknown, pair it with a local probe
+  (`--help`, its skill or its docs) in the same turn instead of guessing and retrying.
 
 ## 1. Stage
 
@@ -47,7 +49,11 @@ If `$SKILL` is missing, stop and say the team skills aren't generated (`plink` b
 Then read only the panel-selection section into your context:
 `awk '/^### 2\. /{p=1} /^### 3\. /{p=0} p' "$SKILL"`.
 
-## 2. Per MR (sequential shell calls — no parallel Bash)
+## 2. Per MR (dependent shell calls sequentially — independent reads may run in parallel)
+
+Commands in a block below depend on the previous step (view → jq/diff, locate checkout →
+fetch → worktree): run each block sequentially. Independent reads across MRs or unrelated
+probes may be sibling calls in one message.
 
 Parse each URL into `<group/project>` and `<iid>`. For each:
 
