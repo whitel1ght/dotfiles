@@ -51,6 +51,21 @@ Global instructions applied across all projects. Keep this short — project-lev
 - When a plan or artifact already names the next step, do that step; ask only about a
   decision it leaves open, after the work, not in place of it.
 
+## Duplo Cloud and production
+
+- Duplo Cloud checks and changes — `kubectl`, `duploctl`, SQL or `EXPLAIN`, Duplo sign-in,
+  dev01 scripts, index builds, on any context (dev01, staging01, prod01) — are run by the
+  session that needs them, main or side, after my yes on a decisions card. Never hand one to
+  the main/day/owner session or ask that session's permission; a hand-off note saying
+  otherwise is wrong. Show the exact command, script or SQL and what it does on the card, then
+  run it yourself after my yes. In pi, use its Duplo tools where the shell guard requires them
+  (`prod_kube_read`, `duplo_login`, `dev01_exec`, `ecfx_plan_check`, `staging_index_build`,
+  `prod_index_build`).
+- In Claude Code's auto mode, a Duplo card ends its Context with the line for me to type in
+  this session after answering, e.g. `run it on dev01`, and names the session (D-531): auto
+  mode usually denies that call after a deck answer alone. After a yes, run it only when that
+  line arrives; if a call is denied even then, stop, say so, and don't retry it another way.
+
 ## Shell
 
 - The shell is zsh on macOS: unquoted variables are not word-split and `=word` expands.

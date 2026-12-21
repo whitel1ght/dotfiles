@@ -46,6 +46,10 @@ MR: <url or none>
 <questions or "none recorded">
 ```
 
+   Never write in the note that Duplo Cloud checks or changes go through the main or owner
+   session's tools or cards: the side session runs them itself with the user's permission after
+   the hand-off.
+
 5. Run state: set `agent=-`, `needs_you=no`, `owner=external:<KEY>` on the line; leave `class`, `worktree`, `mr`, `retries`.
    Withdraw the item's open decisions; the side session files its own cards from here on:
 

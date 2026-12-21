@@ -79,6 +79,9 @@ written.
   post about someone else's).
 - Questions for the user go into the decision queue (step 9): never ask the question in the thread,
   never wait for the answer. The only question asked in the thread is the triage go-ahead (step 1).
+- Every interactive session, main or handoff side, runs its own Duplo Cloud checks and changes
+  with the user's approval (`CLAUDE.md`); never hand them to the main or owner session or ask its
+  permission.
 - Production reads of prod01 pods and deployments are `prod_kube_read` with `resource` exactly `pods`
   or `deployments`, and nothing else — never in a brief: the tool is registered only in this owner
   interactive session, so subagents, other harness modes and codemode cannot call it. It runs the

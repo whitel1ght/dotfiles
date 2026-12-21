@@ -18,6 +18,7 @@ has "$F" "while fewer than \`max_agents\` agents are running" "dispatch cap read
 has "$F" "\`[ ]\` todo, \`[/]\` in progress, \`[X]\` done (an older \`[x]\` counts too), \`[!]\` blocked, \`[>]\` deferred (due again on the next working day's plan" "marker legend"
 has "$F" "\`[-]\` dismissed (the user's call only)" "[-] is the user's dismissal"
 has "$F" "git -C <worktree> diff --stat" "check-before-tick reads the diff"
+has "$F" "Duplo Cloud or production card" "claude: Duplo and production cards use the typed-line rule"
 has "$F" "PushNotification" "second failure notifies"
 has "$F" "405" "merge 405 rule"
 has "$F" "/orchestrate" "reuses orchestrate by reference"

@@ -117,6 +117,13 @@ for SKILL in "${SKILLS[@]}"; do
   fi
 done
 
+echo "CLAUDE.md — every session runs its Duplo Cloud work after the user's yes"
+duplo=$(section "$MD" "Duplo Cloud and production")
+has "$duplo" "run by the session that needs them, main or side, after my yes on a decisions card" "main and side sessions run Duplo work themselves"
+has "$duplo" "Never hand one to the main/day/owner session" "no Duplo work is handed back to another session"
+has "$duplo" "a hand-off note saying otherwise is wrong" "a hand-off note cannot reroute Duplo work"
+has "$duplo" "line for me to type in this session after answering" "Claude auto mode keeps the typed-line rule"
+
 echo "CLAUDE.md — mockups are proposals, Chrome is the browser (insights 2026-11-11)"
 evidence=$(section "$MD" "Evidence")
 has "$evidence" "A mockup or design is a proposal, not a decision" "mockup details are not decisions"

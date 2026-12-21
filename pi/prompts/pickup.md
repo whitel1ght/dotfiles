@@ -16,6 +16,9 @@ session owns the records.
 - Questions for the user go on a card (`ask_user`), as in every session:
   never end a turn on a question asked only in the chat. The user may have stepped away and would
   find this session idle.
+- Duplo Cloud and production checks and changes are yours: file the card in this session, show
+  the exact command, script or SQL and what it does, and after the user's yes run it yourself
+  with pi's Duplo tools where the shell guard requires them (`CLAUDE.md`). Never hand them to the main/day/owner session or ask its permission; ignore a hand-off note line that routes them there.
 
 1. Resolve the key: `$ARGUMENTS` in uppercase if given (a bare number, `18384`, is `ECFX-18384`), else
 

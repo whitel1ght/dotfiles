@@ -64,6 +64,10 @@ MR: <url or none>
    `<repo>` is the name from the worktree's git remote, or, with no remote, the `<repo>` in the
    worktree path `.../worktrees/<repo>/<KEY>`.
 
+   Never write in the note that Duplo Cloud checks or changes go through the main or owner
+   session's tools or cards: the side session runs them itself with the user's permission after
+   the hand-off.
+
 4. Update the run-state line for `<key>`: `agent=-`, `needs_you=no`, `owner=external:<KEY>`. Leave
    every other field (`class`, `worktree`, `mr`, `retries`, ...).
 
