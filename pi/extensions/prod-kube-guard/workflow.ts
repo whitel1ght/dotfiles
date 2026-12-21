@@ -226,7 +226,8 @@ export function createWorkflow(deps: WorkflowDeps): ProdKubeWorkflow {
       const readVector = deps.operations.vectors.read[resource];
       if (!Array.isArray(readVector)) return blocked("bad-resource");
 
-      const read = await approve(readVector, controller.signal);
+      const read = await approve(readVector, controller.signal,
+        `Option 1 runs a read-only kubectl get ${resource} in prod01. It returns the ${resource} list to the agent; nothing is changed.`);
       if (read.kind === "blocked") return blocked(read.reason);
       if (controller.signal.aborted) return blocked("cancelled");
 

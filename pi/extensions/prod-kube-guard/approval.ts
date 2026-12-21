@@ -607,6 +607,53 @@ async function execute(
   }
 }
 
+const TARGET_NAMESPACES: Readonly<Record<string, string>> = Object.freeze({
+  prod01: "duploservices-prod01",
+  staging01: "duploservices-staging01",
+  dev01: "duploservices-dev01",
+});
+
+function shellQuote(arg: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
+}
+
+function kubectlCommandLines(target: string, scriptNote: string): string[] {
+  const namespace = TARGET_NAMESPACES[target];
+  if (namespace === undefined) return [];
+  return [
+    "# Discovers a running, ready ecfx-admin pod:",
+    `kubectl --context ${shellQuote(target)} -n ${shellQuote(namespace)} get pods --field-selector=status.phase=Running -o json`,
+    `# ${scriptNote}:`,
+    `kubectl --context ${shellQuote(target)} -n ${shellQuote(namespace)} exec -i <ready ecfx-admin pod> -- env PYTHONPATH=/app python -`,
+  ];
+}
+
+function commandLines(argv: readonly string[], scriptIndex?: number): string[] {
+  const [tag, target] = argv;
+  if (tag === "dev01-python-exec" && target === "dev01") {
+    const lines = kubectlCommandLines(target, "Sends the Python script below on stdin");
+    if (lines.length > 0) return lines;
+  }
+  if ((tag === "ecfx-plan-check" || tag === "ecfx-index-build") && target !== undefined) {
+    const lines = kubectlCommandLines(target, "Sends the pinned runner script on stdin");
+    if (lines.length > 0) return lines;
+  }
+  if (scriptIndex !== undefined) {
+    return [argv.map((arg, i) => i === scriptIndex ? "<python script on stdin>" : shellQuote(arg)).join(" ")];
+  }
+  return [argv.map(shellQuote).join(" ")];
+}
+
+function sqlStatements(argv: readonly string[]): string[] {
+  const raw = argv.find((arg) => arg.startsWith("sql="));
+  if (raw === undefined) return [];
+  return raw.slice("sql=".length)
+    .split(" ; ")
+    .map((statement) => statement.trim())
+    .filter((statement) => statement.length > 0)
+    .map((statement) => statement.endsWith(";") ? statement : `${statement};`);
+}
+
 function buildCard(
   requestId: number, expiresAt: number, argv: readonly string[], note?: string, question?: string,
   scriptIndex?: number, script?: string,
@@ -617,22 +664,42 @@ function buildCard(
   ]) as readonly [string, string];
   const shownArgv = scriptIndex === undefined ? argv : argv.map((arg, i) =>
     i === scriptIndex ? "script-base64=<omitted; exact source below>" : arg);
-  const context = [
+  const lines: string[] = [
+    "## What this does",
+    note ?? "Runs the exact command below once with the frozen arguments under Details.",
+    "",
+    "## Command",
+    "```bash",
+    ...commandLines(argv, scriptIndex),
+    "```",
+  ];
+  if (script !== undefined) {
+    lines.push("", "## Script", ...scriptCardBlock(script));
+  }
+  const statements = sqlStatements(argv);
+  if (statements.length > 0) {
+    lines.push("", "## SQL", "```sql", ...statements, "```");
+  }
+  lines.push(
+    "",
+    "## Details",
     `Request ${requestId}; lease ends at ${expiresAt} (epoch ms).`,
+    "",
     script === undefined
       ? "Frozen argv (JSON array; the decoded array elements are exactly what the runner receives):"
-      : "Frozen argv (JSON array; encoded script omitted, exact source below):",
+      : "Frozen argv (JSON array; encoded script omitted, exact source above):",
+    "```json",
     JSON.stringify(shownArgv),
-    ...(note === undefined ? [] : [note]),
-    ...(script === undefined ? [] : scriptCardBlock(script)),
-    "The deck records the selected option, not an author.",
-    "This is not authentication and not a sandbox.",
-    "The gate does not enforce no-shell/no-stdin; those are runner obligations.",
-  ].join("\n");
+    "```",
+    "",
+    "- The deck records the selected option, not an author.",
+    "- This is not authentication and not a sandbox.",
+    "- The gate does not enforce no-shell/no-stdin; those are runner obligations.",
+  );
   return Object.freeze({
     question: question ?? "Run this exact command once?",
     options,
-    context,
+    context: lines.join("\n"),
     source: CARD_SOURCE,
   });
 }

@@ -103,7 +103,7 @@ function extractScript(card: Card): string {
   const m = /\n([`~]+)python\n/.exec(card.context);
   assert.ok(m);
   const start = m.index + m[0].length;
-  const end = card.context.indexOf(`\n${m[1]}\nThe deck records`, start);
+  const end = card.context.indexOf(`\n${m[1]}\n`, start);
   assert.ok(end >= start);
   return card.context.slice(start, end);
 }
