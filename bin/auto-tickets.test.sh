@@ -114,10 +114,10 @@ assert_contains "$(cat "$SANDBOX/watch-ssh.log")" "events-remote 20261216T000001
 echo "auto-tickets (M1 half)"
 H="$SANDBOX/m1-home"
 mkdir -p "$H/.local/state/auto-tickets" "$H/.pi/agent/skills/find-auto-tickets" \
-  "$H/.pi/agent/skills/handle-ticket" "$H/projects/ecfx-backend/.git" \
+  "$H/.pi/agent/prompts" "$H/projects/ecfx-backend/.git" \
   "$H/projects/ecfx-dashboard/.git" "$H/wiki" "$SANDBOX/jira"
 : > "$H/.pi/agent/skills/find-auto-tickets/SKILL.md"
-: > "$H/.pi/agent/skills/handle-ticket/SKILL.md"
+: > "$H/.pi/agent/prompts/review-local.md"
 STATE="$H/.local/state/auto-tickets"
 WORKTREES="$H/projects/worktrees"
 mkdir -p "$WORKTREES"
@@ -266,7 +266,9 @@ assert_contains "$(cat "$SANDBOX/wt.log")" "add ecfx-backend ECFX-1 dmitry/ECFX-
 assert_contains "$(cat "$SANDBOX/pi.log")" "--no-mcp --no-session" "pi runs headless without MCP"
 assert_contains "$(cat "$SANDBOX/pi.log")" "--append-system-prompt $STATE/runs/$runid/unattended.md" "unattended system prompt is passed"
 assert_contains "$(cat "$SANDBOX/pi.log")" "--skill $H/.pi/agent/skills-team" "team skills are made available"
-assert_contains "$(cat "$STATE/runs/$runid/auto-tickets-ship.md")" "Skip the approach gate" "ticket template overrides the approach gate"
+assert_contains "$(cat "$STATE/runs/$runid/auto-tickets-ship.md")" "never ask a question or wait for approval" "ticket template is self-contained and unattended"
+assert_contains "$(cat "$STATE/runs/$runid/auto-tickets-ship.md")" "review-local.md" "ticket template uses the read-only local review"
+assert_lacks "$(cat "$STATE/runs/$runid/auto-tickets-ship.md")" "handle-ticket" "ticket template no longer names the removed skill"
 assert_contains "$(cat "$STATE/runs/$runid/auto-tickets-ship.md")" "DO NOT run \`mr-ship\` itself" "ticket template leaves the MR in draft"
 assert_contains "$(cat "$STATE/runs/$runid/auto-tickets-discover.md")" "find-auto-tickets" "discovery prompt uses the skill"
 assert_eq "ECFX-1" "$(jq -r .results[0].key "$STATE/runs/$runid/state.json")" "tickets run in queue order"

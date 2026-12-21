@@ -5,7 +5,6 @@ set -uo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MD="$DIR/CLAUDE.md"
-SKILLS=("$DIR/skills/handle-ticket/SKILL.md" "$DIR/../pi/skills/handle-ticket/SKILL.md")
 PASS=0
 FAIL=0
 
@@ -29,11 +28,10 @@ for ship in "$DIR/commands/ship-mr.md" "$DIR/../pi/prompts/ship-mr.md"; do
   has "$doc" "the review panel could not run" "$ship: no panel, no ship"
 done
 
-echo "CLAUDE.md, review-local and handle-ticket — mr-ship needs a recorded review"
+echo "CLAUDE.md and review-local — mr-ship needs a recorded review"
 has "$gitlab" "refuses an MR with no recorded review" "the gate is stated"
 has "$gitlab" "\`--no-review\` is mine alone" "the bypass is the user's"
-for doc_file in "$DIR/commands/review-local.md" "$DIR/../pi/prompts/review-local.md" \
-    "$DIR/skills/handle-ticket/SKILL.md" "$DIR/../pi/skills/handle-ticket/SKILL.md"; do
+for doc_file in "$DIR/commands/review-local.md" "$DIR/../pi/prompts/review-local.md"; do
   doc=$(tr '\n' ' ' < "$doc_file" | tr -s ' ')
   has "$doc" "mr-ship --reviewed <repo> <iid> <head_sha>" "$doc_file: records the review"
   has "$doc" "\`Panel:\` line" "$doc_file: the line the record checks for"
@@ -97,23 +95,13 @@ has "$tooling" "never hand a dotfiles merge back to me" "F-109 no merge handed b
 has "$tooling" "If the tests fail or \`dot-land\` refuses" "F-109 a red branch is not landed"
 has "$tooling" "ECFX MRs I merge in the GitLab UI" "F-109 ECFX merges stay the user's"
 
-echo "handle-ticket — draft MR step (Claude and pi copies)"
-for SKILL in "${SKILLS[@]}"; do
-  name="${SKILL#"$DIR/"}"
-  step=$(awk '/^Run `\/mr-description` for the body first/{print NR; exit}' "$SKILL")
-  create=$(awk '/^glab mr create --draft/{print NR; exit}' "$SKILL")
-  [ -n "$step" ] && [ -n "$create" ] && [ "$step" -lt "$create" ] &&
-    pass "F-015 /mr-description comes before glab mr create in $name" ||
-    fail "F-015 /mr-description comes before glab mr create in $name" "step line [$step], create line [$create]"
-done
-
-echo "handle-ticket — JIRA_BASE defined where used (Claude and pi copies)"
-for SKILL in "${SKILLS[@]}"; do
-  name="${SKILL#"$DIR/"}"
-  if ! grep -q '\$JIRA_BASE' "$SKILL" || grep -q '^[[:space:]]*JIRA_BASE=' "$SKILL"; then
-    pass "JIRA_BASE is defined wherever \$JIRA_BASE is used in $name"
+echo "ticket brief and auto-tickets — draft MR step"
+for doc in "$DIR/daily/templates/ticket-brief.md" "$DIR/../bin/auto-tickets"; do
+  name="${doc#"$DIR/../"}"
+  if awk '!s && (i=index($0,"/mr-description")){s=NR; sc=i} !c && (j=index($0,"glab mr create --draft")){c=NR; cc=j} END{exit !(s && c && (s<c || (s==c && sc<cc)))}' "$doc"; then
+    pass "F-015 /mr-description comes before glab mr create in $name"
   else
-    fail "JIRA_BASE is defined wherever \$JIRA_BASE is used in $name" "\$JIRA_BASE used, no JIRA_BASE= line"
+    fail "F-015 /mr-description comes before glab mr create in $name" "wrong order or missing in $doc"
   fi
 done
 

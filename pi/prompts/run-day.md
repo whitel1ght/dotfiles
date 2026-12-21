@@ -203,7 +203,14 @@ planned pause in the day:
 | ECFX-1003 … | wait | ecfx-backend | - | ECFX-1001 | blocked on someone else / a pipeline |
 
 - `auto` = ticket work an agent can do (fix, implement, address review, write tests): the ticket
-  says what done looks like, and the repo has tests to prove it.
+  says what done looks like, and the repo has tests to prove it. An auto item is **simple** or
+  **gated**: gated when any of these holds — browser-visible UI in dashboard/admin; more than one
+  repo, MR or a contract between services; a schema/migration or security-sensitive change; an
+  ambiguous approach, missing product decision or broad refactor; unclear scope that may need
+  splitting. Simple otherwise: one repo, one focused code change or bug fix, tests exist, nothing
+  browser-visible. A simple item dispatches the ticket agent directly; a gated item first runs one
+  read-only approach investigator (step 2) and waits for the user's approval of the approach
+  before any implementation agent starts.
 - A line or child that only ships a finished draft (`ship <repo>!<iid>`) is not `me`: run the ship
   step (step 3), with no ticket brief.
 - `review` = someone else's MR to review or re-review. An agent drafts the review (step 2,
@@ -272,24 +279,37 @@ stopped or restarted. When a change reorders the queue, write the new order into
 also arrives as a plan wake (section 10); a reorder sends no wake of its own, so the re-read is what
 catches it.
 
-For each `auto` item:
+**Simple vs gated:** a simple auto item dispatches a ticket agent directly; a gated auto item first
+runs one read-only approach investigator and waits for the user's approval of the approach before
+any implementation agent starts. For each `auto` item, in plan order, under the cap of
+`max_agents`, skipping items whose run state says `owner=external:<KEY>`, `waiting=decision`, or
+has an `agent=<id>`:
 
 1. `wt add <repo> <KEY> <branch>` with the branch from `glab mr view` when the item already has an
    MR or branch, else `wt add <repo> <KEY>` (KEY uppercase, e.g. `ECFX-18169`; it also moves the
    user's To-Do ticket to In Progress through `ticket-move`, so don't transition it) → worktree at
    `~/projects/worktrees/<repo>/<KEY>`.
-2. Fill `templates/ticket-brief.md` into `~/.local/state/run-day/scratch/brief-<key>.md`, replacing
-   every `{{TOKEN}}`; `grep -c '{{' <file>` must print 0.
-3. Launch on the day's child models: `openai/gpt-6.1-terra` for implementation, using
+2. If the item is gated and its run state has no `stage=approved`: fill `templates/approach-brief.md`
+   into `~/.local/state/run-day/scratch/approach-brief-<key>.md`, replacing every `{{TOKEN}}`
+   (`grep -c '{{' <file>` must print 0), and launch a read-only `researcher` on the day's child
+   models: `subagent({role:"researcher", model:"openai/gpt-6.1-terra:max", task:<the brief text>, cwd:<worktree>, label:<KEY>-approach})`
+   (never deepseek; empty `<subagent_models>` list: dispatch nothing and tell the user to repair the
+   pool). Record its id in `agent=`, the worktree, append `stage=approach`, set `needs_you=no`, and
+   set the diary line `[/]`. Do not spawn a ticket agent for the item until its approach is approved.
+3. A simple item, or a gated item with `stage=approved`: fill `templates/ticket-brief.md` into
+   `~/.local/state/run-day/scratch/brief-<key>.md`, replacing every `{{TOKEN}}`; `grep -c '{{' <file>`
+   must print 0. When `stage=approved`, append the saved `~/.local/state/run-day/scratch/approach-<key>.md`
+   under `## Approved approach`.
+4. Launch on the day's child models: `openai/gpt-6.1-terra` for implementation, using
    `openai/gpt-6.1-terra:max` when the piece is complex (ambiguous
    implementation, root-cause debugging, security or compliance review, many files or repos);
    `openai/gpt-6-luna` for bounded work. Never deepseek (user rule, 2026-12-14).
    Empty `<subagent_models>` list: dispatch nothing and tell the user to repair the pool.
-4. `subagent({role:"worker", model:"openai/gpt-6.1-terra", task:<the brief text>, cwd:<worktree>, label:<KEY>})`
+5. `subagent({role:"worker", model:"openai/gpt-6.1-terra", task:<the brief text>, cwd:<worktree>, label:<KEY>})`
    → returns an agent id at once. Implementation is always `worker`; a specialist lens
    (`security-compliance-reviewer`, `vue-expert`, …) is a read-only role you can launch first
    and fold into the brief. Raise `max_minutes` (default 60) for long work.
-5. Record it in the run state, one line per item, inserted above `notes:`:
+6. Record it in the run state, one line per item, inserted above `notes:` (drop `stage=` and `waiting=` when you record the ticket agent):
 
 ```
 - <key> | class=auto | agent=<subagent id> | round=- | worktree=<path> | mr=- | retries=0 | needs_you=no | owner=main
@@ -307,10 +327,14 @@ For each `auto` item:
    each set back to `-` once its report is processed. While an item is parked (section 6) append
    `waiting=<reason>`, one of `approval`, `merge`, `pipeline`, `release`, `decision`,
    `external-session`, `human-response`, `scheduled`; for anything the watcher cannot observe also
-   append `check=YYYY-MM-DD`, the date the day may look again. Drop both when the item resumes.
+   append `check=YYYY-MM-DD`, the date the day may look again. Drop both when the item resumes. A
+   gated auto item (step 1) also carries `stage=approach` while its approach runs or waits for the
+   user's answer, and `stage=approved` between the answer and the implementation dispatch; drop
+   `stage` when the implementation agent is recorded. These fields are optional and ignored by the
+   run-state reader.
 
-6. Set the diary line's marker to `[/]` (old format, no agent file: then run `~/.local/bin/diary-links ~/wiki/diary/$(date +%F).md`).
-7. End the turn. A `[pi-sub]` wake-up starts the next one when the agent finishes, fails, is
+7. Set the diary line's marker to `[/]` (old format, no agent file: then run `~/.local/bin/diary-links ~/wiki/diary/$(date +%F).md`).
+8. End the turn. A `[pi-sub]` wake-up starts the next one when the agent finishes, fails, is
    stopped, or goes quiet for 10 minutes — it carries the result tail and path (open `result.md`
    only on `… (truncated)`); never wait, sleep or poll for it.
 
@@ -323,7 +347,7 @@ A review item, at its own place in that plan order and under the same cap of `ma
 `templates/review-brief.md` into `scratch/review-brief-<repo>-<iid>.md` (`{{KIND}}`: `first review`,
 or `re-review: replies or commits since my review of <date>`; `{{REVIEW_FILE}}`:
 `~/.local/state/run-day/scratch/review-<repo>-<iid>.md`; `grep -c '{{'` must print 0) and start a
-`worker` as in steps 3-4. Run-state line: `class=review`, `agent=<id>`, `worktree=<path>`,
+`worker` as in steps 4-5. Run-state line: `class=review`, `agent=<id>`, `worktree=<path>`,
 `mr=<group>/<repo>!<iid>`; diary line `[/]`.
 
 When a review agent reports (and its id is still the item's `agent=`): check the review file exists
@@ -337,6 +361,20 @@ and for approve
 `· review posted, approved`), `needs_you=no`, apply the `memory:` block. On change: apply the note
 or send a fresh worker with the note, then a new decision. On post nothing:
 `day-agent note <key> done "review not posted, user's call"`, then `[X]` (old format: `· note: review not posted, user's call` suffix). Then Keep busy (step 11).
+
+**When an approach agent reports** (and its id is still the item's `agent=`, otherwise ignore it,
+step 3): read the report and save it to `~/.local/state/run-day/scratch/approach-<key>.md`; set
+`agent=-`, `needs_you=yes`, append `waiting=decision` (keep `stage=approach`), and file a decision
+(step 9): `--blocks dispatch`, question `Approve the approach for <KEY>?`, context the ticket
+summary, the full approach report and why the item was gated, options `The agent implements this
+approach` (recommended), `The agent investigates again (add a note with n)`, `Hold <KEY>: do not
+implement today`. On the answer (step 7): option 1 / `yes` sets `stage=approved` and drops
+`waiting=decision`; option 2 / `edit`, or a question back with changes, launches a fresh
+`researcher` in the same worktree with the filled approach brief plus `## User changes` carrying
+the note, records its id in `agent=` and keeps `stage=approach`; option 3 / `no` drops
+`stage=approach` and `waiting=decision`, marks the line `[!]`, runs `day-agent note <key> blocked
+"approach on hold: user's call"` and sets `needs_you=no`. Keep busy (step 11) then dispatches
+the approved approach into the ticket brief.
 
 ## 3. Check before you tick
 
@@ -363,6 +401,32 @@ it `[/]`, run `day-agent note <key> progress "finished, shipping"` (old format:
 `· progress: finished, shipping`), and run the ship step below. Otherwise run
 `day-agent note <key> done "<evidence: merged <sha> (repo!iid), or why>"` and tick `[X]` (old
 format: with the MR suffix and link of the Markers rule). Either way, run Keep busy (step 11).
+
+**Browser/UI verification before shipping.** A finished draft MR with browser-visible changes
+(dashboard/admin) is not ready for the ship step until a browser pass in the user's Chrome
+succeeds. pi has no Chrome tools: write `/tmp/run-day-<KEY>/qa-handoff-<n>.md` (`n` starts at 1 per
+ticket) with the worktree path, branch, local URL (confirm HTTP 200 first), and numbered steps each
+naming URL, action, expected result, and the states to cover (happy path plus
+empty/loading/error/validation/layout; reset/undo where relevant). Ask for per-step results,
+screenshots of each state, console errors/warnings, a new tab, staying on the branch, and no
+native dialogs; the pass runs in the user's Chrome and never falls back to Playwright or a
+terminal browser. File a decision (step 9): `--blocks dispatch`, question `Verify the UI for <KEY>
+in your Chrome?`, context the handoff path plus the fenced block to run:
+
+```bash
+claude -n <KEY>-qa-r<n> "Read /tmp/run-day-<KEY>/qa-handoff-<n>.md and run the browser pass it describes in my Chrome. Send back the per-step results, the screenshots and the console output."
+```
+
+options `You run the QA session and paste its reply` (recommended) and `Hold <KEY>: leave it in
+draft, UI unverified`. Set `needs_you=yes`, append `waiting=decision`, and keep the diary line
+`[/]`. On the user's reply (the decision note, or `your words — <text>` through step 7): check every
+step has its result and evidence, screenshots of each state and console output; a failed or
+missing step sends the failure back to the QA session (continue or rerun with the failure, up to 3
+rounds). On success set `needs_you=no`, drop `waiting=decision`, record the evidence with
+`day-agent note <key> progress "UI verified: <summary>"`, and run the ship step. On option 2 /
+`no`, drop `waiting=decision`, mark `[!]`, run `day-agent note <key> blocked "UI unverified:
+browser pass not run"` and set `needs_you=no`. After a review-round fix that touches UI, repeat
+this browser pass before pushing (step 5).
 
 **Ship step.** An MR stays in draft only while its work is unfinished; waiting on another MR, a
 deploy or a release does not count. A finished MR ships without asking (D-447). An item with
@@ -512,14 +576,18 @@ reply, no acknowledgement and no decision, ever, also when the digest marks it a
    it counts toward the cap of `max_agents`. It fixes locally and drafts a reply; it does not push. Record
    its id as `round=<id>` on the item's run-state line.
 5. When it reports (and its id is still the item's `round=`; otherwise ignore it, step 3), run the
-   step 3 check on the diff and the tests. Set `round=-` (whatever the outcome, step 3) and
+   step 3 check on the diff and the tests. Run only the tests that cover the round's fixes (targeted
+   checks); do not run the full suite — `/ship-mr` runs the full checks once before shipping. If
+   the round changes browser-visible UI, run the browser pass of step 3 on the worktree before
+   allowing the push; a failed step sends the finding back to the round agent and the push waits
+   for a pass. Set `round=-` (whatever the outcome, step 3) and
    `needs_you=yes` and file the round as a decision (step 9): `--blocks reply`, question `Push the
    fixes and post the review reply on <repo>!<iid>?`, the context the findings with their status
    and SHAs, `git log --oneline @{u}..HEAD` and the **full** draft reply (`cat` the reply file),
    and the options `The agent pushes and posts the reply` (recommended), `The agent changes the reply first (add a note
    with n)`, `The agent pushes and posts nothing`. When the answer arrives (step 7), option 1 is yes,
    option 3 is no, and option 2 or a question back with changes is edit.
-6. yes → push,
+6. yes → for a UI change, only after the browser pass of step 3 succeeded; push,
    `glab api "projects/$ENC/merge_requests/$IID/discussions/$DID/notes" -X POST -F body=@<reply>`
    (`$DID` is the report's `discussion:` line), `needs_you=no`, apply the memory block, file a
    decision without `--blocks`, `Post a Jira one-liner with the new head SHA on <KEY>?` (options
@@ -667,7 +735,8 @@ block. `decision` and `clarify` messages also carry `decision: D-<n>` and have n
    - `decision` and `clarify` make no diary change and no Unplanned line, whatever the key.
    - `decision` → run `decide show <id>` (the `decision:` field) and apply the chosen option
      (`## Answer`, with any note) as if the user had said it here: dispatch, merge, reply to the
-     reviewer, defer. An answer that reads `your words — <text>` (summary `answered in your own
+     reviewer, defer — including the approach decision in step 2 and the UI verification decision
+     in step 3. An answer that reads `your words — <text>` (summary `answered in your own
      words`) picked none of the options: `<text>` is the user's instruction, so follow it as if they
      had typed it in the thread, and ask back with `decide add` only when it is unclear. Clear the
      item's `needs_you` when `decide list --json` shows no other open
@@ -768,13 +837,14 @@ For each `owner=main` run-state line, call `subagent_result({id})` for its `agen
 - `done`, and the id is still the item's `agent=` or `round=` (otherwise it was processed already:
   skip it) → if a `[pi-sub]` notice listed it as orphaned, `subagent_adopt({id})` first, so it is
   not listed again at the next session start. Process the `subagent_result` text (`lines` raised
-  until the whole report shows) exactly as step 3 for a ticket agent (a `class=review` item: the review report, step 2), or step 5.5 for a review
+  until the whole report shows) exactly as step 3 for a ticket agent (a `stage=approach` item: the approach report, step 2; a `class=review` item: the review report, step 2), or step 5.5 for a review
   round; that sets `agent=-` or `round=-`, so its late `[pi-sub]` wake-up is ignored.
 - `failed` or `stopped`, or an id pi-sub does not know → its process is gone (a live one shows
   `running` and is adopted above). A complete final report in its result (it failed, or names what
   blocks it) is a real failure: process it as step 3 or 5.5, so a failed check takes the normal
   retry. No result, or one cut off mid-work, means it was interrupted, and pi-sub cannot message
-  it: continue it with a fresh `worker` in the same worktree (step 2 without `wt add`; a round
+  it: continue it with a fresh `worker` in the same worktree (step 2 without `wt add`; a
+  `stage=approach` item gets a fresh `researcher` with `approach-brief-<key>.md`; a round
   gets the review-round brief, step 5.2) with its last result (the `subagent_result` text, or
   `none`) and `git -C <worktree> log --oneline -5` appended to the brief under `## Resume note`,
   and record the new id in `agent=` or `round=`. It counts as the same attempt, not a retry:

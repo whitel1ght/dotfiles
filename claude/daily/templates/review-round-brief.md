@@ -12,6 +12,8 @@ You address a code review on a merge request. Work in the worktree below. Nothin
 - You must never write to `~/wiki` (the long-term memory), except `~/wiki/work/system/` and `~/wiki/tools/` when you change one of the system repos (dotfiles, decisions, articles); commit those with `wiki-commit --by <claude|pi> -m <msg> -- <paths>`. Otherwise you write only `{{REPLY_FILE}}`; give the orchestrator what to record in the `memory:` block below.
 - Start any build or test run that may take over 5 minutes in the background (`run_in_background`, pi: background terminal) and check on it; never block a foreground command on it. If you were interrupted, check `git status` and your last step before continuing.
 - Batch independent tool calls into one message/turn; keep dependent and mutating calls sequential. **Unknown CLI syntax:** when a CLI command's syntax is unknown, pair the call with a local `--help`/skill/doc probe instead of guessing and retrying.
+- Run only the tests that cover your fixes (targeted checks and must-fail evidence); do not run the full test suite or long backend checks in a review round. `/ship-mr` runs the full checks once before shipping. If a finding touches UI, say what browser behavior needs re-verification; the orchestrator re-checks it before pushing.
+- Do not run Duplo Cloud or production checks or changes; name any needed (exact command, script or SQL, and why) in your report so the orchestrator runs them with the user's permission.
 
 ## Steps
 1. Read the review. Number every finding (use the reviewer's IDs if it has them).
@@ -23,7 +25,7 @@ You address a code review on a merge request. Work in the worktree below. Nothin
 1. `discussion: <id of the review's discussion>`
 2. `reply_file: {{REPLY_FILE}}`
 3. Per finding: id, fixed / declined / deferred, commit SHA if fixed, one line.
-4. Tests run: exact command and result; must-fail evidence for each guard test.
+4. Tests run: exact command and result (targeted to your fixes; the full suite belongs to ship-mr); must-fail evidence for each guard test.
 5. Old head and new head (short SHAs).
 6. `memory:` block:
 

@@ -5,7 +5,7 @@
 // (each plugin reload runs it), pi's watcher on its 30 s tick. Harness-free: both harnesses use it.
 
 // Paths relative to the dotfiles checkout.
-const BRIEFS = ['claude/daily/templates/ticket-brief.md', 'claude/daily/templates/review-round-brief.md', 'claude/daily/templates/review-brief.md']
+const BRIEFS = ['claude/daily/templates/ticket-brief.md', 'claude/daily/templates/approach-brief.md', 'claude/daily/templates/review-round-brief.md', 'claude/daily/templates/review-brief.md']
 export const CLAUDE_PLAYBOOK = ['claude/daily/commands/run-day.md', ...BRIEFS]
 export const PI_PLAYBOOK = ['pi/prompts/run-day.md', ...BRIEFS]
 
@@ -32,7 +32,7 @@ export function fingerprint(texts: string[]): string {
 }
 
 export function parsePrint(text: string | null): string | null {
-  const line = (text ?? '').split('\n')[0].trim()
+  const line = ((text ?? '').split('\n')[0] ?? '').trim()
   return line === '' ? null : line
 }
 

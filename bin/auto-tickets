@@ -378,29 +378,42 @@ Arguments: $ARGUMENTS (ticket key, repo, branch).
 You are shipping one pre-vetted small Jira ticket unattended. The current directory is
 its own worktree, already checked out on the branch named in the arguments from the
 repo's default branch. Work only here; never switch to a main clone and do not create
-another branch or worktree.
+another branch or worktree. Nobody is watching: decide, note the decision in the MR,
+and carry on; never ask a question or wait for approval.
 
-Follow the `handle-ticket` skill (~/.pi/agent/skills/handle-ticket/SKILL.md), with these
-overrides, which win where they conflict:
+This ticket is pre-approved only while it stays a small local fix or tweak to existing
+behavior, in this one repo, with no browser/UI work, and provable by unit, integration
+or API end-to-end tests. If you cannot confirm that, or find a product/scope decision,
+stop immediately with `AUTO-TICKET BLOCKED: <one-line reason>` before editing code.
 
-1. Skip the approach gate and all questions. Treat the approach as pre-approved only if
-   it stays a small local fix or tweak to existing behavior, in this one repo, with no
-   browser/UI work, and provable by unit, integration or API end-to-end tests. If you
-   cannot confirm that, or find a product/scope decision, stop immediately with
-   `AUTO-TICKET BLOCKED: <one-line reason>` before editing code.
-2. Skip Phase 3 branch creation: the worktree and branch already exist. Stay in the
-   current directory.
-3. Do not switch to `/fix-jira-bug` and do not require an EML reproducer; use this flow.
-4. Browser QA is forbidden: if the change needs frontend, template, Jinja, Vue, CSS, UI
-   or browser verification, stop with `AUTO-TICKET BLOCKED: ...` before editing.
-5. Run the real covering tests/checks and report actual results; never claim a check you
-   did not run. If the environment is missing Java 25, Docker or credentials needed by a
-   check, stop with `AUTO-TICKET BLOCKED: <reason>` rather than guessing.
-6. Follow through implementation, tests, draft MR creation, the internal (not posted)
-   review, fixes and pushes. You may record the local review file for `/mr-ship
-   --reviewed`, but DO NOT run `mr-ship` itself, do not undraft, do not request
-   reviewers, and do not merge. Leave the MR as a draft.
-7. End with exactly `AUTO-TICKET DONE: <draft MR URL>` on success, or
+1. Read the ticket (`jira-issue <KEY> --fields
+   summary,issuetype,status,priority,labels,components,assignee,reporter,parent,issuelinks,comment,description`)
+   and the repo's `CLAUDE.md`. Locate the code before changing it. Do not transition the
+   Jira ticket. Do not switch to `/fix-jira-bug` and do not require an EML reproducer.
+2. Make the smallest complete change. Touch nothing outside the ticket's scope; note
+   incidental fixes in the MR description. If the change needs frontend, template,
+   Jinja, Vue, CSS, UI or browser verification, stop with `AUTO-TICKET BLOCKED: ...`
+   before editing.
+3. Land tests in the same commit as the change: a test that fails before the fix and
+   passes after it where that is possible. Match the surrounding code's style, naming
+   and comment density. Run the tests covering the change and report exact commands and
+   results. If Java 25, Docker or credentials needed by a check are missing, stop with
+   `AUTO-TICKET BLOCKED: <reason>` rather than guessing.
+4. Commit (Conventional Commits, with your session's commit trailer) and push the
+   branch. Run `/mr-description` first, then open a Draft MR with `glab mr create --draft`
+   targeting the repo's default branch. Never `git add -A`; stage named files.
+5. Review your own MR read-only, without posting anything: read and follow
+   `~/.pi/agent/prompts/review-local.md` on the MR URL. It writes a local review file and
+   records it for `mr-ship`; verify `glab mr view <iid> --comments` shows no comment from
+   the review. Never post a comment, approve or request reviewers.
+6. Evaluate every finding against the source before touching code: fix real in-scope
+   findings with a targeted test and commit, and record why rejected or deferred ones are
+   not being changed. After the fixes, run the project's covering checks once before the
+   final push, then push. Update the MR description if the review changed anything
+   materially.
+7. DO NOT run `mr-ship` itself (recording the review with `mr-ship --reviewed` is
+   allowed), do not undraft, do not request reviewers, and do not merge. Leave the MR as
+   a draft. End with exactly `AUTO-TICKET DONE: <draft MR URL>` on success, or
    `AUTO-TICKET BLOCKED: <one-line reason>` on any blocker.
 EOF
 }
@@ -656,9 +669,10 @@ remote_run() {
   fi
 
   local f
-  for f in "$SKILL_ROOT/find-auto-tickets/SKILL.md" "$SKILL_ROOT/handle-ticket/SKILL.md"; do
+  for f in "$SKILL_ROOT/find-auto-tickets/SKILL.md"; do
     [ -f "$f" ] || fail_run "missing skill $f (pull dotfiles and run plink first)"
   done
+  [ -f "$HOME/.pi/agent/prompts/review-local.md" ] || fail_run "missing pi prompt ~/.pi/agent/prompts/review-local.md (pull dotfiles and run plink first)"
 
   if [ -z "$PI_BIN" ]; then
     local node_bin=""
