@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, rmSync, statSync, watch, writeFileSync, type FSWatcher } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, statSync, watch as watchFile, writeFileSync, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -505,6 +505,7 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     if (event.source === "extension") return;
     activity.userWrote = true;
     const text = String((event as { text?: unknown }).text ?? "");
+    if (/^\/start-day(?:\s|$)/.test(text.trim())) autoNameDaySession(pi);
     if (timers.length > 0 || /^\/run-day\b/.test(text.trim())) think("high");
   });
   pi.on("agent_start", () => {
@@ -606,6 +607,27 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
   } as never);
 
   return { stop, active: () => timers.length > 0 };
+}
+
+export function daySessionName(today: string): string {
+  return `day-${today}`;
+}
+
+export function shouldAutoNameDaySession(name: string | undefined): boolean {
+  const current = (name ?? "").trim();
+  return current === "" || /^day-/.test(current);
+}
+
+function autoNameDaySession(pi: ExtensionAPI) {
+  if (process.env.PI_SUBAGENT) return;
+  try {
+    const current = pi.getSessionName?.();
+    if (!shouldAutoNameDaySession(current)) return;
+    const target = daySessionName(paths().today);
+    if (current !== target) pi.setSessionName?.(target);
+  } catch {
+    // Naming must never block input.
+  }
 }
 
 export default function daily(pi: ExtensionAPI) {
@@ -714,7 +736,7 @@ export default function daily(pi: ExtensionAPI) {
     questionTimer.unref?.();
     try {
       // the deck rewrites the card file on an answer: react at once rather than at the next tick
-      questionWatch = watch(queueDir(), checkQuestions);
+      questionWatch = watchFile(queueDir(), checkQuestions);
       questionWatch.on("error", () => questionWatch?.close());
       questionWatch.unref?.();
     } catch {

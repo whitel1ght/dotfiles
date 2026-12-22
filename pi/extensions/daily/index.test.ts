@@ -523,7 +523,9 @@ function fakePi() {
   const commands: Record<string, { handler: (args: string, ctx: unknown) => Promise<void> }> = {};
   const userMessages: { content: string; expand?: boolean }[] = [];
   const thinkingChanges: string[] = [];
+  const namingChanges: string[] = [];
   let thinking = "high";
+  let sessionName: string | undefined;
   const pi = {
     on: (e: string, cb: (event: unknown, ctx: unknown) => unknown) => {
       const previous = handlers[e];
@@ -539,6 +541,11 @@ function fakePi() {
       thinking = level;
       thinkingChanges.push(level);
     },
+    getSessionName: () => sessionName,
+    setSessionName: (name: string) => {
+      sessionName = name;
+      namingChanges.push(name);
+    },
   };
   daily(pi as never);
   handlers.session_start?.({}, ctxFor("sess-1"));
@@ -552,7 +559,12 @@ function fakePi() {
     userMessages,
     thinking: () => thinking,
     thinkingChanges,
+    sessionName: () => sessionName,
+    namingChanges,
     setLevel: (level: string) => void (thinking = level),
+    setName: (name: string | undefined) => {
+      sessionName = name;
+    },
   };
 }
 
@@ -675,6 +687,23 @@ test("thinking: daily default low, high triggers drop back after their turn", as
   assert.equal(thinking(), "low", "the high turn still returns to low");
   await run("stop");
   delete process.env.DOTFILES_DIR;
+  cleanup(root);
+});
+
+test("/start-day auto-names the pi day session when unnamed or already day-*", () => {
+  const { root } = sandbox();
+  const { handlers, sessionName, namingChanges, setName } = fakePi();
+  handlers.input({ source: "user", text: "/start-day --since 2026-01-01" });
+  assert.equal(sessionName(), "day-2026-01-01");
+  assert.deepEqual(namingChanges, ["day-2026-01-01"]);
+  setName("day-22-12-2026");
+  handlers.input({ source: "user", text: "/start-day" });
+  assert.equal(sessionName(), "day-2026-01-01");
+  setName("my custom session");
+  handlers.input({ source: "user", text: "/start-day" });
+  assert.equal(sessionName(), "my custom session", "a custom name is left alone");
+  handlers.input({ source: "user", text: "/start-day-ish" });
+  assert.equal(sessionName(), "my custom session");
   cleanup(root);
 });
 
