@@ -124,6 +124,22 @@ test("the documented approval line and options are exact", () => {
   }
 });
 
+test("caller-supplied option text is validated and shown on the card", () => {
+  const req = freezeRequest({
+    argv: ["kubectl"], ttlMs: 1_000,
+    approveText: "The agent runs read-only dev01 scripts in this session",
+    declineText: "The agent does not run them",
+  }, 0, 1);
+  assert.equal(req.card.options[0], "The agent runs read-only dev01 scripts in this session");
+  assert.equal(req.card.options[1], "The agent does not run them");
+  for (const bad of ["", "x".repeat(121), "caf\u00e9", "line\nbreak", 3]) {
+    assert.throws(
+      () => freezeRequest({ argv: ["kubectl"], ttlMs: 1_000, approveText: bad } as never, 0, 1),
+      code("bad-option"),
+    );
+  }
+});
+
 test("the card shows a lossless JSON argv vector, not shell-quoted text", () => {
   const argv = ["kubectl", "get", "pods --all", "it's", "a\\b", "[x]", " lead"];
   const req = freezeRequest({ argv, ttlMs: 1_000 }, 1_000, 7);
@@ -255,8 +271,7 @@ test("own-words answers, notes, option 2, altered text, CRLF and extra lines ref
   ];
 
   for (const c of cases) {
-    let h: Harness;
-    h = harness({ wait: async (id) => c.make(id) });
+    const h = harness({ wait: async (id) => c.make(id) });
     const out = await h.gate.request({ argv: ["kubectl", "get", "pods"], ttlMs: 1_000 });
     assert.equal(out.kind, "refused", c.name);
     if (out.kind !== "refused") continue;
@@ -374,8 +389,7 @@ test("malformed, missing and synchronously throwing wait adapters never run or s
   ];
 
   for (const c of cases) {
-    let h: Harness;
-    h = harness({ wait: (id) => c.wait(id) as Promise<WaitResult> });
+    const h = harness({ wait: (id) => c.wait(id) as Promise<WaitResult> });
     const out = await h.gate.request({ argv: ["kubectl", "get", "pods"], ttlMs: 1_000 });
     assert.equal(out.kind, "cancelled", c.name);
     if (out.kind === "cancelled") assert.equal(out.reason, "wait-failed", c.name);
@@ -448,8 +462,7 @@ test("an unreadable clock refuses before filing", async () => {
   );
 
   let reads = 0;
-  let h: Harness;
-  h = harness({
+  const h = harness({
     now: () => {
       reads += 1;
       if (reads <= 2) return 1_000;
@@ -607,8 +620,7 @@ test("cancel during filing settles promptly and retires a late card id once", as
 
 test("a late retire failure after cancellation is reported, not hidden", async () => {
   let resolveFile!: (ref: CardRef) => void;
-  let h: Harness;
-  h = harness({
+  const h = harness({
     fileCard: () =>
       new Promise<CardRef>((resolve) => {
         resolveFile = resolve;

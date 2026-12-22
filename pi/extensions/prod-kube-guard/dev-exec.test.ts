@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 
 import {
-  APPROVAL_LINE, createApprovalGate, freezeRequest, isReviewScript, MAX_REVIEW_SCRIPT_BYTES,
+  APPROVAL_LINE, APPROVE_OPTION_TEXT, createApprovalGate, freezeRequest, isReviewScript, MAX_REVIEW_SCRIPT_BYTES,
   SCRIPT_ARG_PREFIX, type Card,
 } from "./approval.ts";
 import childGuard, { CHILD_BLOCK_MESSAGE } from "./child-guard.ts";
@@ -80,7 +80,11 @@ function gated(options: {
   const gate = createApprovalGate({
     now: options.now ?? (() => 1000),
     async fileCard(card) { cards.push(card); calls.push("file"); return { id: `D-${++nextId}` }; },
-    wait: options.wait ?? (async (cardId) => { calls.push("wait"); return { cardId, code: 0, stdout: options.line ?? GOOD }; }),
+    wait: options.wait ?? (async (cardId) => {
+      calls.push("wait");
+      const approve = cards.at(-1)?.options[0] ?? APPROVE_OPTION_TEXT;
+      return { cardId, code: 0, stdout: options.line ?? `answered: 1 — ${approve}\n` };
+    }),
     async retire(id, reason) {
       calls.push("retire"); retired.push({ id, reason });
       if (options.failRetire) throw new Error("secret-retire-error");
@@ -88,7 +92,10 @@ function gated(options: {
     },
     run: (argv, signal) => { calls.push("run"); return child.runner.runApproved(argv, signal); },
   });
-  const workflow = createDevWorkflow(gate, { isSignedIn: () => signedIn });
+  const workflow = createDevWorkflow(gate, {
+    isSignedIn: () => signedIn,
+    runApproved: (argv, signal) => child.runner.runApproved(argv, signal),
+  });
   return { ...child, cards, retired, calls, gate, workflow, setSignedIn: (value: boolean) => { signedIn = value; } };
 }
 async function waitFor(predicate: () => boolean) {
@@ -411,13 +418,14 @@ function wired(options: { waitForDev?: boolean; child?: ReturnType<typeof transp
     async fileCard(card: Card) { cards.push(card); return { id: `D-${++nextId}` }; },
     async wait(cardId: string) {
       if (options.waitForDev && cards.at(-1)?.question.startsWith("Run this exact Python")) return new Promise<never>(() => {});
-      return { cardId, code: 0, signal: null, stdout: GOOD };
+      const approve = cards.at(-1)?.options[0] ?? APPROVE_OPTION_TEXT;
+      return { cardId, code: 0, signal: null, stdout: `answered: 1 — ${approve}\n` };
     },
     async retire(_id: string, reason: string) { retired.push(reason); },
   };
   const gate = createGuardGate(inertOps, login, deck, undefined, undefined, child.runner);
   const p = host();
-  const registration = registerProdKubeGuard(p.pi, { operations: inertOps, gate });
+  const registration = registerProdKubeGuard(p.pi, { operations: inertOps, gate, devRunner: child.runner });
   return { ...p, ...child, registration, gate, loginCalls, cards, retired };
 }
 
@@ -444,9 +452,10 @@ test("owner registration, login isolation, exact schema, nested and child refusa
     assert.equal(tool.exposure, "model-only"); assert.equal(tool.executionMode, "sequential");
     assert.equal(tool.parameters.additionalProperties, false);
     assert.deepEqual(tool.parameters.required, ["script"]);
-    assert.deepEqual(Object.keys(tool.parameters.properties as object), ["script"]);
+    assert.deepEqual(Object.keys(tool.parameters.properties as object), ["script", "readOnly"]);
     const invoke = (params: any, ctx = { mode: "tui", hasUI: true }) => tool.execute("id", params, undefined, undefined, ctx);
-    for (const params of [{}, { script: "" }, { script: SCRIPT, target: "prod01" }, { script: SCRIPT, pod: "ecfx-admin" }, { script: 1 }, { script: "x\0" }]) {
+    for (const params of [{}, { script: "" }, { script: SCRIPT, target: "prod01" }, { script: SCRIPT, pod: "ecfx-admin" },
+      { script: SCRIPT, readOnly: "yes" }, { script: SCRIPT, readOnly: true, pod: "ecfx-admin" }, { script: 1 }, { script: "x\0" }]) {
       assert.equal((await invoke(params)).isError, true);
     }
     for (const ctx of [{ mode: "json", hasUI: true }, { mode: "rpc", hasUI: true }, { mode: "tui", hasUI: false }]) assert.equal((await invoke({ script: SCRIPT }, ctx)).isError, true);
@@ -481,7 +490,59 @@ test("owner registration, login isolation, exact schema, nested and child refusa
   } finally { if (saved === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = saved; }
 });
 
-test("session shutdown, switch and fork cancel dev exec and clear only the in-memory dev sign-in", async () => {
+test("read-only approval asks once per session and later read-only scripts and retries skip the card", async () => {
+  const h = gated();
+  const first = await h.workflow.run(SCRIPT, undefined, { readOnly: true });
+  assert.equal(first.kind, "executed");
+  assert.equal(h.cards.length, 1);
+  assert.match(h.cards[0].question, /read-only dev01/);
+  assert.equal(h.cards[0].options[0], "The agent runs read-only dev01 scripts in this session");
+  assert.match(h.cards[0].context, /nothing runs on this approval/i);
+  assert.match(h.cards[0].context, /PGOPTIONS/);
+  assert.deepEqual(h.calls, ["file", "wait", "run", "retire"]);
+  const execSpec = h.specs.find((spec) => spec.argv.includes("exec"))!;
+  assert.ok(execSpec.argv.includes("PGOPTIONS=-c default_transaction_read_only=on"));
+  assert.match(first.kind === "executed" ? first.content : "", /read-only exec completed under this session's read-only approval/);
+  const retryScript = "# fixed variant\nprint('hello')\n";
+  const beforeSpecs = h.specs.length;
+  const second = await h.workflow.run(retryScript, undefined, { readOnly: true });
+  assert.equal(second.kind, "executed");
+  assert.equal(h.cards.length, 1);
+  assert.ok(h.specs.length > beforeSpecs);
+  assert.equal(h.inputs.at(-1), retryScript);
+  const write = await h.workflow.run(SCRIPT);
+  assert.equal(write.kind, "executed");
+  assert.equal(h.cards.length, 2);
+  const writeExec = h.specs.at(-1)!;
+  assert.equal(writeExec.argv.includes("PGOPTIONS=-c default_transaction_read_only=on"), false);
+});
+
+test("a failed read-only script keeps the approval for the next retry; a declined card does not", async () => {
+  const failed = gated({ transport: transport({ exec: { code: 1, stdout: "hidden" } }) });
+  assert.equal((await failed.workflow.run(SCRIPT, undefined, { readOnly: true })).kind, "blocked");
+  assert.equal(failed.cards.length, 1);
+  const beforeSpecs = failed.specs.length;
+  assert.equal((await failed.workflow.run(`${SCRIPT}# retry\n`, undefined, { readOnly: true })).kind, "blocked");
+  assert.equal(failed.cards.length, 1);
+  assert.ok(failed.specs.length > beforeSpecs);
+  const declined = gated({ wait: async (cardId) => ({ cardId, code: 0, stdout: "answered: 2 — The agent does not run them\n" }) });
+  assert.equal((await declined.workflow.run(SCRIPT, undefined, { readOnly: true })).kind, "blocked");
+  assert.equal(declined.cards.length, 1);
+  assert.equal((await declined.workflow.run(SCRIPT, undefined, { readOnly: true })).kind, "blocked");
+  assert.equal(declined.cards.length, 2);
+});
+
+test("session shutdown, switch and fork cancel dev exec and clear the in-memory dev sign-in and read-only approval", async () => {
+  for (const event of ["session_shutdown", "session_before_switch", "session_before_fork"]) {
+    const h = wired();
+    assert.equal((await h.registration.loginWorkflow.run("dev01")).kind, "completed");
+    assert.equal((await h.registration.devWorkflow.run(SCRIPT, undefined, { readOnly: true })).kind, "executed");
+    const cardsBefore = h.cards.length;
+    h.call(event);
+    assert.equal((await h.registration.loginWorkflow.run("dev01")).kind, "completed");
+    assert.equal((await h.registration.devWorkflow.run(SCRIPT, undefined, { readOnly: true })).kind, "executed");
+    assert.equal(h.cards.length, cardsBefore + 2);
+  }
   for (const event of ["session_shutdown", "session_before_switch", "session_before_fork"]) {
     const h = wired();
     assert.equal((await h.registration.loginWorkflow.run("dev01")).kind, "completed");

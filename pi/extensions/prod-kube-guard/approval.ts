@@ -76,6 +76,8 @@ export type RequestInput = {
   readonly ttlMs: number;
   readonly note?: string;
   readonly question?: string;
+  readonly approveText?: string;
+  readonly declineText?: string;
   /** Show the UTF-8 script encoded in this argv element verbatim, and retire before launch. */
   readonly verbatimScriptIndex?: number;
 };
@@ -150,6 +152,7 @@ export type ApprovalErrorCode =
   | "bad-ttl"
   | "bad-note"
   | "bad-question"
+  | "bad-option"
   | "bad-script"
   | "bad-clock"
   | "aborted";
@@ -244,7 +247,8 @@ export function freezeRequest(
     throw new ApprovalError("unsupported-input", "request requires { argv, ttlMs }");
   }
   for (const key of Object.keys(input)) {
-    if (key !== "argv" && key !== "ttlMs" && key !== "note" && key !== "question" && key !== "verbatimScriptIndex") {
+    if (key !== "argv" && key !== "ttlMs" && key !== "note" && key !== "question" &&
+        key !== "approveText" && key !== "declineText" && key !== "verbatimScriptIndex") {
       throw new ApprovalError(
         "unsupported-input",
         `${key} is not accepted; pass argv, ttlMs and supported card options only`,
@@ -272,6 +276,15 @@ export function freezeRequest(
   if (question !== undefined && (typeof question !== "string" || question.length === 0 || question.length > 200 || !/^[\x20-\x7e]*$/.test(question))) {
     throw new ApprovalError("bad-question", "question must be printable ASCII and 1 to 200 characters");
   }
+  const optionText = (value: unknown, fallback: string, field: string): string => {
+    if (value === undefined) return fallback;
+    if (typeof value !== "string" || value.length === 0 || value.length > 120 || !/^[\x20-\x7e]*$/.test(value)) {
+      throw new ApprovalError("bad-option", `${field} must be printable ASCII and 1 to 120 characters`);
+    }
+    return value;
+  };
+  const approveText = optionText((input as RequestInput).approveText, APPROVE_OPTION_TEXT, "approveText");
+  const declineText = optionText((input as RequestInput).declineText, DECLINE_OPTION_TEXT, "declineText");
   const index = input.verbatimScriptIndex;
   let script: string | undefined;
   if (index !== undefined) {
@@ -281,7 +294,7 @@ export function freezeRequest(
     script = decodeReviewScript(argv[index]);
   }
   const expiresAt = stagedAt + ttlMs;
-  const card = buildCard(requestId, expiresAt, argv, note, question, index, script);
+  const card = buildCard(requestId, expiresAt, argv, note, question, index, script, approveText, declineText);
   return Object.freeze({ requestId, argv, card, ttlMs, stagedAt, expiresAt, retireBeforeRun: script !== undefined });
 }
 
@@ -520,7 +533,7 @@ async function execute(
         retire: retireStatus,
       };
     }
-    if (!isExactApproval(result.stdout)) {
+    if (!isExactApproval(result.stdout, req.card.options[0])) {
       await retireOnce(cardId, "not-option-1");
       return {
         kind: "refused",
@@ -617,21 +630,25 @@ function shellQuote(arg: string): string {
   return /^[A-Za-z0-9_@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
-function kubectlCommandLines(target: string, scriptNote: string): string[] {
+function kubectlCommandLines(target: string, scriptNote: string, extraEnv = ""): string[] {
   const namespace = TARGET_NAMESPACES[target];
   if (namespace === undefined) return [];
   return [
     "# Discovers a running, ready ecfx-admin pod:",
     `kubectl --context ${shellQuote(target)} -n ${shellQuote(namespace)} get pods --field-selector=status.phase=Running -o json`,
     `# ${scriptNote}:`,
-    `kubectl --context ${shellQuote(target)} -n ${shellQuote(namespace)} exec -i <ready ecfx-admin pod> -- env PYTHONPATH=/app python -`,
+    `kubectl --context ${shellQuote(target)} -n ${shellQuote(namespace)} exec -i <ready ecfx-admin pod> -- env PYTHONPATH=/app${extraEnv ? ` ${extraEnv}` : ""} python -`,
   ];
 }
 
 function commandLines(argv: readonly string[], scriptIndex?: number): string[] {
   const [tag, target] = argv;
-  if (tag === "dev01-python-exec" && target === "dev01") {
-    const lines = kubectlCommandLines(target, "Sends the Python script below on stdin");
+  if (tag === "dev01-python-readonly-approval" && target === "dev01") {
+    return ["# Session approval for read-only dev01 Python scripts; nothing runs on this approval."];
+  }
+  if ((tag === "dev01-python-exec" || tag === "dev01-python-exec-readonly") && target === "dev01") {
+    const extraEnv = tag === "dev01-python-exec-readonly" ? "PGOPTIONS='-c default_transaction_read_only=on'" : "";
+    const lines = kubectlCommandLines(target, "Sends the Python script below on stdin", extraEnv);
     if (lines.length > 0) return lines;
   }
   if ((tag === "ecfx-plan-check" || tag === "ecfx-index-build") && target !== undefined) {
@@ -656,11 +673,12 @@ function sqlStatements(argv: readonly string[]): string[] {
 
 function buildCard(
   requestId: number, expiresAt: number, argv: readonly string[], note?: string, question?: string,
-  scriptIndex?: number, script?: string,
+  scriptIndex?: number, script?: string, approveText: string = APPROVE_OPTION_TEXT,
+  declineText: string = DECLINE_OPTION_TEXT,
 ): Card {
   const options = Object.freeze([
-    APPROVE_OPTION_TEXT,
-    DECLINE_OPTION_TEXT,
+    approveText,
+    declineText,
   ]) as readonly [string, string];
   const shownArgv = scriptIndex === undefined ? argv : argv.map((arg, i) =>
     i === scriptIndex ? "script-base64=<omitted; exact source below>" : arg);
@@ -777,9 +795,9 @@ function isCardId(id: string): boolean {
 }
 
 /** Accept the documented line with at most one final LF; reject notes, CRLF and extra lines. */
-function isExactApproval(stdout: string): boolean {
+function isExactApproval(stdout: string, approveText: string): boolean {
   const line = stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
-  return line === APPROVAL_LINE && !line.includes("\r") && !line.includes("\n");
+  return line === `answered: 1 — ${approveText}` && !line.includes("\r") && !line.includes("\n");
 }
 
 function isWaitResult(value: unknown): value is WaitResult {

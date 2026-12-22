@@ -9,8 +9,9 @@ or `dev01`.
 `ecfx_plan_check({ target, largeFirm, smallFirm })` captures the reviewed ECFX-20203
 EXPLAIN plans on exactly `prod01` or `staging01`. `staging_index_build({ action })` and
 `prod_index_build({ action })` accept exactly `inspect`, `build` or `rollback` for their
-fixed target. `dev01_exec({ script })` takes the exact Python source to be reviewed and
-runs only on dev01; writes are allowed.
+fixed target. `dev01_exec({ script, readOnly? })` takes the exact Python source to be reviewed and
+runs only on dev01; writes are allowed, while `readOnly: true` asks once per session and
+runs later read-only scripts and retries without another card.
 The read is owner-TUI-only; sign-in, the plan check, both index builders and dev exec
 additionally require `hasUI` and reject nested calls. Other modes, subagents and codemode
 cannot invoke them.
@@ -63,38 +64,48 @@ change or validate that older path.
 
 ## dev01 Python exec (branch `pi-dev01-exec`, offline-tested only)
 
-`dev01_exec` is an owner-interactive-TUI, `model-only` tool. The agent supplies only
-`{ script: string }`; it cannot choose the context, namespace, pod, executable or env.
-The exact nonempty UTF-8 Python source is limited to 24 KiB and rejected if it contains
-NUL, carriage returns, display/transport control characters or invalid surrogate pairs.
-Line feeds and tabs are allowed. **Dev01 writes are allowed**: no read-only transaction,
-rollback or SQL restrictions are imposed.
+`dev01_exec` is an owner-interactive-TUI, `model-only` tool. The agent supplies
+`{ script: string, readOnly?: boolean }`; it cannot choose the context, namespace, pod,
+executable or env. The exact nonempty UTF-8 Python source is limited to 24 KiB and rejected
+if it contains NUL, carriage returns, display/transport control characters or invalid
+surrogate pairs. Line feeds and tabs are allowed. **Dev01 writes are allowed** for a
+normal call; `readOnly: true` is for scripts that only read.
 
 1. First use the separately approved `duplo_login({ target: "dev01" })` in this session.
    A successful exit records only an in-memory sign-in flag, not credential validity.
    Without it, dev exec refuses before filing a card; session shutdown, switch or fork
    clears it. Signing in to prod01 or staging01 does not satisfy this requirement.
-2. Each request files one four-minute Decisions card naming the fixed context `dev01`,
-   namespace `duploservices-dev01`, the `ecfx-admin` pod-prefix rule, SHA-256 and the
-   **entire source verbatim** in a Markdown fence. The source is agent-proposed; review
-   all of it and any intended writes. Do not put credentials in the script: the card
-   and session may retain its contents. The deck records an option, not the answerer's
-   identity. Only the exact option-1 answer on that card within the lease proceeds.
-   The card must retire successfully before any discovery or exec. If filing fails or
-   is cancelled, a card whose id was not returned could remain open; check the deck.
-3. Trusted code discovers running pods, selects the first sorted, fully ready `ecfx-admin`
-   pod, rechecks the approved source and digest, and sends that source unchanged on stdin:
+2. A write request (`readOnly` absent or false) files one four-minute Decisions card naming
+   the fixed context `dev01`, namespace `duploservices-dev01`, the `ecfx-admin` pod-prefix
+   rule, SHA-256 and the **entire source verbatim** in a Markdown fence. The source is
+   agent-proposed; review all of it and any intended writes. Do not put credentials in the
+   script: the card and session may retain its contents. The deck records an option, not
+   the answerer's identity. Only the exact option-1 answer on that card within the lease
+   proceeds. The card must retire successfully before any discovery or exec. If filing
+   fails or is cancelled, a card whose id was not returned could remain open; check the deck.
+3. For read-only scripts, the first `readOnly: true` call files one session card that
+   approves read-only dev01 scripts for this session. Its option 1 text says it runs
+   read-only dev01 scripts in this session, not one exact command. After approval, later
+   `readOnly: true` calls, including corrections and retries after a failed script, run
+   without another card. Writes still need their own per-script card. Session shutdown,
+   switch or fork clears this approval together with the sign-in.
+4. Trusted code discovers running pods, selects the first sorted, fully ready `ecfx-admin`
+   pod, rechecks the source and digest, and sends that source unchanged on stdin:
 
    ```text
-   kubectl --context dev01 -n duploservices-dev01 exec -i <pod> -- env PYTHONPATH=/app python -
+   kubectl --context dev01 -n duploservices-dev01 exec -i <pod> -- env PYTHONPATH=/app PGOPTIONS='-c default_transaction_read_only=on' python -
    ```
+
+   Read-only scripts add `PGOPTIONS=-c default_transaction_read_only=on` so PostgreSQL
+   connections default to read-only transactions; this is a database guardrail, not a
+   full filesystem/network sandbox.
 
    There is no preflight, automatic login or shell/child fallback. Discovery has a 20 s
    deadline and an 8 MiB capture cap; exec has a 600 s deadline and a shared 64 KiB
    stdout/stderr cap. Transport is `shell:false`, uses the fixed allowlisted environment,
    and kills the local process group on timeout, cancellation or overflow. Cancellation
    after launch cannot guarantee that remote work has stopped or undo writes already made.
-4. Only a fully captured exit-0 run returns stdout, fenced and labelled untrusted dev01
+5. Only a fully captured exit-0 run returns stdout, fenced and labelled untrusted dev01
    output. Stderr, raw errors, partial output and recognizable credential forms are
    suppressed. Credential detection is heuristic, **not a guarantee**: scripts must not
    print secrets. Denial, expiry, cancellation, no ready pod or failure stops the request;

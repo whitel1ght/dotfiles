@@ -20,8 +20,8 @@ import {
 import { resolveProdKubeConfig } from "./config.ts";
 import { createDecideAdapter, type DecideAdapter } from "./deck.ts";
 import {
-  createDevRunner, createDevWorkflow, createNodeDevSpawn, DEV_EXEC_TOOL_NAME, DEV_SCRIPT_INDEX, matchDevVector,
-  type DevRunnerResult,
+  createDevRunner, createDevWorkflow, createNodeDevSpawn, DEV_EXEC_TOOL_NAME, DEV_SCRIPT_INDEX, isReadonlyApprovalVector,
+  matchDevVector, type DevRunnerResult,
 } from "./dev-exec.ts";
 import {
   createLoginRunner,
@@ -119,6 +119,8 @@ export type ProdKubeGuardDeps = {
   readonly planSources?: PlanSources;
   /** Test seam; defaults to the pinned index-build/runner.py. */
   readonly indexRunnerText?: string;
+  /** Direct runner used by session-approved read-only dev01 scripts without a new card. */
+  readonly devRunner?: { runApproved(argv: readonly string[], signal: AbortSignal): Promise<DevRunnerResult> };
 };
 
 export type ProdKubeGuardRegistration = {
@@ -164,6 +166,7 @@ export function realDeps(): ProdKubeGuardDeps {
     gate: createGuardGate(operations, loginRunner, deck, planRunner, indexRunner, devRunner),
     planSources,
     indexRunnerText,
+    devRunner,
   };
 }
 
@@ -186,21 +189,18 @@ export function createGuardGate(
     },
     retire: (cardId: string, reason: string): Promise<void> =>
       deck.retire(cardId, reason),
-    run: (argv: readonly string[], signal: AbortSignal): Promise<unknown> =>
-      matchLoginVector(argv)
-        ? loginRunner.runApproved(argv, signal)
-        : matchPlanVector(argv)
-          ? (planRunner?.runApproved(argv, signal) ?? Promise.resolve(null))
-          : matchIndexVector(argv)
-            ? (indexRunner?.runApproved(argv, signal) ?? Promise.resolve(null))
-            : matchDevVector(argv)
-              ? (devRunner?.runApproved(argv, signal) ?? Promise.resolve(null))
-              : operations.runApproved(argv, signal) as Promise<ApprovedOutcome>,
+    run: (argv: readonly string[], signal: AbortSignal): Promise<unknown> => {
+      if (matchLoginVector(argv)) return loginRunner.runApproved(argv, signal);
+      if (matchPlanVector(argv)) return planRunner?.runApproved(argv, signal) ?? Promise.resolve(null);
+      if (matchIndexVector(argv)) return indexRunner?.runApproved(argv, signal) ?? Promise.resolve(null);
+      if (matchDevVector(argv)) return devRunner?.runApproved(argv, signal) ?? Promise.resolve(null);
+      return operations.runApproved(argv, signal) as Promise<ApprovedOutcome>;
+    },
   });
   return Object.freeze({
     request(input, options) {
-      // A dev runner can never be reached via the ordinary JSON-only card path.
-      if (matchDevVector(input?.argv) && input.verbatimScriptIndex !== DEV_SCRIPT_INDEX) {
+      // Dev exec scripts can never be reached via the ordinary JSON-only card path.
+      if (matchDevVector(input?.argv) && !isReadonlyApprovalVector(input?.argv) && input.verbatimScriptIndex !== DEV_SCRIPT_INDEX) {
         throw new ApprovalError("bad-script", "dev01 requires a verbatim script card");
       }
       return gate.request(input, options);
@@ -228,7 +228,11 @@ export function registerProdKubeGuard(
     ttlMs: deps.ttlMs,
   });
   const loginWorkflow = createLoginWorkflow(deps.gate, deps.ttlMs);
-  const devWorkflow = createDevWorkflow(deps.gate, { isSignedIn: loginWorkflow.hasDevSignIn, ttlMs: deps.ttlMs });
+  const devWorkflow = createDevWorkflow(deps.gate, {
+    isSignedIn: loginWorkflow.hasDevSignIn,
+    ttlMs: deps.ttlMs,
+    runApproved: deps.devRunner?.runApproved,
+  });
   const planWorkflow = createPlanWorkflow(deps.gate, {
     sources: deps.planSources ?? loadPlanSources(),
     ttlMs: deps.ttlMs,
@@ -402,6 +406,7 @@ export function registerProdKubeGuard(
     indexWorkflow.cancel("cancelled");
     prodIndexWorkflow.cancel("cancelled");
     devWorkflow.cancel("cancelled");
+    devWorkflow.forgetReadOnlyApproval();
     loginWorkflow.forgetDevSignIn();
     prodIndexWorkflow.forgetIdentity();
   });
@@ -412,6 +417,7 @@ export function registerProdKubeGuard(
     indexWorkflow.cancel("switched");
     prodIndexWorkflow.cancel("switched");
     devWorkflow.cancel("switched");
+    devWorkflow.forgetReadOnlyApproval();
     loginWorkflow.forgetDevSignIn();
     prodIndexWorkflow.forgetIdentity();
   });
@@ -422,6 +428,7 @@ export function registerProdKubeGuard(
     indexWorkflow.cancel("switched");
     prodIndexWorkflow.cancel("switched");
     devWorkflow.cancel("switched");
+    devWorkflow.forgetReadOnlyApproval();
     loginWorkflow.forgetDevSignIn();
     prodIndexWorkflow.forgetIdentity();
   });
@@ -467,27 +474,34 @@ function devTool(workflow: ReturnType<typeof createDevWorkflow>): ToolDefinition
   return {
     name: DEV_EXEC_TOOL_NAME,
     label: "Approved dev01 Python exec",
-    description: `Run an exact agent-proposed Python script on dev01 only, after a successful dev01 duplo_login in this session and a Decisions card showing the full script and SHA-256. Writes are allowed. The card must be approved and retired before any discovery or exec. Only fully captured successful output returns, fenced as untrusted; recognizable credential patterns, stderr and failures are suppressed. Script limit: ${MAX_REVIEW_SCRIPT_BYTES} UTF-8 bytes. Owner interactive TUI only.`,
+    description: `Run an exact agent-proposed Python script on dev01 only, after a successful dev01 duplo_login in this session. Write scripts get a Decisions card showing the full script and SHA-256. For read-only scripts pass readOnly: true: the first such call asks once per session to allow read-only dev01 scripts, then later readOnly calls (including retries with small fixes) run without another card, with PGOPTIONS default_transaction_read_only=on. Only fully captured successful output returns, fenced as untrusted; recognizable credential patterns, stderr and failures are suppressed. Script limit: ${MAX_REVIEW_SCRIPT_BYTES} UTF-8 bytes. Owner interactive TUI only.`,
     promptSnippet: "Request approval to run an exact Python script on dev01",
     promptGuidelines: [
-      "Use dev01_exec only for requested dev01 work; provide the complete Python script and let the owner review its full Decisions card. It can write and runs with the pod's permissions.",
-      "If dev01_exec is denied, cancelled, times out or fails, stop and do not retry through bash, a child or another tool; do not print credentials.",
+      "Use dev01_exec only for requested dev01 work; provide the complete Python script. Set readOnly: true only for scripts that do not write; the first readOnly call asks once for the session and later readOnly scripts and retries run without another card. Write scripts leave readOnly false and get their own review card.",
+      "If a write dev01_exec card is denied, cancelled, times out or fails, stop and do not retry through bash, a child or another tool; do not print credentials.",
     ],
     parameters: {
       type: "object", additionalProperties: false, required: ["script"],
-      properties: { script: { type: "string", description: "Exact Python source for the owner's review; no target or other arguments." } },
+      properties: {
+        script: { type: "string", description: "Exact Python source for the owner's review; no target or other arguments." },
+        readOnly: { type: "boolean", description: "True only for scripts that do not write. The first true call asks once per session; later readOnly calls run without another card in a read-only PostgreSQL session." },
+      },
     },
     exposure: "model-only",
     executionMode: "sequential",
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
       if (!isOwnerTui(ctx) || ctx.hasUI !== true) return blockedToolResult(DEV_OWNER_MESSAGE, "owner-only");
-      if (!params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).length !== 1 ||
-          !Object.hasOwn(params, "script") || !isReviewScript(params.script)) {
-        return blockedToolResult("Refused: provide exactly one non-empty, display-safe Python script within the size limit. Nothing ran.", "bad-input");
+      if (!params || typeof params !== "object" || Array.isArray(params) ||
+          Object.keys(params).length < 1 || Object.keys(params).length > 2 ||
+          Object.keys(params).some((key) => key !== "script" && key !== "readOnly") ||
+          !Object.hasOwn(params, "script") || !isReviewScript(params.script) ||
+          (Object.hasOwn(params, "readOnly") && typeof params.readOnly !== "boolean")) {
+        return blockedToolResult("Refused: provide exactly one non-empty, display-safe Python script within the size limit, with an optional boolean readOnly. Nothing ran.", "bad-input");
       }
-      const result = await workflow.run(params.script, signal);
+      const readOnly = Object.hasOwn(params, "readOnly") && params.readOnly === true;
+      const result = await workflow.run(params.script, signal, { readOnly });
       if (result.kind === "blocked") return blockedToolResult(result.message, result.reason);
-      return { content: [{ type: "text", text: result.content }], details: { kind: "dev01-exec", cardId: result.cardId } };
+      return { content: [{ type: "text", text: result.content }], details: { kind: "dev01-exec", cardId: result.cardId, readOnly } };
     },
   };
 }
