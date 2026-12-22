@@ -1,5 +1,5 @@
 ---
-description: Mark this session as "the system" session, which reviews ideas from ~/wiki/IDEA.md when it is idle
+description: Mark this session as "the system" session, which runs the monthly subtraction pass and receives the artifacts unpublish idle nudge
 disable-model-invocation: true
 ---
 
@@ -9,18 +9,16 @@ This session is now "the system" session: the parallel session that improves the
 during the day. The daily plugin has recorded it (`~/.local/state/ideas/system.session`); a
 later `/daily:system` in another session moves the mark there.
 
-When this session has been idle for about 15 minutes (no message from the user, no agents
-running), the plugin sends `[ideas] idle review: run /daily:ideas`, once per idle stretch, and
-only when `ideas due` has something. Run `/daily:ideas` then. With no ideas due but pages queued
-on the artifacts site, it sends `[artifacts] unpublish queue: run /daily:unpublish` instead; run
-`/daily:unpublish` then.
+Ideas from `~/wiki/IDEA.md` are reviewed only when the user asks with `/daily:ideas`; nothing
+reviews them automatically. When this session has been idle for about 15 minutes (no message from
+the user, no agents running) and pages queued on the artifacts site wait to be unpublished, the
+plugin sends `[artifacts] unpublish queue: run /daily:unpublish`; run `/daily:unpublish` then.
 
 ## Subtraction pass
 
 Once a month this session subtracts from the harness instead of adding to it: it finds what the
-setup no longer needs and takes it out. Run the pass when this command marks the session, and at
-the first idle review of a month with no page yet; nothing else triggers it, and a day session
-never runs it. If `~/wiki/work/system/subtraction/<YYYY-MM>.md` for this month already exists,
+setup no longer needs and takes it out. Run the pass when this command marks the session; nothing
+else triggers it, and a day session never runs it. If `~/wiki/work/system/subtraction/<YYYY-MM>.md` for this month already exists,
 skip the pass and say so in one line.
 
 The four scans, in this order (paths are in the dotfiles repo, `~/projects/dotfiles`):
@@ -65,5 +63,5 @@ commands, and at most one structural change per pass.
 When the pass is done, reply with one line: `subtraction <YYYY-MM>: <n> items, verdict: <the one
 change>` (`subtraction <YYYY-MM>: nothing found`).
 
-Reply with one line: "This is the system session; I'll review ideas from IDEA.md when idle." A
-subtraction pass that ran in the same turn adds its own line after it.
+Reply with one line: "This is the system session." A subtraction pass that ran in the same turn
+adds its own line after it.

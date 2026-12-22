@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { IDLE_MS, NUDGE_TEXT, PI_NUDGE_TEXT, claimsSystem, claimsSystemPrompt, shouldNudge, systemMarkerPath } from './ideas.ts'
+import { IDLE_MS, claimsSystem, claimsSystemPrompt, shouldNudge, systemMarkerPath } from './ideas.ts'
 
 const base = { isSystem: true, now: 10 * IDLE_MS, lastUserAt: 0, lastTurnEndAt: 0, agentsRunning: 0, waiting: false }
 
@@ -41,10 +41,4 @@ test('not while agents run', async () => {
 
 test('not while a round waits on the user', async () => {
   expect(shouldNudge({ ...base, waiting: true })).toBe(false)
-})
-
-test('the nudge names each harness its own command', async () => {
-  expect(NUDGE_TEXT).toContain('/daily:ideas')
-  expect(PI_NUDGE_TEXT).toContain('/ideas')
-  expect(PI_NUDGE_TEXT.includes('/daily:')).toBe(false)
 })

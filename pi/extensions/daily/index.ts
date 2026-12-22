@@ -16,7 +16,6 @@ import { acquireLock, DayWatcher, INBOX_MS, releaseLock, WATCH_MS, type Exec } f
 import { slackPath } from "./mod/slack.ts";
 import { obligationMarkerPath, obligationsPath, runDayStateDir } from "./mod/obligations.ts";
 import { recheckMarkerPath } from "./mod/waits.ts";
-import { IdeasNudger } from "./ideas.ts";
 import { pruneDayState } from "./prune.ts";
 import { AskBackstop, piSubRunning } from "./ask.ts";
 import { FollowupDelivery, decideList, decisionsSession } from "./followup.ts";
@@ -35,22 +34,6 @@ import {
   widgetLine,
 } from "./question.ts";
 import { PI_PLAYBOOK, UPDATE_ARGS, fingerprint } from "./mod/update.ts";
-
-const IDEAS_MS = 60_000;
-
-/** `ideas due --sync --limit 3` has something; any failure counts as nothing due. */
-function ideasDue(): Promise<boolean> {
-  return new Promise((resolve) => {
-    const bin = existsSync(join(homedir(), ".local/bin/ideas")) ? join(homedir(), ".local/bin/ideas") : "ideas";
-    execFile(bin, ["due", "--sync", "--limit", "3"], { timeout: 30_000 }, (err, stdout) => {
-      try {
-        resolve(!err && (JSON.parse(String(stdout)) as unknown[]).length > 0);
-      } catch {
-        resolve(false);
-      }
-    });
-  });
-}
 
 const MAX_CHARS = 6000;
 const BLOCK_MAX = 3000;
@@ -693,27 +676,6 @@ export default function daily(pi: ExtensionAPI) {
   });
   const watch = registerWatch(pi, () => ui, () => session, think);
 
-  // "the system" session reviews ideas when idle (ideas.ts, mod/ideas.ts)
-  const ideas = new IdeasNudger({
-    now: () => Date.now(),
-    stateHome: () => join(homedir(), ".local", "state"),
-    session: () => session,
-    due: ideasDue,
-    send: (content) =>
-      pi.sendMessage({ customType: "ideas", content, display: true }, { triggerTurn: true, deliverAs: "followUp" }),
-  });
-  pi.on("input", (event) => {
-    try {
-      ideas.onInput(event.text, event.source);
-    } catch {
-      // never lose the user's input because the ideas mark failed
-    }
-  });
-  pi.on("agent_start", () => ideas.onAgentStart());
-  pi.on("agent_end", () => ideas.onAgentEnd());
-  const ideasTimer = setInterval(() => void ideas.tick().catch(() => {}), IDEAS_MS);
-  ideasTimer.unref?.();
-
   // Every session's questions go to the decisions deck (ask.ts, mod/ask.ts); subagents ask nobody.
   let followupTimer: ReturnType<typeof setInterval> | undefined;
   let questionTimer: ReturnType<typeof setInterval> | undefined;
@@ -823,7 +785,6 @@ export default function daily(pi: ExtensionAPI) {
 
   pi.on("session_shutdown", () => {
     watch.stop();
-    clearInterval(ideasTimer);
     clearInterval(followupTimer);
     clearInterval(questionTimer);
     questionWatch?.close();

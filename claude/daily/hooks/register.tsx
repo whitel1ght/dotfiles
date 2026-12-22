@@ -15,7 +15,7 @@ import { agentRows, formatAgents, isFullWake, outstanding, parseGraphics, parseL
 import type { AgentRow } from '../mod/wake.ts'
 import type { InboxState, RunItem, ViewState } from '../mod/types.ts'
 import { joinRows, newlyNeedsYou, panelGroups, statusLine } from '../mod/view.ts'
-import { NUDGE_TEXT, claimsSystem, claimsSystemPrompt, shouldNudge, systemMarkerPath } from '../mod/ideas.ts'
+import { claimsSystem, claimsSystemPrompt, shouldNudge, systemMarkerPath } from '../mod/ideas.ts'
 import { ARTIFACTS_QUEUE, pickNudge } from '../mod/unpublish.ts'
 import { BUSY_PROMPT, nextAgentAt, nextNudged, shouldNudgeBusy } from '../mod/busy.ts'
 import { nextPlanLines, planPrompt, untracked } from '../mod/planlines.ts'
@@ -47,8 +47,7 @@ const FRICTION = 'F="$(command -v friction || echo "$HOME/.local/bin/friction")"
 const LID = ['/usr/sbin/ioreg', '-r', '-k', 'AppleClamshellState', '-d', '1']
 const SYSTEM_STATE = ['/usr/bin/pmset', '-g', 'systemstate']
 const COLD_RELAY = 'daily: relayed past the cold-cache guard'
-const IDEAS_MS = 60_000
-const IDEAS_DUE = 'I="$(command -v ideas || echo "$HOME/.local/bin/ideas")"; [ -x "$I" ] && exec "$I" due --sync --limit 3 || echo "[]"'
+const SYSTEM_IDLE_MS = 60_000
 const BLIND_PROBES = 3
 const DECIDE_LIST = 'D="$(command -v decide || echo "$HOME/.local/bin/decide")"; [ -x "$D" ] && exec "$D" list --json || true'
 const EMPTY: ViewState = { active: false, status: '', groups: [] }
@@ -178,8 +177,8 @@ async function restartIfAsked($: EngineInterface, when: RestartWhen, known?: Day
   }
 }
 
-// The system session (marked by /daily:system) reviews ideas when idle (mod/ideas.ts): one nudge
-// per idle stretch, then none until the user writes again.
+// The system session (marked by /daily:system) gets one idle nudge per idle stretch when the
+// artifacts unpublish queue is not empty, then none until the user writes again (mod/ideas.ts).
 const idle = { lastUserAt: 0, lastTurnEndAt: 0, waiting: false, isChecking: false }
 
 // When this process's mod started. Within RESPAWN_GRACE_MS of it, a tick still counts as the
@@ -206,7 +205,7 @@ async function claimSystem($: EngineInterface) {
   }
 }
 
-async function nudgeIdeas($: EngineInterface) {
+async function nudgeUnpublish($: EngineInterface) {
   if (idle.isChecking) return
   idle.isChecking = true
   try {
@@ -216,21 +215,15 @@ async function nudgeIdeas($: EngineInterface) {
     const now = await $.clock.now()
     if (!shouldNudge({ isSystem, now, lastUserAt: idle.lastUserAt, lastTurnEndAt: idle.lastTurnEndAt, agentsRunning: running, waiting: idle.waiting })) return
     const userAt = idle.lastUserAt
-    const ran = await $.process.run(['/bin/sh', '-c', IDEAS_DUE], { timeoutMs: 30_000 })
-    const ideas = ran.exitCode === 0 ? ran.stdout : ''
-    let pages: string | null = null
-    if (pickNudge(ideas, null, NUDGE_TEXT) === null) {
-      const q = await $.process.run(['/bin/sh', '-c', ARTIFACTS_QUEUE], { timeoutMs: 30_000 })
-      pages = q.exitCode === 0 ? q.stdout : null
-    }
-    const text = pickNudge(ideas, pages, NUDGE_TEXT)
+    const q = await $.process.run(['/bin/sh', '-c', ARTIFACTS_QUEUE], { timeoutMs: 30_000 })
+    const text = pickNudge(q.exitCode === 0 ? q.stdout : null)
     if (text === null) return
-    // the user may have written while `ideas due` or `artifacts-site queue` ran
+    // the user may have written while `artifacts-site queue` ran
     if (idle.waiting || idle.lastUserAt !== userAt) return
     idle.waiting = true
-    void $.prompt.submit({ text }).catch(() => $.ui.toast('daily ideas: prompt submit failed'))
+    void $.prompt.submit({ text }).catch(() => $.ui.toast('daily unpublish: prompt submit failed'))
   } catch (err) {
-    $.ui.log(`daily ideas: idle check failed: ${err instanceof Error ? err.message : String(err)}`)
+    $.ui.log(`daily unpublish: idle check failed: ${err instanceof Error ? err.message : String(err)}`)
   } finally {
     idle.isChecking = false
   }
@@ -769,8 +762,8 @@ export const register: Register = on => {
     })
     idle.lastUserAt = await $.clock.now()
     boot.startedAt = idle.lastUserAt
-    $.clock.every(IDEAS_MS, () => {
-      void nudgeIdeas($)
+    $.clock.every(SYSTEM_IDLE_MS, () => {
+      void nudgeUnpublish($)
     })
     $.clock.every(FOLLOWUP_MS, () => {
       void deliverFollowups($)

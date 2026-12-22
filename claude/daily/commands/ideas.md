@@ -1,5 +1,5 @@
 ---
-description: Review ideas from ~/wiki/IDEA.md in "the system" session — check each against the setup and the web, then bring short proposals and questions and wait. Runs on the idle nudge or when the user asks.
+description: Review ideas from ~/wiki/IDEA.md — check each against the setup and the web, then bring short proposals and questions and wait. Runs when the user asks.
 argument-hint: "[I-NNN ...]"
 ---
 
@@ -7,8 +7,7 @@ argument-hint: "[I-NNN ...]"
 
 Arguments: $ARGUMENTS (optional idea ids, `I-NNN`)
 
-This runs in "the system" session (`/daily:system`), when the plugin's idle nudge arrives
-(`[ideas] idle review: run /daily:ideas`) or when the user runs `/daily:ideas`. It reviews ideas
+This runs when the user runs `/daily:ideas` (or `/daily:ideas I-012 I-020`). It reviews ideas
 from the user's ideas file and brings back short proposals and questions, then waits.
 
 Never edit `~/wiki/IDEA.md`: it is the user's. The memory copy under `~/wiki/work/ideas/` is

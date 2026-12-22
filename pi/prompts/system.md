@@ -1,24 +1,18 @@
 ---
-description: Mark this session as "the system" session, which reviews ideas from ~/wiki/IDEA.md when it is idle
+description: Mark this session as "the system" session, which runs the monthly subtraction pass
 ---
 
 # The system session
 
 This session is now "the system" session: the parallel session that improves the user's setup
-during the day. The daily extension has recorded it (`~/.local/state/ideas/system.session`); a
-later `/system` in another session moves the mark there.
-
-When this session has been idle for about 15 minutes (no message from the user, no turn
-running), the extension sends `[ideas] idle review: read ~/.pi/agent/prompts/ideas.md and follow
-it`, once per idle stretch, and only when `ideas due` has something. Follow that file then (it is
-the `/ideas` prompt).
+during the day. Ideas from `~/wiki/IDEA.md` are reviewed only when the user asks with `/ideas`;
+nothing reviews them automatically.
 
 ## Subtraction pass
 
 Once a month this session subtracts from the harness instead of adding to it: it finds what the
-setup no longer needs and takes it out. Run the pass when this prompt marks the session, and at
-the first idle review of a month with no page yet; nothing else triggers it, and a day session
-never runs it. If `~/wiki/work/system/subtraction/<YYYY-MM>.md` for this month already exists,
+setup no longer needs and takes it out. Run the pass when this prompt marks the session; nothing
+else triggers it, and a day session never runs it. If `~/wiki/work/system/subtraction/<YYYY-MM>.md` for this month already exists,
 skip the pass and say so in one line.
 
 The four scans, in this order (paths are in the dotfiles repo, `~/projects/dotfiles`):
@@ -63,5 +57,5 @@ commands, and at most one structural change per pass.
 When the pass is done, reply with one line: `subtraction <YYYY-MM>: <n> items, verdict: <the one
 change>` (`subtraction <YYYY-MM>: nothing found`).
 
-Reply with one line: "This is the system session; I'll review ideas from IDEA.md when idle." A
-subtraction pass that ran in the same turn adds its own line after it.
+Reply with one line: "This is the system session." A subtraction pass that ran in the same turn
+adds its own line after it.
