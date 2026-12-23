@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { AskBackstop, piSubRunning } from "./ask.ts";
-import { ASK_NUDGE, BUSY_NOTE, FORM_DENY } from "./mod/ask.ts";
+import { ASK_NUDGE, BUSY_NOTE, FORM_DENY, TELL_DENY } from "./mod/ask.ts";
 
 function setup(agents = 0) {
   const notes: string[] = [];
@@ -25,6 +25,15 @@ test("the question form is blocked and points to the deck", () => {
   const { ask } = setup();
   assert.deepEqual(ask.onToolCall("ask_user_question"), { block: true, reason: FORM_DENY });
   assert.equal(ask.onToolCall("bash"), undefined);
+});
+
+test("tell_user is refused outside a user turn", () => {
+  const t = setup();
+  assert.deepEqual(t.ask.onToolCall("mcp__decisions__tell_user"), { block: true, reason: TELL_DENY });
+  t.ask.onInput("interactive", undefined);
+  assert.equal(t.ask.onToolCall("mcp__decisions__tell_user"), undefined);
+  t.ask.onAgentEnd(said("Merged."));
+  assert.deepEqual(t.ask.onToolCall("mcp__decisions__tell_user"), { block: true, reason: TELL_DENY });
 });
 
 test("input during a run or beside running agents gets the tell_user note", () => {

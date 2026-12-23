@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { ASK_NUDGE, BUSY_NOTE, FORM_DENY, FORM_TOOLS, isBusyPrompt, nextAsk, shouldNudgeAsk } from "./mod/ask.ts";
+import { ASK_NUDGE, BUSY_NOTE, FORM_DENY, FORM_TOOLS, TELL_DENY, TELL_USER, isBusyPrompt, nextAsk, shouldNudgeAsk } from "./mod/ask.ts";
 
 // This session's pi-sub agents still running: a meta.json it owns and no exit.json yet (the layout
 // of pi/extensions/pi-sub/state.ts, read here rather than imported across extensions).
@@ -65,14 +65,17 @@ export class AskBackstop {
 
   onToolCall(toolName: string): { block: true; reason: string } | undefined {
     if ((FORM_TOOLS as readonly string[]).includes(toolName)) return { block: true, reason: FORM_DENY };
+    if (toolName === TELL_USER && !this.state.user) return { block: true, reason: TELL_DENY };
     this.state = nextAsk(this.state, "tool", toolName);
     return undefined;
   }
 
   onAgentEnd(messages: readonly Message[]) {
     const text = lastAssistantText(messages);
-    if (!shouldNudgeAsk({ isMain: true, reason: "answer", text, ...this.state })) return;
-    this.state = nextAsk(this.state, "nudged");
-    this.deps.nudge(ASK_NUDGE);
+    if (shouldNudgeAsk({ isMain: true, reason: "answer", text, ...this.state })) {
+      this.state = nextAsk(this.state, "nudged");
+      this.deps.nudge(ASK_NUDGE);
+    }
+    this.state = nextAsk(this.state, "end");
   }
 }

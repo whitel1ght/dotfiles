@@ -17,6 +17,9 @@ export const FORM_DENY =
 export const BUSY_NOTE =
   '[decisions] The user sent this while you were busy (a turn or agents still running). When you answer it, give the answer in the chat and also file it with tell_user (decisions MCP; in Claude Code load it with ToolSearch select:mcp__decisions__tell_user), so it waits for them in the deck.'
 
+export const TELL_DENY =
+  'tell_user files an answer card to a question the user asked you, and no user message has arrived since your last reply, so there is nothing to answer: ask through ask_user instead (decisions MCP; day session: decide add). tell_user never asks a question.'
+
 export const ASK_NUDGE =
   '[decisions] Your last message asks the user something, but no card is open for it. File it with ask_user (decisions MCP; in Claude Code load it with ToolSearch select:mcp__decisions__ask_user,mcp__decisions__wait_for_answer), then say one line: "asked in decisions: D-<n>". A tell_user card is an answer, not a question, and has no options; before naming a card pending, check `decide list --json` shows it open. If it needs no answer, or the decisions tools are not there, carry on.'
 
@@ -55,10 +58,16 @@ export function shouldNudgeAsk(t: AskTurn): boolean {
   return t.isMain && t.reason === 'answer' && !t.asked && !t.nudged && endsWithQuestion(t.text)
 }
 
-export type AskState = { asked: boolean; nudged: boolean }
+export type AskState = {
+  asked: boolean
+  nudged: boolean
+  // the user wrote since the last reply ended (a told answer needs one)
+  user: boolean
+}
 
-export function nextAsk(s: AskState, what: 'user' | 'tool' | 'nudged', tool = ''): AskState {
-  if (what === 'user') return { asked: false, nudged: false }
+export function nextAsk(s: AskState, what: 'user' | 'tool' | 'nudged' | 'end', tool = ''): AskState {
+  if (what === 'user') return { asked: false, nudged: false, user: true }
+  if (what === 'end') return { ...s, user: false }
   if (what === 'nudged') return { ...s, nudged: true }
   return tool === ASK_USER ? { ...s, asked: true } : s
 }

@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { ASK_NUDGE, ASK_USER, BUSY_NOTE, FORM_DENY, FORM_TOOLS, TELL_USER, endsWithQuestion, isBusyPrompt, nextAsk, shouldNudgeAsk } from './ask.ts'
+import { ASK_NUDGE, ASK_USER, BUSY_NOTE, FORM_DENY, FORM_TOOLS, TELL_DENY, TELL_USER, endsWithQuestion, isBusyPrompt, nextAsk, shouldNudgeAsk } from './ask.ts'
 
 test('the decisions tools have the same name in Claude Code and pi', async () => {
   expect(ASK_USER).toBe('mcp__decisions__ask_user')
@@ -45,9 +45,12 @@ test('not when the turn filed a card, was a subagent, or did not end with an ans
 })
 
 test('the user writing starts a fresh stretch; a nudge or a filed card ends it', async () => {
-  const fresh = { asked: false, nudged: false }
-  expect(nextAsk(fresh, 'tool', ASK_USER)).toEqual({ asked: true, nudged: false })
+  const fresh = { asked: false, nudged: false, user: false }
+  const asked = { asked: false, nudged: false, user: true }
+  expect(nextAsk(fresh, 'tool', ASK_USER)).toEqual({ asked: true, nudged: false, user: false })
   expect(nextAsk(fresh, 'tool', 'Bash')).toEqual(fresh)
-  expect(nextAsk({ asked: true, nudged: true }, 'user')).toEqual(fresh)
-  expect(nextAsk(fresh, 'nudged')).toEqual({ asked: false, nudged: true })
+  expect(nextAsk({ asked: true, nudged: true, user: false }, 'user')).toEqual(asked)
+  expect(nextAsk(asked, 'nudged')).toEqual({ asked: false, nudged: true, user: true })
+  expect(nextAsk(asked, 'end')).toEqual(fresh)
+  expect(TELL_DENY).toContain('tell_user never asks')
 })

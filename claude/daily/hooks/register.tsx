@@ -23,7 +23,7 @@ import { formatSlot, parseClock, parseSlot, slackDue, slackPath, slackPrompt } f
 import { CLAUDE_PLAYBOOK, UPDATE_ARGS, fingerprint, parsePrint, playbookPath, shouldResume } from '../mod/update.ts'
 import { RESTART_ARGS, restartFor, restartPath } from '../mod/restart.ts'
 import type { RestartWhen } from '../mod/restart.ts'
-import { ASK_NUDGE, BUSY_NOTE, FORM_DENY, FORM_TOOLS, isBusyPrompt, nextAsk, shouldNudgeAsk } from '../mod/ask.ts'
+import { ASK_NUDGE, BUSY_NOTE, FORM_DENY, FORM_TOOLS, TELL_DENY, TELL_USER, isBusyPrompt, nextAsk, shouldNudgeAsk } from '../mod/ask.ts'
 import { FOLLOWUP_MS, followupPrompt, parseCards, pendingFollowups } from '../mod/followup.ts'
 import {
   dueOrOverdueObligations,
@@ -237,7 +237,7 @@ const busy = { nudged: false, inTurn: false, lastAgentAt: 0 }
 const plan = { seen: [] as string[] }
 
 // Every session, not only the day's: questions go to the decisions deck (mod/ask.ts).
-let ask = { asked: false, nudged: false }
+let ask = { asked: false, nudged: false, user: false }
 
 // Every session: the user's follow-ups on its answer cards come back as a prompt, once each
 // (mod/followup.ts). A failing or missing decide is no follow-ups. /clear gives the session a new
@@ -847,12 +847,14 @@ export const register: Register = on => {
         ask = nextAsk(ask, 'nudged')
         $.clock.after(0, () => void $.prompt.submit({ text: ASK_NUDGE }).catch(() => $.ui.toast('daily: the ask_user nudge failed')))
       }
+      ask = nextAsk(ask, 'end')
     }
     return r
   })
 
   on('tool.call', async ($, e, next) => {
     if ((FORM_TOOLS as readonly string[]).includes(e.tool)) return { deny: FORM_DENY }
+    if (e.tool === TELL_USER && !ask.user) return { deny: TELL_DENY }
     ask = nextAsk(ask, 'tool', e.tool)
     return next(e)
   })
