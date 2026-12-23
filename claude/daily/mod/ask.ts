@@ -18,7 +18,7 @@ export const BUSY_NOTE =
   '[decisions] The user sent this while you were busy (a turn or agents still running). When you answer it, give the answer in the chat and also file it with tell_user (decisions MCP; in Claude Code load it with ToolSearch select:mcp__decisions__tell_user), so it waits for them in the deck.'
 
 export const ASK_NUDGE =
-  '[decisions] Your last message asks the user something, but no card is open for it. File it with ask_user (decisions MCP; in Claude Code load it with ToolSearch select:mcp__decisions__ask_user,mcp__decisions__wait_for_answer), then say one line: "asked in decisions: D-<n>". If it needs no answer, or the decisions tools are not there, carry on.'
+  '[decisions] Your last message asks the user something, but no card is open for it. File it with ask_user (decisions MCP; in Claude Code load it with ToolSearch select:mcp__decisions__ask_user,mcp__decisions__wait_for_answer), then say one line: "asked in decisions: D-<n>". A tell_user card is an answer, not a question, and has no options; before naming a card pending, check `decide list --json` shows it open. If it needs no answer, or the decisions tools are not there, carry on.'
 
 export function isBusyPrompt(s: { inTurn: boolean; agentsRunning: number }): boolean {
   return s.inTurn || s.agentsRunning > 0

@@ -48,6 +48,9 @@ Global instructions applied across all projects. Keep this short — project-lev
   inside an option or a sentence: the deck shows it whole and copies it with `c`.
 - When you answer a question I sent while you were busy (mid-task, agents running), give the
   answer in the chat and also file it with `tell_user`, so it waits for me in the deck.
+  `tell_user` only answers: its card has no options and leaves the deck once I mark it seen, so
+  never use it to ask me something — that is `ask_user` (day session: `decide add`) only. Call
+  a card pending only when `decide list` shows it.
 - When a plan or artifact already names the next step, do that step; ask only about a
   decision it leaves open, after the work, not in place of it.
 

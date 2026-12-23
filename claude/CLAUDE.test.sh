@@ -52,6 +52,8 @@ has "$questions" "goes in its own fenced block in the card's Context" "commands 
 has "$questions" "Never write I," "no first person in options"
 has "$questions" "when I answer in the chat, \`withdraw\` the card" "an answer in the chat withdraws the card"
 has "$questions" "also file it with \`tell_user\`" "a late answer also goes to the deck"
+has "$questions" "never use it to ask me something" "tell_user is not a question card"
+has "$questions" "a card pending only when \`decide list\` shows it" "check the deck before calling a card pending"
 has "$questions" "already names the next step, do that step" "F-081 do the named next step"
 has "$(section "$MD" Secrets)" 'right: `curl -H "PRIVATE-TOKEN: $(secret NAME)" …`; wrong: `secret NAME`' "F-013 secret example"
 has "$(section "$MD" Artifacts)" "never resend the refused content unchanged" "F-028 merge onto the live version"

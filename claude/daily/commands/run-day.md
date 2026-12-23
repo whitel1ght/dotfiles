@@ -317,6 +317,7 @@ EOF
 
 - Every option names who acts: `The agent …` for this session's work, `You … in the GitLab UI` for the user's own. Never I, me, my or we in an option; a command the user must run goes in a fenced block in the context.
 - Set the item's `needs_you=yes`, and write one line in the thread: `decision D-<n> queued: <question>`. Never ask the question in the thread and never wait: continue with other items.
+- Only `decide add` puts a question on the deck. `tell_user` files an answer card (no options, gone once the user marks it seen), so never file a decision with it, and call a decision pending only when `decide list` shows it open.
 - Recommend when one option is clearly better, and say why in the context.
 - A decision that stops mattering (the reviewer resolved it, the MR merged, the item went another way): `decide withdraw <id> "<reason>"` and `decide close <id>`; clear `needs_you` when nothing else is open for the item.
 - The user answers in the popup (tmux prefix `y`). The answer arrives as an inbox message of kind `decision` or `clarify` (section 7).
