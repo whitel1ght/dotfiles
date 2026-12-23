@@ -1,5 +1,8 @@
 {
   "widget": {
     "visible": false
+  },
+  "contextInjection": {
+    "enabled": false
   }
 }
