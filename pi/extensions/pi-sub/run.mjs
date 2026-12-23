@@ -10,6 +10,7 @@ import { existsSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 import { finalReport, LineBuffer } from "./events.ts";
+import { fallbackArgv, FALLBACK_MODEL, isQuotaFailure } from "./fallback.ts";
 import { atomicWrite, validOwnerSession } from "./state.ts";
 
 const dir = process.argv[2];
@@ -38,26 +39,15 @@ function completionOwner() {
 }
 
 const piBin = process.env.PI_SUB_PI_BIN ?? "pi";
-const out = openSync(join(dir, "events.jsonl"), "w");
+let out;
 const err = openSync(join(dir, "stderr.log"), "w");
-
-const child = spawn(piBin, meta.argv.slice(1), {
-  cwd: meta.cwd,
-  stdio: ["ignore", "pipe", err],
-});
+const stopPath = join(dir, "stop-request.json");
 
 // events.jsonl keeps one record per real step, never the streaming deltas:
 // message_update carries every text/thinking chunk (45 MB for one agent),
 // while message_end already has the assembled text, which is all result.md
 // and the live activity need. Everything else is teed verbatim, line by line.
 const lines = new LineBuffer();
-child.stdout.setEncoding("utf8");
-// A stream error here (the child never came up) must not be unhandled: the
-// 'error'/'close' handlers below still write result.md and exit.json.
-child.stdout.on("error", () => {});
-child.stdout.on("data", (chunk) => {
-  for (const line of lines.push(chunk)) writeEvent(line);
-});
 
 function writeEvent(line) {
   try {
@@ -70,55 +60,103 @@ function writeEvent(line) {
 
 // A SIGTERM to the process group reaches the child too; we forward nothing
 // extra and stay alive so the close handler below can still record the exit.
-process.on("SIGTERM", () => {});
 
 // Exactly one terminal record: the 'error' path (pi missing, bad cwd) marks
 // the run ended, so the 'close' that Node still fires (code -2) cannot write
 // a second, conflicting exit.json.
 let ended = false;
 
-child.on("error", (err) => {
-  if (ended) return;
-  ended = true;
-  // result.md first, then exit.json last: its presence is what pollers
-  // treat as "the run ended", so the agent never looks running forever.
-  atomicWrite(join(dir, "result.md"), "");
-  const owner = completionOwner();
-  const exit = { code: null, signal: null, ended_at: new Date().toISOString(), how: "failed", reason: "error", error: `Cannot start pi (${err.code ?? "unknown"})`, ...(owner ? { owner_session: owner } : {}) };
-  atomicWrite(join(dir, "exit.json"), `${JSON.stringify(exit, null, 2)}\n`);
-  process.exit(1);
-});
+function startChild() {
+  let childEnded = false;
+  const child = spawn(piBin, meta.argv.slice(1), {
+    cwd: meta.cwd,
+    stdio: ["ignore", "pipe", err],
+  });
+  // Created after the child exists so a poller never thinks the run started
+  // before the child it is about to signal is alive.
+  if (out === undefined) out = openSync(join(dir, "events.jsonl"), "w");
 
-child.on("close", (code, signal) => {
-  if (ended) return;
-  ended = true;
-  // A last record without its LF still belongs to the run.
-  for (const line of lines.flush()) writeEvent(line);
-  const events = readEvents(join(dir, "events.jsonl"));
-  const report = finalReport(events);
-  atomicWrite(join(dir, "result.md"), report.text);
-  const stopPath = join(dir, "stop-request.json");
-  let how = "failed";
-  let by;
-  let reason;
-  if (existsSync(stopPath)) {
-    how = "stopped";
-    by = readStopBy(stopPath);
-  } else if (signal) {
-    reason = "interrupted";
-  } else if (code !== 0) {
-    reason = "error";
-  } else if (report.reason) {
-    reason = report.reason;
-  } else {
-    how = "done";
-  }
-  const owner = completionOwner();
-  const exit = { code, signal, ended_at: new Date().toISOString(), how, by, reason, ...(owner ? { owner_session: owner } : {}) };
-  // exit.json goes last: its presence is what pollers treat as "the run ended".
-  atomicWrite(join(dir, "exit.json"), `${JSON.stringify(exit, null, 2)}\n`);
-  process.exit(how === "failed" ? code || 1 : code ?? 1);
-});
+  child.stdout.setEncoding("utf8");
+  // A stream error here (the child never came up) must not be unhandled: the
+  // 'error'/'close' handlers below still write result.md and exit.json.
+  child.stdout.on("error", () => {});
+  child.stdout.on("data", (chunk) => {
+    for (const line of lines.push(chunk)) writeEvent(line);
+  });
+
+  child.on("error", (err) => {
+    if (ended || childEnded) return;
+    childEnded = true;
+    ended = true;
+    // result.md first, then exit.json last: its presence is what pollers
+    // treat as "the run ended", so the agent never looks running forever.
+    atomicWrite(join(dir, "result.md"), "");
+    const owner = completionOwner();
+    const exit = { code: null, signal: null, ended_at: new Date().toISOString(), how: "failed", reason: "error", error: `Cannot start pi (${err.code ?? "unknown"})`, ...(owner ? { owner_session: owner } : {}) };
+    atomicWrite(join(dir, "exit.json"), `${JSON.stringify(exit, null, 2)}\n`);
+    process.exit(1);
+  });
+
+  child.on("close", (code, signal) => {
+    if (ended || childEnded) return;
+    childEnded = true;
+    // A last record without its LF still belongs to the run.
+    for (const line of lines.flush()) writeEvent(line);
+    const events = readEvents(join(dir, "events.jsonl"));
+    const report = finalReport(events);
+    let current = meta;
+    try {
+      current = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) ?? meta;
+    } catch {
+      // Keep the launch snapshot when meta.json cannot be re-read.
+    }
+    const baseModel = typeof current.model === "string"
+      ? current.model.replace(/:(off|minimal|low|medium|high|xhigh|max)$/, "")
+      : "";
+    if (
+      !existsSync(stopPath) &&
+      !signal &&
+      report.reason === "error" &&
+      baseModel !== FALLBACK_MODEL &&
+      isQuotaFailure(events)
+    ) {
+      meta = {
+        ...current,
+        model: FALLBACK_MODEL,
+        fallback_from: current.model,
+        argv: fallbackArgv(Array.isArray(current.argv) ? current.argv : meta.argv),
+      };
+      atomicWrite(join(dir, "meta.json"), `${JSON.stringify(meta, null, 2)}\n`);
+      startChild();
+      return;
+    }
+    ended = true;
+    atomicWrite(join(dir, "result.md"), report.text);
+    let how = "failed";
+    let by;
+    let reason;
+    if (existsSync(stopPath)) {
+      how = "stopped";
+      by = readStopBy(stopPath);
+    } else if (signal) {
+      reason = "interrupted";
+    } else if (code !== 0) {
+      reason = "error";
+    } else if (report.reason) {
+      reason = report.reason;
+    } else {
+      how = "done";
+    }
+    const owner = completionOwner();
+    const exit = { code, signal, ended_at: new Date().toISOString(), how, by, reason, ...(owner ? { owner_session: owner } : {}) };
+    // exit.json goes last: its presence is what pollers treat as "the run ended".
+    atomicWrite(join(dir, "exit.json"), `${JSON.stringify(exit, null, 2)}\n`);
+    process.exit(how === "failed" ? code || 1 : code ?? 1);
+  });
+}
+
+process.on("SIGTERM", () => {});
+startChild();
 
 // A malformed or half-written stop request must not keep exit.json from
 // being written: fall back to how "stopped" with no by.

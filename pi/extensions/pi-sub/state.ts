@@ -34,6 +34,8 @@ export type Meta = {
   max_minutes: number;
   /** Time the machine slept while the agent ran; the hard timeout does not count it. */
   asleep_ms?: number;
+  /** Model this run started on when the quota fallback switched it. */
+  fallback_from?: string;
   argv: string[];
 };
 

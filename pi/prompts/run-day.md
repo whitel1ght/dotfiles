@@ -17,7 +17,8 @@ The day runs one model pair, not a per-piece choice: this session orchestrates o
 `qwen-token-plan/qwen4-max` (the settings default; if the session is on another model, ask the
 user to switch with `/model` before starting), and children run on `openai/gpt-6.1-terra`
 (implementation and complex pieces, `:max` when complex) or `openai/gpt-6-luna` (bounded work,
-review rounds, drafting) — never deepseek (user rule, 2026-12-14;
+review rounds, drafting); when a child ends on a quota/rate-limit error, pi-sub retries the
+same task once on `opencode-go/deepseek-v4.1-flash` automatically (user rule, 2026-12-23;
 `~/.pi/agent/model-selection.md`, § The daily session).
 
 ## Paths
@@ -293,8 +294,10 @@ has an `agent=<id>`:
    into `~/.local/state/run-day/scratch/approach-brief-<key>.md`, replacing every `{{TOKEN}}`
    (`grep -c '{{' <file>` must print 0), and launch a read-only `researcher` on the day's child
    models: `subagent({role:"researcher", model:"openai/gpt-6.1-terra:max", task:<the brief text>, cwd:<worktree>, label:<KEY>-approach})`
-   (never deepseek; empty `<subagent_models>` list: dispatch nothing and tell the user to repair the
-   pool). Record its id in `agent=`, the worktree, append `stage=approach`, set `needs_you=no`, and
+   (if the child ends on a quota/rate-limit error, pi-sub retries it once on
+   `opencode-go/deepseek-v4.1-flash` automatically; empty `<subagent_models>` list:
+   dispatch nothing and tell the user to repair the pool). Record its id in `agent=`, the worktree,
+   append `stage=approach`, set `needs_you=no`, and
    set the diary line `[/]`. Do not spawn a ticket agent for the item until its approach is approved.
 3. A simple item, or a gated item with `stage=approved`: fill `templates/ticket-brief.md` into
    `~/.local/state/run-day/scratch/brief-<key>.md`, replacing every `{{TOKEN}}`; `grep -c '{{' <file>`
@@ -303,7 +306,9 @@ has an `agent=<id>`:
 4. Launch on the day's child models: `openai/gpt-6.1-terra` for implementation, using
    `openai/gpt-6.1-terra:max` when the piece is complex (ambiguous
    implementation, root-cause debugging, security or compliance review, many files or repos);
-   `openai/gpt-6-luna` for bounded work. Never deepseek (user rule, 2026-12-14).
+   `openai/gpt-6-luna` for bounded work. Choose only terra or luna; if the child ends on a
+   quota/rate-limit error, pi-sub retries it once on `opencode-go/deepseek-v4.1-flash`
+   automatically and the wake names both models.
    Empty `<subagent_models>` list: dispatch nothing and tell the user to repair the pool.
 5. `subagent({role:"worker", model:"openai/gpt-6.1-terra", task:<the brief text>, cwd:<worktree>, label:<KEY>})`
    → returns an agent id at once. Implementation is always `worker`; a specialist lens

@@ -43,6 +43,11 @@ are never deleted, so an orphan still waits to be adopted. Metas and exits are p
 once and re-read only when the file changes, which keeps listing the folder cheap as
 history grows; every sweep and redraw lists it at most once.
 
+A child that ends on a quota or rate-limit error is retried once by `run.mjs` on
+`opencode-go/deepseek-v4.1-flash` (`fallback.ts`): `meta.json` records the new `model`
+and `fallback_from`, and the wake names both models. An explicit stop prevents the
+retry; a second failure is reported normally.
+
 `ctrl+space` toggles the window and `/agents [id]` opens it: `j/k` move, `l` open, `x` stop,
 `m` flag to main, `/` filter, `zf` earlier days' finished, `zr` finished too (the window opens
 on running agents only), `q` close. Rebind keys under

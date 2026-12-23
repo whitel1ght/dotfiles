@@ -118,18 +118,19 @@ function lastStderrLine(id: string): string | undefined {
  */
 export function wakeText(m: Meta, x: Exit, ordinal: number): string {
   const dur = formatDur(elapsed(m, x.ended_at));
+  const model = m.fallback_from ? `${m.model}, fallback from ${m.fallback_from}` : m.model;
   let head: string;
   if (x.how === "done") {
-    head = `[pi-sub] #${ordinal} ${m.role} (${m.model}) done in ${dur} · ${m.label}`;
+    head = `[pi-sub] #${ordinal} ${m.role} (${model}) done in ${dur} · ${m.label}`;
   } else if (x.how === "stopped") {
-    head = `[pi-sub] #${ordinal} ${m.role} (${m.model}) stopped by ${x.by ?? "unknown"} after ${dur} · ${m.label}`;
+    head = `[pi-sub] #${ordinal} ${m.role} (${model}) stopped by ${x.by ?? "unknown"} after ${dur} · ${m.label}`;
   } else {
     const exit = x.code ?? x.signal ?? "unknown";
     // A wrapper that vanished (SIGKILL'd) has no exit code and maybe stale
     // stderr: its own error text is the real reason.
     const detail = x.error ?? x.reason ?? lastStderrLine(m.id) ?? "no stderr output";
     const failure = x.code === 0 ? "failed (no usable final report)" : `failed (exit ${exit})`;
-    head = `[pi-sub] #${ordinal} ${m.role} (${m.model}) ${failure} in ${dur} · ${m.label}\nerror: ${detail}`;
+    head = `[pi-sub] #${ordinal} ${m.role} (${model}) ${failure} in ${dur} · ${m.label}\nerror: ${detail}`;
   }
   const body = resultTail(m);
   return `${head}${body ? `\n${body}` : ""}\n${pathsLine(m)}`;

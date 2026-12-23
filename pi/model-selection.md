@@ -44,10 +44,10 @@ options, and a model-selection policy never widens the pool.
   when the piece is complex (ambiguous implementation, root-cause debugging, security
   or compliance review, architecture, many files or repos); `openai/gpt-6-luna` for
   bounded work — extraction, checks, review rounds, drafting. Both must be in the live
-  list; if one is missing, use the other for everything and say so. When terra and luna
-  reach their limits (rate or quota errors), switch children to the deepseek model in
-  the live list (`qwen-token-plan-individual/deepseek-v4.1-flash-1017`) and say so
-  (user rule, 2026-12-16, amending the 2026-12-14 pin).
+  list; if one is missing, use the other for everything and say so. When a child
+  ends on a quota or rate-limit error (terra/luna limits), pi-sub automatically retries
+  the same task once on `opencode-go/deepseek-v4.1-flash`; do not choose deepseek
+  directly for a child (user rule, 2026-12-23, making the 2026-12-16 fallback automatic).
 
 ## Roles and mechanics
 
@@ -79,5 +79,7 @@ shell out. An unknown role fails the launch and lists the available ones.
   `ctrl+space` or `/agents` shows them all.
 - One launch uses one chosen model. If it fails, inspect the error and make an explicit
   informed retry (or report the failure); do not cycle through providers or run ping
-  probes. There is no model-selection questionnaire or hidden fallback ladder; the
-  explicit deepseek fallback above is the only one.
+  probes. The one automatic exception is a quota/rate-limit terminal error: pi-sub
+  reruns the same task once on `opencode-go/deepseek-v4.1-flash`, records
+  `fallback_from` in `meta.json`, and the wake names both models. If that retry fails
+  too, report it. There is no model-selection questionnaire or hidden fallback ladder.

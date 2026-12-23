@@ -76,14 +76,16 @@ capability-appropriate exact `provider/id` solely from that block and pass it ex
 as `model`: the cheapest model that can do the piece well. Never treat the wider registry
 as an eligibility list, never omit `model`, and never invent or use a model not listed
 there.
-There is no automatic fallback: if the chosen launch fails, inspect the failure and make
-an explicit informed retry using a model that is still in the current request's list, or
-report the failure. If that list is empty, launch nothing and ask the user to repair the
+There is no automatic fallback for an ordinary failure: if the chosen launch fails, inspect
+the failure and make an explicit informed retry using a model that is still in the current
+request's list, or report the failure. The pi-sub wrapper does retry a child once on
+`opencode-go/deepseek-v4.1-flash` when its terminal error is a quota or rate limit. If that
+list is empty, launch nothing and ask the user to repair the
 session model pool. `~/.pi/agent/model-selection.md` is the policy source.
 
 A session playbook can pin the pair instead of choosing per piece: `/run-day` does
-(`qwen-token-plan/qwen4-max` orchestrating, `qwen-token-plan/deepseek-v4.1-flash-1017` children
-with `:max` for hard pieces). Follow the pin there.
+(`qwen-token-plan/qwen4-max` orchestrating, `openai/gpt-6.1-terra` / `openai/gpt-6-luna`
+children, with the automatic quota fallback). Follow the pin there.
 
 **Escalate** when a child fails the same piece twice: launch the appropriate agent with a
 stronger model from the current live list and include what went wrong in the brief,
@@ -122,7 +124,7 @@ pasting it into each one.
    model for every child from the current request's `<subagent_models>` list: the planned
    one if it is still listed. Match model capability and cost to that piece's difficulty.
    Do not add a model-selection gate, prompt the user, reuse stale availability from an
-   earlier request, or rely on fallback.
+   earlier request, or rely on any fallback beyond pi-sub's single quota retry.
 3. **Execute.** Create a separate worktree for each implementation piece with
    `wt add <repo> <ticket-or-feature> [branch]`, then give the resulting path to the
    child; it runs with everything pasted into the task as its only context. Make the

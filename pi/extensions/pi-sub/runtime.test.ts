@@ -219,6 +219,21 @@ test("wakeText formats done, failed, and stopped", () => {
   }
 });
 
+test("wakeText notes when a run fell back to another model", () => {
+  const root = sandbox();
+  try {
+    const m = meta({ model: "opencode-go/deepseek-v4.1-flash", fallback_from: "prov/model" });
+    writeMeta(m);
+    const dir = join(stateDir(), m.id);
+    assert.equal(
+      wakeText(m, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" }, 1),
+      `[pi-sub] #1 worker (opencode-go/deepseek-v4.1-flash, fallback from prov/model) done in 4m12s · implement runtime\nresult: ${dir}/result.md   activity: ${dir}/events.jsonl`,
+    );
+  } finally {
+    cleanup(root);
+  }
+});
+
 test("wakeText carries the last lines of result.md, capped at 2500 chars", () => {
   const root = sandbox();
   try {

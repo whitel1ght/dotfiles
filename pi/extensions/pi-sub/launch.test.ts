@@ -34,6 +34,7 @@ function cleanup(root: string) {
   delete process.env.FAKE_HEADER_ONLY;
   delete process.env.FAKE_EVENTS;
   delete process.env.FAKE_DELTAS;
+  delete process.env.FAKE_QUOTA_MODEL;
 }
 
 async function waitFor(what: string, ok: () => boolean, ms = 10000): Promise<void> {
@@ -274,6 +275,24 @@ test("meta.json records the spawning process as parent_pid", async () => {
     const { meta, dir } = await runChild();
     assert.equal(meta.parent_pid, process.pid);
     assert.equal(JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")).parent_pid, process.pid);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("quota failure retries once on the fallback model", async () => {
+  const root = sandbox();
+  process.env.FAKE_QUOTA_MODEL = "model";
+  try {
+    const { meta, exit, result } = await runChild();
+    assert.equal(exit.how, "done");
+    assert.equal(exit.code, 0);
+    const updated = readMeta(meta.id);
+    assert.equal(updated.model, "opencode-go/deepseek-v4.1-flash");
+    assert.equal(updated.fallback_from, "prov/model");
+    const argv = JSON.parse(result!).argv as string[];
+    assert.equal(argv[argv.indexOf("--provider") + 1], "opencode-go");
+    assert.equal(argv[argv.indexOf("--model") + 1], "deepseek-v4.1-flash");
   } finally {
     cleanup(root);
   }
