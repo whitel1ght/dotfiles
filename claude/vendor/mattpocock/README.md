@@ -6,7 +6,7 @@ Managed by claude/vendor-sync.sh — do not edit by hand.
 | --- | --- |
 | Source | `https://github.com/mattpocock/skills.git` |
 | Ref | `main` |
-| Commit | `abeeaf95660ba9e8b7c753eb38f441ca707a8823` |
+| Commit | `61703f8f71d668e40369940cc95e0d758d02e67b` |
 | Licence | LICENSE (see `UPSTREAM-LICENSE`) |
 
 ## Skills
