@@ -82,12 +82,6 @@ assert_eq "dns-proxy" "$(q "c['dns']['final']")" \
 assert_eq "0" "$(q "len([o for o in c['outbounds'] if o['type']=='selector'])")" \
     "no selector outbound to flip at runtime"
 
-# --- SSH goes direct ---------------------------------------------------------
-# The VPS blocks outgoing port 22, so SSH has to bypass the tunnel entirely.
-assert_eq "{'port': 22, 'outbound': 'direct'}" \
-    "$(q "c['route']['rules'][0]")" \
-    "SSH port 22 routes direct as the first route rule"
-
 # --- blocked domains reach both rule sets ------------------------------------
 # render.py's own docstring warns that DNS and route rules diverging is a
 # silent leak; the same argument applies to a block that only covers one.

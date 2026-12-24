@@ -17,7 +17,7 @@ one of two outbounds:
 | Outbound | What goes there |
 |---|---|
 | `proxy` | VLESS + REALITY to the VPS — **everything not listed below** |
-| `direct` | domains in `direct-domains.txt`, SSH port 22 (the VPS blocks outgoing 22), plus private and LAN addresses |
+| `direct` | domains in `direct-domains.txt`, plus private and LAN addresses |
 
 Because the interception happens below the application layer, a program cannot
 opt out, cannot be misconfigured, and cannot be left pointing at a proxy port
