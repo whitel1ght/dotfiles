@@ -554,6 +554,11 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
       getUi()?.notify?.("run-day ended: watcher stopped", "info");
       return;
     }
+    if (!ownsDay(getSession())) {
+      stop(); // a newer claim won: release the lock so the new owner can watch
+      getUi()?.notify?.("run-day: another session claimed the day; watcher stopped", "info");
+      return;
+    }
     void fn();
   };
   const start = (): string => {
@@ -714,7 +719,9 @@ export default function daily(pi: ExtensionAPI) {
   };
   pi.on("input", async (event, ctx) => {
     const runDay = /^\/run-day(?:\s|$)/.test(event.text.trim());
-    if (runDay && claimsDayPrompt(event.text)) claimDay(session);
+    // Only typed input claims (pi sources: interactive, rpc, extension): an injected
+    // /run-day — the reload resume, /daily-update in another session — never moves the day.
+    if (runDay && event.source !== "extension" && claimsDayPrompt(event.text)) claimDay(session);
     if (!ctx) return;
     if (!runDay) {
       if (reloadError) { reportConfigError(reloadError, ctx); return { action: "handled" as const }; }

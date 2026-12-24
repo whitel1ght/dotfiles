@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 
 import daily, {
   directionsSection,
@@ -873,6 +873,87 @@ test("a reload re-claims the day this session's watch.lock still holds", async (
   await handlers.session_start({ reason: "reload" }, ctxFor("sess-1"));
   assert.ok(!existsSync(owner), "another session's lock claims nothing");
   cleanup(root);
+});
+
+test("a PI_SUBAGENT process claims nothing on any trigger", async () => {
+  const { root, stateDir } = sandbox();
+  fakeDotfiles(root);
+  const owner = join(stateDir, `${DAY}.owner`);
+  process.env.PI_SUBAGENT = "1";
+  try {
+    const { handlers, run } = fakePi();
+    handlers.input({ source: "user", text: "/start-day" });
+    await handlers.input({ source: "user", text: "/run-day" });
+    assert.ok(!existsSync(owner), "typed commands claim nothing");
+    await run("start");
+    assert.ok(!existsSync(owner), "a watcher start claims nothing");
+    writeFileSync(join(stateDir, "watch.lock"), JSON.stringify({ pid: process.pid, session: "sess-1" }));
+    await handlers.session_start({ reason: "reload" }, ctxFor("sess-1"));
+    assert.ok(!existsSync(owner), "the reload bridge claims nothing");
+    await run("stop");
+  } finally {
+    delete process.env.PI_SUBAGENT;
+    delete process.env.DOTFILES_DIR;
+    cleanup(root);
+  }
+});
+
+test("a non-owner session gets no needs-you notification", () => {
+  const { root, stateDir, runState } = sandbox({ owner: "another-session" });
+  // a fresh key: the module-level announced set already holds ecfx-1001 from an earlier test
+  writeFileSync(runState, RUN_STATE.replace("ecfx-1001", "ecfx-2001").replace("needs_you=no", "needs_you=yes"));
+  const { handlers } = fakePi();
+  const notes: string[] = [];
+  const ctx = { ui: { notify: (m: string) => void notes.push(m) } };
+  const options = { sections: {} as Record<string, string> };
+  handlers.before_agent_start({ systemPromptOptions: options }, ctx);
+  assert.equal(options.sections.daily_run_state, undefined);
+  assert.deepEqual(notes, [], "the needs-you toast stays with the owner");
+  writeFileSync(join(stateDir, `${DAY}.owner`), "sess-1\n");
+  const owned = { sections: {} as Record<string, string> };
+  handlers.before_agent_start({ systemPromptOptions: owned }, ctx);
+  assert.deepEqual(notes, ["run-day needs you: ecfx-2001"]);
+  cleanup(root);
+});
+
+test("an extension-injected /run-day never claims the day", async () => {
+  const { root, stateDir } = sandbox();
+  const owner = join(stateDir, `${DAY}.owner`);
+  writeFileSync(join(stateDir, `${DAY}.pi-resume`), "sess-1\n");
+  const { handlers, userMessages } = fakePi();
+  await handlers.session_start({ reason: "reload" }, ctxFor("sess-1"));
+  assert.equal(userMessages.length, 1, "the reload resume is injected");
+  writeFileSync(owner, "another-session\n");
+  await handlers.input({ source: "extension", text: userMessages[0].content });
+  assert.equal(readFileSync(owner, "utf8"), "another-session\n", "the resume claims nothing");
+  await handlers.input({ source: "extension", text: "/run-day" });
+  assert.equal(readFileSync(owner, "utf8"), "another-session\n", "no injected prompt moves the day");
+  await handlers.input({ source: "user", text: "/run-day" });
+  assert.equal(readFileSync(owner, "utf8"), "sess-1\n", "a typed /run-day still claims");
+  cleanup(root);
+});
+
+test("the watcher stops and releases the lock when another session claims the day", async () => {
+  const { root, stateDir } = sandbox();
+  fakeDotfiles(root);
+  const lock = join(stateDir, "watch.lock");
+  const owner = join(stateDir, `${DAY}.owner`);
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const { run, sent } = fakePi();
+    assert.match(await run("start"), /watching/i);
+    assert.ok(existsSync(lock));
+    assert.equal(readFileSync(owner, "utf8"), "sess-1\n");
+    writeFileSync(owner, "another-session\n"); // a newer claim wins
+    mock.timers.tick(30_000); // one inbox tick
+    assert.ok(!existsSync(lock), "the lock is released for the new owner");
+    assert.match(await run("status"), /not watching/i);
+    assert.deepEqual(sent, [], "no packet reaches the old owner");
+  } finally {
+    mock.timers.reset();
+    delete process.env.DOTFILES_DIR;
+    cleanup(root);
+  }
 });
 
 function mapSandbox() {
