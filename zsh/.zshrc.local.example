@@ -40,4 +40,9 @@
 # ~/.pi/agent/mcp-auth.json.
 # export SLACK_MCP_CLIENT_ID=
 
+# Agent365 tenant and OAuth client id for the Outlook calendar MCP server
+# (pi/mcp-servers.json). Not secrets.
+# export OUTLOOK_MCP_TENANT_ID=
+# export OUTLOOK_MCP_CLIENT_ID=
+
 # Add any other private environment variables, aliases, or configurations here
