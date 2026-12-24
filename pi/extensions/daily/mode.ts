@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { formatOwner, ownerPath, parseOwner } from "./mod/owner.ts";
-import { v2Models } from "./models.ts";
 import { alive, watchHolder } from "./watch.ts";
 
 export type DayMode = "v1" | "v2";
@@ -86,7 +85,7 @@ export function dayControl(p: Day, session: string): DayControl | undefined {
 }
 
 function validControl(m: DayControl) {
-  return m?.version === 1 && (m.mode === "v1" || m.mode === "v2" && m.profile === v2Models.orchestrator) &&
+  return m?.version === 1 && (m.mode === "v1" || m.mode === "v2") &&
     typeof m.segment === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(m.segment) &&
     typeof m.profile === "string" && /^[^\s/:]+\/[^\s:]+$/.test(m.profile) && typeof m.watching === "boolean" &&
     Number.isSafeInteger(m.pid) && m.pid > 0;

@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { claimDay, dayControl, parseRunDayFlags, saveControl, type RunSegmentEvent } from "./mode.ts";
-import { defaults, v2Models, v2Planner } from "./models.ts";
+import { defaults, v2Defaults } from "./models.ts";
 import daily from "./index.ts";
 
 test("only raw human run-day input selects a mode", () => {
@@ -21,7 +21,7 @@ test("only raw human run-day input selects a mode", () => {
 
 const today = "2026-01-01";
 const handled = { action: "handled" };
-function fixture(t: import("node:test").TestContext) {
+function fixture(t: import("node:test").TestContext, extraModels: string[] = []) {
   const stateDir = mkdtempSync(join(tmpdir(), "daily-mode-"));
   const old = { ...process.env };
   const env = { HOME: stateDir, PATH: stateDir, DOTFILES_DIR: stateDir, WIKI_DIR: stateDir, DECISIONS_DIR: stateDir,
@@ -39,7 +39,7 @@ function fixture(t: import("node:test").TestContext) {
   const file = (suffix: string) => join(stateDir, `${today}.${suffix}`);
   const events: RunSegmentEvent[] = [];
   const sent: string[] = [], changes: string[] = [], notes: string[] = [];
-  const models = [defaults.orchestrator, v2Models.orchestrator].map(full => {
+  const models = [...new Set([defaults.orchestrator, v2Defaults.orchestrator, ...extraModels])].map(full => {
     const [provider, id] = full.split("/");
     return { provider, id };
   });
@@ -91,7 +91,7 @@ test("one owner through triage, reload, automatic update, resume, rollback and e
   const a = await f.open();
   assert.equal((await a.input("/run-day --v2")).text, "/run-day");
   const first = f.control()!;
-  assert.equal(first.profile, v2Models.orchestrator);
+  assert.equal(first.profile, v2Defaults.orchestrator);
   assert.match(await a.watch(), /No run state/);
   const files = { md: "- key | agent=job | round=review\n- side | owner=external:side\n", seen: "i pending", "pre-run.md": "- side | owner=external:side" };
   for (const [suffix, content] of Object.entries(files)) writeFileSync(f.file(suffix), content);
@@ -182,7 +182,7 @@ test("fresh v1 and malformed or stale markers fail closed", async t => {
 
 const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
 const segId = "12345678-1234-1234-1234-123456789abc";
-const deadMarker = (pid: number) => ({ version: 1, date: today, session: "dead", mode: "v2", profile: v2Models.orchestrator, segment: segId, pid, watching: false });
+const deadMarker = (pid: number) => ({ version: 1, date: today, session: "dead", mode: "v2", profile: v2Defaults.orchestrator, segment: segId, pid, watching: false });
 
 test("dry preview stays inert under a live foreign owner", async t => {
   const f = fixture(t);
@@ -291,9 +291,80 @@ test("missing marker blocks plain/extension resume; explicit typed flag reconcil
 });
 
 test("v2 profile is explicit and independent of v1 defaults", () => {
-  assert.equal(v2Models.orchestrator, "opencode-go/deepseek-v4.1-flash");
-  assert.equal(v2Models.bounded, v2Models.orchestrator);
-  assert.equal(v2Models.worker, "opencode-go/muse-ember-1.1");
-  assert.equal(v2Planner, "qwen-token-plan-individual/qwen4-max");
-  assert.notEqual(v2Models.orchestrator, defaults.orchestrator);
+  assert.equal(v2Defaults.orchestrator, "opencode-go/deepseek-v4.1-flash");
+  assert.equal(v2Defaults.bounded, v2Defaults.orchestrator);
+  assert.equal(v2Defaults.worker, "opencode-go/muse-ember-1.1");
+  assert.equal(v2Defaults.complex, v2Defaults.worker);
+  assert.equal(v2Defaults.planner, "qwen-token-plan-individual/qwen4-max");
+  assert.notEqual(v2Defaults.orchestrator, defaults.orchestrator);
+});
+
+test("v2 loads the shared daily-models file for every role and dry preview reflects it", async t => {
+  const custom = {
+    orchestrator: "custom/orch", worker: "custom/work", complex: "custom/deep", bounded: "custom/check", planner: "custom/plan",
+    workerThinking: "medium", complexThinking: "max", boundedThinking: "low", routineThinking: "off", importantThinking: "high",
+  };
+  const f = fixture(t, [custom.orchestrator, custom.worker, custom.complex, custom.bounded, custom.planner]);
+  mkdirSync(join(f.stateDir, "pi"), { recursive: true });
+  writeFileSync(join(f.stateDir, "pi", "daily-models.json"), JSON.stringify(custom));
+  mkdirSync(join(f.stateDir, "diary"), { recursive: true });
+  writeFileSync(join(f.stateDir, "diary", `${today}.md`), "<!-- start-day:start -->\n- [ ] ECFX-11 fix\n<!-- start-day:end -->\n");
+  writeFileSync(f.file("md"), [`# run-day ${today}`, "max_agents: 2", "priority: -",
+    "- ecfx-11 | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main | stage=simple", "notes:"].join("\n"));
+  const a = await f.open();
+  const ids = [custom.orchestrator, custom.worker, custom.complex, custom.bounded, custom.planner].map(full => {
+    const [provider, id] = full.split("/");
+    return { provider, id };
+  });
+  a.ctx.scopedModels = ids.map(model => ({ model }));
+  assert.deepEqual(await a.input("/run-day --v2 --dry"), handled);
+  const dry = f.notes.at(-1)!;
+  assert.match(dry, /orchestrator custom\/orch: available/);
+  for (const [role, id] of Object.entries({ worker: "custom/work", complex: "custom/deep", bounded: "custom/check", planner: "custom/plan" }))
+    assert.match(dry, new RegExp(`${role} ${id.replace("/", "\\/")}: available`));
+  assert.match(dry, /ECFX-11: next · ticket worker custom\/work/);
+  assert.ok(!existsSync(f.file("owner")) && !existsSync(f.file("pi-mode")));
+  assert.deepEqual(f.events, []);
+
+  await a.input("/run-day --v2");
+  assert.equal(f.control()?.profile, custom.orchestrator);
+  assert.equal(f.control()?.mode, "v2");
+  assert.equal(a.ctx.model.id, "orch");
+  const sections: Record<string, string> = {};
+  a.handlers.before_agent_start[0]({ systemPromptOptions: { sections } }, a.ctx);
+  assert.match(sections.daily_models, /implementation custom\/work:medium/);
+  assert.match(sections.daily_models, /complex work, approach and retry custom\/deep:max/);
+  assert.match(sections.daily_models, /bounded work, review rounds and children custom\/check:low/);
+  assert.match(sections.daily_queue, /planner custom\/plan available/);
+
+  await a.input("/run-day --v1");
+  assert.equal(f.control()?.mode, "v1");
+  assert.equal(f.control()?.profile, custom.orchestrator, "v1 also loads the shared file orchestrator");
+});
+
+test("v2 dry and startup reject invalid shared daily-models config without claiming", async t => {
+  const f = fixture(t);
+  mkdirSync(join(f.stateDir, "pi"), { recursive: true });
+  writeFileSync(join(f.stateDir, "pi", "daily-models.json"), JSON.stringify({ planner: "bad/model:max" }));
+  const a = await f.open();
+  assert.deepEqual(await a.input("/run-day --v2 --dry"), handled);
+  assert.match(f.notes.at(-1)!, /run-day: .*planner/);
+  assert.deepEqual(await a.input("/run-day --v2"), handled);
+  assert.match(f.notes.at(-1)!, /run-day: .*planner/);
+  assert.ok(!existsSync(f.file("owner")) && !existsSync(f.file("pi-mode")));
+  assert.deepEqual(f.events, []);
+});
+
+test("v2 marker stays valid when the configured orchestrator changes", t => {
+  const stateDir = mkdtempSync(join(tmpdir(), "daily-mode-profile-"));
+  const sub = process.env.PI_SUBAGENT;
+  delete process.env.PI_SUBAGENT;
+  t.after(() => { if (sub === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = sub; rmSync(stateDir, { recursive: true, force: true }); });
+  const p = { stateDir, today };
+  const ownerF = join(stateDir, `${today}.owner`), markerF = join(stateDir, `${today}.pi-mode`);
+  writeFileSync(ownerF, "one\n");
+  writeFileSync(markerF, JSON.stringify({ ...deadMarker(deadPid()), session: "one", profile: "custom/orchestrator" }));
+  assert.equal(dayControl(p, "one")?.profile, "custom/orchestrator");
+  writeFileSync(markerF, JSON.stringify({ ...deadMarker(deadPid()), session: "one", profile: "custom/orchestrator:max" }));
+  assert.throws(() => dayControl(p, "one"), /Invalid or stale/);
 });

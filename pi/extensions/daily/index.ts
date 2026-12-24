@@ -39,7 +39,7 @@ import {
   widgetLine,
 } from "./question.ts";
 import { PI_PLAYBOOK, UPDATE_ARGS, fingerprint } from "./mod/update.ts";
-import { defaults, loadDailyModels, v2Models, v2Planner, workerInstructions } from "./models.ts";
+import { defaults, loadDailyModels, v2Defaults, workerInstructions, type DailyModels } from "./models.ts";
 import { liveModels } from "../session-models/index.ts";
 import { claimDay, dayControl, parseRunDayFlags, saveControl, type DayControl, type DayMode, type RunSegmentEvent } from "./mode.ts";
 
@@ -210,11 +210,11 @@ export function finishedSection(): string {
   return `\n\n## Finished, no report handled yet (read these before dispatching)\n${lines.join("\n")}`;
 }
 
-function v2Summary(ctx: ExtensionContext) {
+function v2Summary(ctx: ExtensionContext, config: DailyModels) {
   const pool = liveModels(ctx);
-  const parent = ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === v2Models.orchestrator);
-  return `v2 parent ${v2Models.orchestrator}: ${parent ? "available" : "missing"}; ` +
-    Object.entries({ worker: v2Models.worker, bounded: v2Models.bounded, planner: v2Planner })
+  const parent = ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === config.orchestrator);
+  return `v2 orchestrator ${config.orchestrator}: ${parent ? "available" : "missing"}; ` +
+    Object.entries({ worker: config.worker, complex: config.complex, bounded: config.bounded, planner: config.planner })
       .map(([role, id]) => `${role} ${id}: ${pool.includes(id) ? "available" : "missing"}`).join("; ");
 }
 
@@ -229,11 +229,11 @@ function readApproaches(p: Paths) {
   return out;
 }
 
-function readQueue(p: Paths, session: string, pool: string[], reservations: Reservation[], approved: boolean, gates: string[]) {
+function readQueue(p: Paths, session: string, pool: string[], reservations: Reservation[], approved: boolean, gates: string[], models: DailyModels) {
   const agents = listAgents().filter(m => m.owner_session === session);
   return reconcileQueue({ today: p.today, diary: readIfExists(p.diary), state: readIfExists(p.runState),
     provisional: readIfExists(join(p.stateDir, `${p.today}.pre-run.md`)), notes: readIfExists(agentPath(p.diary)),
-    pool, reservations, approved, gates, approaches: readApproaches(p),
+    pool, reservations, approved, gates, approaches: readApproaches(p), models,
     running: agents.filter(m => !readExit(m.id)).map(m => ({ id: m.id, label: m.label })),
     finished: reservations.flatMap(h => h.id && readExit(h.id) ? [h.id] : []) });
 }
@@ -548,6 +548,8 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
   current: () => DayControl | undefined, setWatching: (watching: boolean) => void,
   idle: () => boolean, outcome: (kind: "wake" | "suppressed") => void) {
   let timers: ReturnType<typeof setInterval>[] = [];
+  let userTurn = false;
+  let backgroundWake = false;
   const lockPath = () => join(paths().stateDir, "watch.lock");
   const holdsLock = () => {
     try {
@@ -559,6 +561,7 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
   const send = (content: string, wake: boolean) => {
     if (!holdsLock()) return;
     if (wake) {
+      backgroundWake = true;
       think(thinkingForWake(content));
       outcome("wake");
     }
@@ -598,7 +601,12 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
   // for the Keep busy prompt (watch.ts checkBusy, mod/busy.ts)
   const activity = { turnRunning: false, userWrote: false };
   pi.on("input", (event) => {
-    if (event.source === "extension") return;
+    if (event.source === "extension") {
+      userTurn = false;
+      return;
+    }
+    userTurn = true;
+    backgroundWake = false;
     activity.userWrote = true;
     const text = String((event as { text?: unknown }).text ?? "");
     if (timers.length > 0 || /^\/run-day\b/.test(text.trim())) think("high");
@@ -608,6 +616,8 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     reportSessionState("working");
   });
   pi.on("agent_end", () => {
+    userTurn = false;
+    backgroundWake = false;
     activity.turnRunning = false;
     reportSessionState("idle");
   });
@@ -718,7 +728,7 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     },
   } as never);
 
-  return { start, stop, holdsLock, active: () => timers.length > 0 };
+  return { start, stop, holdsLock, active: () => timers.length > 0, autoConsultAllowed: () => userTurn && !backgroundWake };
 }
 
 export function daySessionName(today: string): string {
@@ -806,7 +816,7 @@ export default function daily(pi: ExtensionAPI) {
     pi.appendEntry("daily-queue", { date: active.date, session, segment: active.segment, approved, reservations });
   };
   const queue = (pool: string[] = []) => {
-    const q = readQueue(paths(), session, pool, reservations, approved, [...gates]);
+    const q = readQueue(paths(), session, pool, reservations, approved, [...gates], config);
     if (JSON.stringify(q.reservations) !== JSON.stringify(reservations)) {
       reservations = q.reservations;
       saveQueue();
@@ -833,7 +843,7 @@ export default function daily(pi: ExtensionAPI) {
     if (selecting) throw new Error("Profile selection in progress");
     const p = paths();
     const restored = mode === "v2" ? readSavedQueue(ctx, p.today, session) : undefined;
-    const next = mode === "v2" ? v2Models : loadDailyModels(join(dotfilesTop(), "pi", "daily-models.json"));
+    const next = loadDailyModels(join(dotfilesTop(), "pi", "daily-models.json"), mode === "v2" ? v2Defaults : defaults);
     const model = ctx.modelRegistry.getAvailable().find((m) => `${m.provider}/${m.id}` === next.orchestrator);
     if (!model) throw new Error(`orchestrator ${next.orchestrator} is unavailable or unauthenticated`);
     const previous = ctx.model;
@@ -945,8 +955,9 @@ export default function daily(pi: ExtensionAPI) {
         return;
       }
       if (flags.dry && (flags.mode === "v2" || active?.mode === "v2")) {
-        const q = readQueue(p, session, liveModels(ctx), reservations, active?.mode !== "v2" || approved, [...gates]);
-        ctx.ui.notify(`Dry run ${p.today}: ${v2Summary(ctx)}\nexternal (excluded): ${q.external.join(", ") || "none"}. No changes or approvals.\n${queueText(q, true)}`, "info");
+        const preview = loadDailyModels(join(dotfilesTop(), "pi", "daily-models.json"), v2Defaults);
+        const q = readQueue(p, session, liveModels(ctx), reservations, active?.mode !== "v2" || approved, [...gates], preview);
+        ctx.ui.notify(`Dry run ${p.today}: ${v2Summary(ctx, preview)}\nexternal (excluded): ${q.external.join(", ") || "none"}. No changes or approvals.\n${queueText(q, true)}`, "info");
         return { action: "handled" as const };
       }
       if (flags.dry) return;
@@ -963,7 +974,7 @@ export default function daily(pi: ExtensionAPI) {
         if (!active && !watch.active()) selectionFailed = true;
         throw error;
       }
-      if (mode === "v2") ctx.ui.notify(v2Summary(ctx), "info");
+      if (mode === "v2") ctx.ui.notify(v2Summary(ctx, config), "info");
       if (flags.mode) return { action: "transform" as const, text: ["/run-day", ...flags.args].join(" ") };
     } catch (error) {
       reportConfigError(error, ctx);
@@ -1014,11 +1025,12 @@ export default function daily(pi: ExtensionAPI) {
     void pi.sendUserMessage(`/run-day ${UPDATE_ARGS}`, { expandPromptTemplates: true, deliverAs: "followUp" });
   });
 
-  // Explicit, user-typed consultation path: `consult` arms one planner launch for a key
-  // (background events can only flag a question, never launch it); `adopt`/`reject` record
-  // the user's decision on delivered Qwen advice. Consultations never switch the parent model.
+  // Manual consultation commands: `consult` arms one planner launch for a key (the parent
+  // may also auto-launch on an explicit trigger in an active user turn); `adopt`/`reject`
+  // record the user's decision on delivered advice; `cancel` clears an uncertain launch.
+  // Consultations never switch the parent model.
   pi.registerCommand("daily-advice", {
-    description: "Qwen adviser for one unresolved v2 question: /daily-advice consult <KEY> <trigger> <question> | adopt <KEY> | reject <KEY> | cancel <KEY>",
+    description: "Configured planner adviser for one unresolved v2 question: /daily-advice consult <KEY> <trigger> <question> | adopt <KEY> | reject <KEY> | cancel <KEY>",
     handler: async (args, ctx) => {
       const fail = (m: string) => ctx.ui.notify(m, "warning");
       try {
@@ -1043,7 +1055,7 @@ export default function daily(pi: ExtensionAPI) {
           const [trigger, ...question] = rest;
           if (!trigger || !question.length) return fail("usage: /daily-advice consult <KEY> <conflict|scope|design|diagnosis|user> <one question>");
           advice = { ...advice, armed: { taskKey: key, trigger, question: question.join(" ") } };
-          return ctx.ui.notify(`Consultation armed for ${key.toUpperCase()} (${trigger}). Launch it now as planner ${v2Planner} with label advice:${key} and a packet (objective, constraints, verified excerpts, failed options, the one question). Planner missing parks only this question; cap ${CONSULT_CAP}/day.`, "info");
+          return ctx.ui.notify(`Consultation armed for ${key.toUpperCase()} (${trigger}). Launch it now as planner ${config.planner} with label advice:${key} and a packet (objective, constraints, verified excerpts, failed options, the one question). Planner missing parks only this question; cap ${CONSULT_CAP}/day.`, "info");
         }
         const owner = candidate.run?.owner ?? "main";
         const decided = decideAdvice(advice, { taskKey: key, adopt: verb === "adopt", evidenceRevision: candidate.revision, owner, segment: active.segment, mode: active.mode });
@@ -1226,7 +1238,7 @@ export default function daily(pi: ExtensionAPI) {
       try {
         current();
         if (active.mode === "v2") sections.daily_queue = queueText(queue(liveModels(ctx))) +
-          `\nQwen advice: ${advice.consultations}/${CONSULT_CAP} consultations today; planner ${liveModels(ctx).includes(v2Planner) ? "available" : "unavailable (affected question parked)"}. Advice is not approval; a fallback model is never Qwen advice.`;
+          `\nPlanner advice: ${advice.consultations}/${CONSULT_CAP} consultations today; planner ${liveModels(ctx).includes(config.planner) ? `${config.planner} available` : `${config.planner} unavailable (affected question parked)`}. Advice is not approval; a fallback model is never planner advice.`;
         sections.daily_models = `Daily mode: ${active.mode}. ${workerInstructions(config, ctx)}` +
           (reconcile ? " Profile switch: reconcile only this turn. Read both states, pending inbox and all agent/round IDs. No stops, launches, cursor resets or external takeovers. Ignore late planner advice. Keep unresolved IDs reserved." : "");
       } catch { sections.daily_models = "Daily control unavailable. Stop daily work; do not dispatch."; }
@@ -1330,7 +1342,7 @@ export default function daily(pi: ExtensionAPI) {
       if (active?.mode !== "v2") return stale("late advice after v1 rollback");
       let candidate;
       try { candidate = queue().candidates.find(c => c.key === record.taskKey); } catch { candidate = undefined; }
-      const delivered = deliverAdvice(advice, { cacheKey: record.cacheKey, advice: part, model,
+      const delivered = deliverAdvice(advice, { cacheKey: record.cacheKey, advice: part, model, planner: config.planner,
         evidenceRevision: candidate?.revision ?? "", owner: candidate?.run?.owner ?? "", segment: active.segment, mode: active.mode });
       advice = delivered.state;
       saveAdvice();
@@ -1374,36 +1386,44 @@ export default function daily(pi: ExtensionAPI) {
           if (current()?.mode !== "v2") return { block: true, reason: "Planner consultation is v2-only; the parent model is never switched for advice" };
           const key = /^advice:([\w-]+)$/i.exec(consultInput.label ?? "")?.[1].toLowerCase();
           if (!key) return { block: true, reason: "Consultation label must be advice:<key>; arm it first with /daily-advice consult" };
-          if ((consultInput.model ?? "").replace(/:[^:/]+$/, "") !== v2Planner)
-            return { block: true, reason: `Planner must be ${v2Planner}; no silent paid or fallback substitution` };
-          if (!watch.holdsLock() || !active?.watching || `${ctx.model?.provider}/${ctx.model?.id}` !== v2Models.orchestrator ||
-            !ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === v2Models.orchestrator))
+          if ((consultInput.model ?? "").replace(/:[^:/]+$/, "") !== config.planner)
+            return { block: true, reason: `Planner must be ${config.planner}; no silent paid or fallback substitution` };
+          if (!watch.holdsLock() || !active?.watching || `${ctx.model?.provider}/${ctx.model?.id}` !== config.orchestrator ||
+            !ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === config.orchestrator))
             return { block: true, reason: "Check v2 watcher, ownership and parent model" };
           const candidate = queue(liveModels(ctx)).candidates.find(c => c.key === key);
           if (!candidate || candidate.reason)
             return { block: true, reason: `No advice for ${key}: ${candidate?.reason ?? "not on today's queue"} (externally owned and disputed items are excluded)` };
           const parsed = parseConsultTask(consultInput.task ?? "");
           const armed = advice.armed;
-          const question = parsed.question ?? armed?.question ?? "";
-          if (armed?.question && parsed.question && armed.question.trim() !== parsed.question.trim())
+          const armedForSame = armed?.taskKey === key;
+          if (armedForSame && armed?.question && parsed.question && armed.question.trim() !== parsed.question.trim())
             return { block: true, reason: "Question does not match the armed consultation" };
+          // Manual arming is one launch path; a real active user turn lets the parent auto-launch.
+          // Packet `Interactive: yes` alone never authorizes; armed-for-another-key neither blocks nor lends its question/trigger.
+          const question = parsed.question ?? (armedForSame ? armed?.question : undefined) ?? "";
+          const trigger = parsed.trigger ?? (armedForSame ? armed?.trigger : undefined) ?? "";
+          const interactive = parsed.interactive && (armedForSame || watch.autoConsultAllowed());
           const pool = liveModels(ctx);
-          const plannerAvailable = pool.includes(v2Planner) &&
-            ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === v2Planner);
+          const plannerAvailable = pool.includes(config.planner) &&
+            ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === config.planner);
           const consulted = requestConsult(advice, { taskKey: key, evidenceRevision: candidate.revision, question,
-            trigger: parsed.trigger ?? armed?.trigger ?? "", owner: candidate.run?.owner ?? "", segment: active.segment,
-            interactive: !!armed && armed.taskKey === key && parsed.interactive, plannerAvailable });
+            trigger, owner: candidate.run?.owner ?? "", segment: active.segment,
+            interactive, plannerAvailable });
           advice = consulted.state;
           if (consulted.action === "start" && consulted.record) {
-            advice = { ...advice, armed: undefined, records: advice.records.map(r => r.cacheKey === consulted.record!.cacheKey ? { ...r, call: event.toolCallId } : r) };
+            advice = { ...advice, ...(armedForSame ? { armed: undefined } : {}),
+              records: advice.records.map(r => r.cacheKey === consulted.record!.cacheKey ? { ...r, call: event.toolCallId } : r) };
             pendingConsult.set(event.toolCallId, consulted.record.cacheKey);
             saveAdvice();
             outcome("consult");
+            if (!armedForSame)
+              ctx.ui?.notify?.(`Advice: consulting ${config.planner} on ${key.toUpperCase()} (${consulted.record.trigger})`, "info");
             return;
           }
           saveAdvice();
           if (consulted.action === "reuse" && consulted.record?.advice)
-            return { block: true, reason: `Unchanged Qwen advice reused, no new consultation: ${consulted.record.advice.slice(0, 1200)}` };
+            return { block: true, reason: `Unchanged planner advice reused, no new consultation: ${consulted.record.advice.slice(0, 1200)}` };
           if (["blocked", "flagged"].includes(consulted.action)) outcome("rejected");
           return { block: true, reason: consulted.reason };
         }
@@ -1416,8 +1436,8 @@ export default function daily(pi: ExtensionAPI) {
             return { block: true, reason: "Stale result; reconcile current ownership, revision and IDs" };
           }
           if (!watch.holdsLock() || !active?.watching ||
-            `${ctx.model?.provider}/${ctx.model?.id}` !== v2Models.orchestrator ||
-            !ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === v2Models.orchestrator))
+            `${ctx.model?.provider}/${ctx.model?.id}` !== config.orchestrator ||
+            !ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === config.orchestrator))
             return { block: true, reason: "Check v2 watcher, ownership and parent model" };
           const next = q.eligible[0];
           if (!next || next.label.toLowerCase() !== input.label?.toLowerCase() || next.role !== input.role ||

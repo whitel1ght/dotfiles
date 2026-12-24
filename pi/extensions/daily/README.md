@@ -40,15 +40,26 @@ Three jobs, all reusing Claude Code's harness-free parsers in place
   answers it through `decide answer`/`tell`, and an answer from the deck closes it here. How it
   works: `~/wiki/work/system/decisions-app.md`.
 
-`pi/daily-models.json` configures the orchestrator, implementation and bounded worker models,
-plus worker, complex, bounded, routine and important thinking levels. `/run-day` reads it at
-startup or resume, selects the orchestrator for this session and injects the worker choices.
-Workers must also be in the live `<subagent_models>` list: one available worker covers both
-roles; neither means no dispatch. Invalid configuration or an unavailable orchestrator stops
-startup. Reload restores the configuration for a previously started daily session; if it fails,
-input is blocked until `/run-day` succeeds. Missing fields use the defaults in `models.ts`
-(`qwen-token-plan-individual/qwen4-max`, `openai-codex/gpt-6.1-terra` and
-`openai-codex/gpt-6-luna`); Pi clamps unsupported thinking levels.
+`pi/daily-models.json` is the shared configuration for **both v1 and v2**. It configures
+`orchestrator`, `worker`, `bounded`, the optional `complex` (complex work, approach and retry)
+and `planner` (v2 read-only adviser), plus `workerThinking`, `complexThinking`,
+`boundedThinking`, `routineThinking` and `importantThinking`. Omitted `complex` follows the
+resolved `worker`; omitted `planner` uses the default planner defined in `models.ts`.
+Both modes read it at startup or resume, select its orchestrator for the session and inject
+the worker choices: implementation/ticket uses `worker:workerThinking`, complex work,
+approach and retry use `complex:complexThinking`, and bounded work, review rounds and
+review/round/child dispatches use `bounded:boundedThinking`. Models must also be in the live
+`<subagent_models>` list; a missing configured role falls back deterministically across the
+configured `worker`, `complex` and `bounded` models, and none available means no dispatch.
+When the file is absent, v1 uses its defaults in `models.ts`
+(v1 parent, Terra worker/complex, Luna bounded) while v2 uses the exported fallback profile
+`v2Defaults` (`opencode-go/deepseek-v4.1-flash` orchestrator+bounded,
+`opencode-go/muse-ember-1.1` worker+complex, its default planner from `models.ts` and v2
+thinking levels), so a
+missing file never quietly selects v1 defaults for v2. Invalid or unknown fields and a
+provider/id with a thinking suffix are rejected; an unavailable orchestrator stops startup.
+Reload restores the configuration for a previously started daily session; if it fails, input
+is blocked until `/run-day` succeeds. Pi clamps unsupported thinking levels.
 This does not change global defaults or the quota fallback. The plan display is `day-plan`
 (tmux popup), running agents are the `pi-sub` footer and `/agents` overlay.
 
@@ -61,15 +72,19 @@ Plain `/run-day` stays **v1** (the default); v2 is selected only by typed flags 
 `/run-day` line — never by a model/provider choice, a flag in prose, or an
 extension-injected resume:
 
-- `/run-day --v2` — DeepSeek parent (`opencode-go/deepseek-v4.1-flash`, `v2Models` in
-  `models.ts`, independent of `pi/daily-models.json` so a missing file cannot quietly
-  select v1's Qwen defaults), Ember worker (`opencode-go/muse-ember-1.1`), bounded =
-  the DeepSeek parent. After fresh triage it waits for the literal typed reply
+- `/run-day --v2` — reads the same `pi/daily-models.json` as v1 for orchestrator, worker,
+  complex, bounded and planner; when the file is absent it uses the exported v2 fallback
+  profile `v2Defaults` in `models.ts` (DeepSeek parent `opencode-go/deepseek-v4.1-flash`,
+  Ember worker+complex `opencode-go/muse-ember-1.1`, bounded = the DeepSeek parent, default
+  planner from `models.ts`, old v2 thinking levels), never v1 defaults.
+  After fresh triage it waits for the literal typed reply
   `go ahead`; nothing launches or starts the watcher before that.
-- `/run-day --v2 --dry` — local preview only: eligibility, routes, blockers, externally
-  owned keys and anticipated briefs from the current files. No claim, marker, state
-  write, watcher, agent, usage read or approval. Dry runs in either mode stay previews
-  even when a foreign session currently owns or watches the day.
+- `/run-day --v2 --dry` — local preview only: loads the shared config (or the v2 fallback
+  when missing), reports orchestrator/worker/complex/bounded/planner availability, and shows
+  eligibility, routes, blockers, externally owned keys and anticipated briefs from the
+  current files. Invalid config fails cleanly. No claim, marker, state write, watcher, agent,
+  usage read or approval. Dry runs in either mode stay previews even when a foreign session
+  currently owns or watches the day.
 - `/run-day --v1` — explicit rollback at a safe boundary (idle, after reconcile): stops
   new v2 dispatches, closes the v2 measurement segment (`rollback`), and resumes the
   same run state, watcher and diary under v1. No checkout/reset, new session, cursor
@@ -134,21 +149,39 @@ idle queue, or an unchanged wait are suppressed and counted (`suppressed`) with 
 turn; changed plans, inbox, due rechecks, matched obligations and health failures still
 wake. v1 keeps its existing wake behaviour.
 
-**Qwen planner advice (v2 only).** Qwen4 Max advises through the existing read-only
-`planner` role (`subagent` with role `planner`, model `qwen-token-plan-individual/qwen4-max`,
-label `advice:<key>`) — never a parent-model switch and never a silent paid-API fallback.
-It is armed explicitly per question with the typed `/daily-advice consult <KEY>
-<conflict|scope|design|diagnosis|user> <one question>`; an unarmed or background launch
-is refused/flagged, and externally owned items are excluded. One consultation in flight
-per question, unchanged advice reused for free, a cap of 10 consultations/day (counted
-consultations, not pi-sub's inner inference attempts; the count is per day and
-survives rollback/new segments while stale segment records are dropped), and a missing planner parks only
-that question. The packet is objective, constraints, verified excerpts fenced as data,
-failed options and the one question — no transcript or raw inbox. Advice whose evidence
-revision or owner changed in flight, from another segment, after rollback, or delivered
-by a fallback model is rejected/stale, never adopted as Qwen approval; `/daily-advice
-adopt|reject <KEY>` records the user's decision while the evidence is still current;
-`/daily-advice cancel <KEY>` clears launch-uncertain id-less inflight records as above.
+**Planner advice (v2 only).** The configured `planner` from `pi/daily-models.json` (its
+default is defined in `models.ts`) advises through the existing read-only `planner` role
+(`subagent` with role `planner`, model `<config.planner>`, label `advice:<key>`) — never a
+parent-model switch and never a silent paid-API fallback. Any model other than the
+configured planner is rejected with no fallback.
+There are two launch paths. Automatically, in an active interactive user turn, the parent
+v2 orchestrator may arm and launch the configured planner itself for a main-owned queue
+item with an explicit unresolved trigger (`conflict|scope|design|diagnosis|user`) and one
+single-line question, without a typed `/daily-advice consult`; it must tell the user when
+it starts (the extension also notifies `Advice: consulting <planner> on <KEY>
+(<trigger>)`). The `autoConsultAllowed()` guard from `registerWatch` is true only for a
+real non-extension interactive input turn and is cleared by `agent_end`; watcher wakes,
+background/extension-triggered turns and post-`agent_end` turns are refused, and a packet's
+`Interactive: yes` alone never authorizes. Manually, typed `/daily-advice consult <KEY>
+<conflict|scope|design|diagnosis|user> <one question>` arms one launch for that key; its
+question-match guard stays intact (a same-key armed question mismatch blocks; an arm for
+another key neither blocks nor lends its question/trigger to a valid auto consult).
+Externally owned and disputed items are excluded.
+One consultation in flight globally at a time (not just per question): the same question
+is a duplicate, any other question is blocked/parked without spending, and unchanged
+delivered advice is still reused for free. New evidence or an ownership change invalidates
+it, and the cap is 10 consultations/day (counted consultations, not pi-sub's inner
+inference attempts; the count is per day and survives rollback/new segments while stale
+segment records are dropped). A missing planner parks only that question. The packet has the parsed
+header lines `Trigger: <trigger>`, `Interactive: yes` and `Question: <one single-line
+question>`, plus objective, constraints, verified excerpts fenced as data and failed
+options — no transcript or raw inbox. Advice is advisory input, not approval: the parent
+may use auto-delivered advice without auto-adopting it, and external approvals still
+require the existing user approval rules. Advice whose evidence revision or owner changed
+in flight, from another segment, after rollback, or delivered by a fallback model is
+rejected/stale, never adopted as planner approval; `/daily-advice adopt|reject <KEY>`
+records the user's decision while the evidence is still current; `/daily-advice cancel
+<KEY>` clears launch-uncertain id-less inflight records as above.
 
 **Claude handoff safeguards.** `/handoff <KEY>` before dispatch is the normal path; the
 user starts Claude Code themselves — v2 never auto-starts a session or stops a running

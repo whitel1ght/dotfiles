@@ -13,7 +13,7 @@ import { registerAccounting } from "./accounting.ts";
 import { buildPacket } from "./advice.ts";
 import daily from "./index.ts";
 import { dayControl } from "./mode.ts";
-import { v2Models, v2Planner } from "./models.ts";
+import { v2Defaults } from "./models.ts";
 import { reconcileQueue } from "./queue.ts";
 import { DayWatcher } from "./watch.ts";
 
@@ -93,12 +93,12 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
       h, close: () => { try { h.session_shutdown?.({}, ctx); } catch { /* already closed */ } },
       input: (text: string, source = "interactive") => h.input({ text, source }, ctx),
       watch: async () => (await watchTool.execute("w", { action: "start" })).content[0].text,
-      call: (label: string, role = "worker", model: string = v2Models.worker, id = label, task = "brief") => {
+      call: (label: string, role = "worker", model: string = v2Defaults.worker, id = label, task = "brief") => {
         const r = h.tool_call({ toolName: "subagent", toolCallId: id, input: { role, label, model, task } }, ctx);
         if (r === undefined) (role === "planner" ? plannerLaunches : ticketDispatches).push(label);
         return r;
       },
-      consult: (question: string, id: string) => inst.call("advice:ecfx-63", "planner", v2Planner, id,
+      consult: (question: string, id: string) => inst.call("advice:ecfx-63", "planner", v2Defaults.planner, id,
         buildPacket({ objective: "Fix ECFX-63", question, trigger: "design", failedOptions: ["plan A"] })),
       result: (call: string, id: string) => h.tool_result({ toolName: "subagent", toolCallId: call, input: {}, isError: false, details: { id } }, ctx),
       boot: (action: string, input: Record<string, unknown> = {}) => h.tool_call({ toolName: action, toolCallId: `b-${action}`, input }, ctx),
@@ -142,10 +142,10 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   // Simultaneous launches at cap 2, exact order; duplicates and over-cap refused.
   assert.match(a.queueSection(), /ECFX-60-approach: next/);
   assert.ok(a.call("ECFX-61").block, "first eligible is the approach investigator");
-  assert.equal(a.call("ECFX-60-approach", "researcher", v2Models.worker, "call-1"), undefined);
-  assert.ok(a.call("ECFX-60-approach", "researcher", v2Models.worker, "call-1").block, "duplicate call id");
-  assert.equal(a.call("ECFX-61", "worker", v2Models.worker, "call-2"), undefined);
-  assert.ok(a.call("ECFX-63", "worker", v2Models.worker, "call-3").block, "cap reached");
+  assert.equal(a.call("ECFX-60-approach", "researcher", v2Defaults.worker, "call-1"), undefined);
+  assert.ok(a.call("ECFX-60-approach", "researcher", v2Defaults.worker, "call-1").block, "duplicate call id");
+  assert.equal(a.call("ECFX-61", "worker", v2Defaults.worker, "call-2"), undefined);
+  assert.ok(a.call("ECFX-63", "worker", v2Defaults.worker, "call-3").block, "cap reached");
   a.result("call-1", "jobA"); a.result("call-1", "jobA");
   a.result("call-2", "jobB"); a.result("call-2", "jobB");
   assert.deepEqual(slice(0), ["dispatch", "dispatch"], "duplicate callbacks dispatch zero extra");
@@ -164,7 +164,7 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
 
   // Interrupt promotion (pure queue): a running approach holds the slot; once the
   // interrupted agent clears, the same item is promoted back to first eligible.
-  const base = { today, diary: diary0, provisional: "", pool: [v2Models.worker, v2Models.bounded], approved: true };
+  const base = { today, diary: diary0, provisional: "", pool: [v2Defaults.worker, v2Defaults.bounded], approved: true };
   assert.deepEqual(reconcileQueue({ ...base, state: stateText(rows0("jobA")), running: [{ id: "jobA", label: "ECFX-60-approach" }] })
     .eligible.map(c => c.label), ["ECFX-61"]);
   assert.equal(reconcileQueue({ ...base, state: stateText(rows0()) }).eligible[0].label, "ECFX-60-approach");
@@ -208,14 +208,15 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   // Agents already recorded in the rows above; clearing them with finished exits
   // on disk drops their reservations instead of reconciling them forever.
   writeState(stateText(rows0(), "ecfx-63"));
-  assert.equal(a.call("ECFX-63", "worker", v2Models.worker, "call-3"), undefined);
+  assert.equal(a.call("ECFX-63", "worker", v2Defaults.worker, "call-3"), undefined);
   a.result("call-3", "jobC");
   assert.deepEqual(ticketDispatches, ["ECFX-60-approach", "ECFX-61", "ECFX-63"]);
   assert.deepEqual(slice(6), ["dispatch"]);
 
-  // Advice: unarmed launch refused, armed Qwen launch goes stale when evidence
-  // changes mid-consultation, and a DeepSeek fallback reply is never Qwen advice.
+  // Advice: unarmed launch after agent_end refused, armed planner launch goes stale when
+  // evidence changes mid-consultation, and a DeepSeek fallback reply is never planner advice.
   const from = kinds().length;
+  a.h.agent_end({ messages: [] }, ctx);
   assert.ok(a.consult("Which design?", "c0").block, "background consultation never launches");
   await a.advice("consult ECFX-62 design Which design?");
   assert.match(notices.at(-1)!, /excluded/);
@@ -227,14 +228,14 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   writeState(stateText(rows0("jobA", "jobB", "jobC"), "ecfx-63"));
   writeDiary(plan("- [ ] ECFX-63 changed fix", "- [ ] ECFX-60 gated fix", "- [ ] ECFX-61 simple fix",
     `- [ ] ECFX-62 claude fix ${SECRET}`));
-  const staleAdvice = a.h.message_end(a.wake("advice:ecfx-63", v2Planner, "jobQ", "recommendation: change it"), ctx);
+  const staleAdvice = a.h.message_end(a.wake("advice:ecfx-63", v2Defaults.planner, "jobQ", "recommendation: change it"), ctx);
   assert.doesNotMatch(staleAdvice.message.content, /recommendation/);
   assert.match(staleAdvice.message.content, /stale/);
   await a.advice("consult ECFX-63 conflict Second question?");
   assert.equal(a.consult("Second question?", "c2"), undefined);
   a.result("c2", "jobQ2");
   const fallbackAdvice = a.h.message_end(a.wake("advice:ecfx-63", "opencode-go/deepseek-v4.1-flash", "jobQ2", "recommendation: fallback"), ctx);
-  assert.match(fallbackAdvice.message.content, /not Qwen/);
+  assert.match(fallbackAdvice.message.content, /not configured planner/);
   assert.deepEqual(plannerLaunches, ["advice:ecfx-63", "advice:ecfx-63"]);
   assert.deepEqual(slice(from), ["rejected", "consult", "rejected", "wake", "stale", "consult", "wake", "rejected"]);
 
@@ -253,10 +254,10 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   assert.equal(dayControl({ stateDir: root, today }, "owner")?.segment, segmentId);
   await b.input("/run-day resume");
   assert.equal(dayControl({ stateDir: root, today }, "owner")?.segment, segmentId);
-  assert.ok(b.call("ECFX-63", "worker", v2Models.worker, "call-9").block, "recorded jobC still reserved after reload");
+  assert.ok(b.call("ECFX-63", "worker", v2Defaults.worker, "call-9").block, "recorded jobC still reserved after reload");
   await b.input("/run-day --v1");
   assert.equal(dayControl({ stateDir: root, today }, "owner")?.mode, "v1");
-  const lateAdvice = b.h.message_end(b.wake("advice:ecfx-63", v2Planner, "jobQ9", "recommendation: late"), ctx);
+  const lateAdvice = b.h.message_end(b.wake("advice:ecfx-63", v2Defaults.planner, "jobQ9", "recommendation: late"), ctx);
   assert.match(lateAdvice.message.content, /do not apply/);
   assert.equal(kinds().length, 15, "v1 records no v2 outcomes");
   b.h.agent_settled(); // settles the rollback reconcile window

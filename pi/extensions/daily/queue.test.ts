@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import daily from "./index.ts";
-import { v2Models } from "./models.ts";
+import { v2Defaults } from "./models.ts";
 import { queueText, reconcileQueue, resultCurrent, type QueueInput } from "./queue.ts";
 import { DayWatcher } from "./watch.ts";
 
@@ -13,7 +13,7 @@ const plan = (...lines: string[]) => ["<!-- start-day:start -->", ...lines, "<!-
 const row = (key: string, stage = "simple") => `- ${key} | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main | stage=${stage}`;
 const state = (...rows: string[]) => [`# run-day ${today}`, "max_agents: 2", "priority: -", ...rows, "notes:"].join("\n");
 const fixture: QueueInput = { today, diary: plan("- [ ] ECFX-11 fix", "- [ ] ECFX-12 fix", "- [ ] audit <!-- p1 -->"),
-  state: state(row("p1"), row("ecfx-12", "approach"), row("ecfx-11")), provisional: "", pool: [v2Models.worker, v2Models.bounded], approved: true };
+  state: state(row("p1"), row("ecfx-12", "approach"), row("ecfx-11")), provisional: "", pool: [v2Defaults.worker, v2Defaults.bounded], approved: true };
 const labels = (overrides: Partial<QueueInput>) => reconcileQueue({ ...fixture, ...overrides }).eligible.map(c => c.label);
 
 // Invoke every handler registered for an event (accounting's message_end and the queue's
@@ -54,6 +54,36 @@ test("full plan order, cap, priority, aliases, promotion conflict and due waits"
     assert.deepEqual(labels({ state: bad }), []);
   assert.deepEqual(labels({ approved: false }), []);
   assert.deepEqual(labels({ pool: [] }), []);
+});
+
+test("queue uses distinct worker, complex and bounded models with deterministic fallback", () => {
+  const models = { ...v2Defaults, worker: "p/worker", complex: "p/complex", bounded: "p/bounded" };
+  const mr = "ecfx/backend!21";
+  const reviewRow = row("dashboard-7", "review").replace("class=auto", "class=review")
+    .replace("mr=-", "mr=ecfx/ecfx-dashboard!7") + ` | sha=${"a".repeat(40)}`;
+  const s = state(row("ecfx-11", "simple"), row("ecfx-12", "approach"), row("ecfx-13", "retry"),
+    row("ecfx-14", "round").replace("mr=-", `mr=${mr}`), reviewRow).replace("max_agents: 2", "max_agents: 6");
+  const diary = plan("- [ ] ECFX-11 fix", "- [ ] ECFX-12 approach", "- [ ] ECFX-13 retry", "- [ ] ECFX-14 round",
+    "- [ ] review [dashboard!7](https://gitlab.com/ecfx/ecfx-dashboard/-/merge_requests/7)");
+  const base = { ...fixture, diary, state: s, models, gates: [mr, "ecfx/ecfx-dashboard!7"],
+    pool: ["p/worker", "p/complex", "p/bounded"] };
+  const q = reconcileQueue(base);
+  assert.equal(q.error, "");
+  assert.deepEqual(Object.fromEntries(q.eligible.map(c => [c.label, c.model])), {
+    "ECFX-11": "p/worker", "ECFX-12-approach": "p/complex", "ECFX-13": "p/complex",
+    "ECFX-14": "p/bounded", "DASHBOARD-7": "p/bounded",
+  });
+  const modelOf = (pool: string[], key: string) =>
+    reconcileQueue({ ...base, pool }).candidates.find(c => c.key === key)?.model;
+  assert.equal(modelOf(["p/complex", "p/bounded"], "ecfx-11"), "p/complex", "ticket falls back from missing worker");
+  assert.equal(modelOf(["p/complex", "p/bounded"], "dashboard-7"), "p/bounded");
+  assert.equal(modelOf(["p/worker", "p/bounded"], "ecfx-12"), "p/worker", "approach falls back from missing complex");
+  assert.equal(modelOf(["p/worker", "p/bounded"], "ecfx-13"), "p/worker", "retry falls back from missing complex");
+  assert.equal(modelOf(["p/worker", "p/complex"], "dashboard-7"), "p/worker", "review falls back from missing bounded");
+  assert.equal(modelOf(["p/worker", "p/complex"], "ecfx-14"), "p/worker", "round falls back from missing bounded");
+  const none = reconcileQueue({ ...base, pool: [] });
+  assert.deepEqual(none.eligible, []);
+  assert.ok(none.candidates.every(c => c.blocked === "no live worker"));
 });
 
 test("round and review count, review requires gate and exact evidence revision", () => {
@@ -99,7 +129,7 @@ test("Pi replay: inert dry, trusted go, simultaneous launches, duplicate callbac
     await handlers.session_start({ reason: "startup" }, ctx);
     return { handlers, input: (text: string, source = "interactive") => handlers.input({ text, source }, ctx),
       watch: () => watch.execute("w", { action: "start" }),
-      call: (label: string, role = "worker", toolCallId = label) => handlers.tool_call({ toolName: "subagent", toolCallId, input: { role, label, model: v2Models.bounded, task: "test" } }, ctx) };
+      call: (label: string, role = "worker", toolCallId = label) => handlers.tool_call({ toolName: "subagent", toolCallId, input: { role, label, model: v2Defaults.bounded, task: "test" } }, ctx) };
   };
   let a = await open();
   t.after(() => {
@@ -196,7 +226,7 @@ test("staged routes, children, priority idle, evidence and reservations fail clo
   assert.equal(approach.eligible[0].label, "P1-approach");
   assert.equal(approach.eligible[0].role, "researcher");
   assert.equal(approach.eligible[0].route, "approach");
-  assert.equal(approach.eligible[0].model, v2Models.worker);
+  assert.equal(approach.eligible[0].model, v2Defaults.worker);
   const approved = reconcileQueue({ ...fixture, diary: plan("- [ ] audit <!-- p1 -->"), state: state(row("p1", "approved")) });
   assert.equal(approved.eligible[0].label, "P1");
   assert.equal(approved.eligible[0].route, "ticket");
@@ -302,7 +332,7 @@ async function replayFixture(t: import("node:test").TestContext, opts: { diary?:
       handlers, ctx,
       watch: async () => (await tool.execute("w", { action: "start" })).content[0].text,
       input: (text: string, source = "interactive") => handlers.input({ text, source }, ctx),
-      call: (label: string, role = "worker", model = v2Models.bounded, task = "test", id = label) =>
+      call: (label: string, role = "worker", model = v2Defaults.bounded, task = "test", id = label) =>
         handlers.tool_call({ toolName: "subagent", toolCallId: id, input: { role, label, model, task } }, ctx),
       result: (call: string, id: string) => handlers.tool_result({ toolName: "subagent", toolCallId: call, input: {}, isError: false, details: { id } }, ctx),
       bash: (command: string, isError = false) => handlers.tool_result({ toolName: "bash", toolCallId: command, input: { command }, isError }, ctx),
@@ -334,19 +364,19 @@ test("v2 replay: approval, staged approach, duplicate concurrent launches and st
   await a.input("/run-day --v2");
   assert.ok(a.boot("write", { path: f.statePath, content: "x" }).block, "state write waits for go ahead");
   assert.ok(a.boot("run_day_watch", { action: "start" }).block, "watcher waits for go ahead");
-  assert.ok(a.call("ECFX-30-approach", "researcher", v2Models.worker).block, "launch waits for go ahead");
+  assert.ok(a.call("ECFX-30-approach", "researcher", v2Defaults.worker).block, "launch waits for go ahead");
   await a.input("go ahead");
   await a.watch();
-  assert.ok(a.call("ECFX-30-approach", "worker", v2Models.worker).block, "approach forbids worker implementation");
-  assert.ok(a.call("ECFX-30-approach", "researcher", v2Models.bounded).block, "approach uses the complex model");
-  assert.ok(a.call("ECFX-30", "worker", v2Models.worker).block, "must use the queue label");
-  assert.equal(a.call("ECFX-30-approach", "researcher", v2Models.worker, "approach brief", "call-1"), undefined);
-  assert.ok(a.call("ECFX-30-approach", "researcher", v2Models.worker, "approach brief", "call-1").block, "duplicate callback id");
-  assert.ok(a.call("ECFX-30-approach", "researcher", v2Models.worker, "approach brief", "call-2").block, "duplicate concurrent work");
+  assert.ok(a.call("ECFX-30-approach", "worker", v2Defaults.worker).block, "approach forbids worker implementation");
+  assert.ok(a.call("ECFX-30-approach", "researcher", v2Defaults.bounded).block, "approach uses the complex model");
+  assert.ok(a.call("ECFX-30", "worker", v2Defaults.worker).block, "must use the queue label");
+  assert.equal(a.call("ECFX-30-approach", "researcher", v2Defaults.worker, "approach brief", "call-1"), undefined);
+  assert.ok(a.call("ECFX-30-approach", "researcher", v2Defaults.worker, "approach brief", "call-1").block, "duplicate callback id");
+  assert.ok(a.call("ECFX-30-approach", "researcher", v2Defaults.worker, "approach brief", "call-2").block, "duplicate concurrent work");
   const sections: any = {};
   a.handlers.before_agent_start({ systemPromptOptions: { sections } }, f.ctx);
   assert.match(sections.daily_queue, /Reconcile ecfx-30: launch uncertain; do not retry/);
-  assert.equal(a.call("ECFX-31", "worker", v2Models.worker, "simple brief", "call-3"), undefined, "uncertain hold blocks that key, not other slots");
+  assert.equal(a.call("ECFX-31", "worker", v2Defaults.worker, "simple brief", "call-3"), undefined, "uncertain hold blocks that key, not other slots");
   a.result("call-1", "jobA");
   a.result("call-1", "jobA");
   assert.equal(f.outcomes.filter(o => o.kind === "dispatch").length, 1);
@@ -360,7 +390,7 @@ test("v2 replay: approval, staged approach, duplicate concurrent launches and st
   assert.ok(f.outcomes.filter(o => o.kind === "stale").length >= 2);
   assert.ok(f.outcomes.every(o => o.segment && Object.keys(o).length === 2));
   a.ctx.model = { provider: "qwen-token-plan-individual", id: "qwen4-max" };
-  assert.ok(a.call("ECFX-31", "worker", v2Models.worker, "simple brief", "call-4").block, "parent model is checked");
+  assert.ok(a.call("ECFX-31", "worker", v2Defaults.worker, "simple brief", "call-4").block, "parent model is checked");
   a.close();
 });
 
@@ -376,17 +406,17 @@ test("v2 replay: approved approach brief and review gate guards", async t => {
   await a.input("/run-day --v2");
   await a.input("go ahead");
   await a.watch();
-  assert.ok(a.call("ECFX-40", "worker", v2Models.bounded, "brief without approach").block);
-  assert.ok(a.call("ECFX-40", "researcher", v2Models.bounded, "Use the saved approach.").block);
-  assert.equal(a.call("ECFX-40", "worker", v2Models.bounded, "brief\nUse the saved approach."), undefined);
+  assert.ok(a.call("ECFX-40", "worker", v2Defaults.bounded, "brief without approach").block);
+  assert.ok(a.call("ECFX-40", "researcher", v2Defaults.bounded, "Use the saved approach.").block);
+  assert.equal(a.call("ECFX-40", "worker", v2Defaults.bounded, "brief\nUse the saved approach."), undefined);
   a.result("ECFX-40", "apprJob");
-  assert.ok(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief").block, "review gate is required");
+  assert.ok(a.call("DASHBOARD-7", "worker", v2Defaults.bounded, "review brief").block, "review gate is required");
   a.bash("review-gate ecfx/ecfx-dashboard 7", true);
-  assert.ok(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief", "rev-fail").block, "failed gate does not count");
+  assert.ok(a.call("DASHBOARD-7", "worker", v2Defaults.bounded, "review brief", "rev-fail").block, "failed gate does not count");
   a.bash("~/.local/bin/review-gate ecfx/ecfx-dashboard 7");
-  assert.equal(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief", "rev-fail-launch"), undefined);
+  assert.equal(a.call("DASHBOARD-7", "worker", v2Defaults.bounded, "review brief", "rev-fail-launch"), undefined);
   a.handlers.tool_result({ toolName: "subagent", toolCallId: "rev-fail-launch", input: {}, isError: true, details: {} }, f.ctx);
-  assert.equal(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief", "rev-2"), undefined, "sync launch error restores the consumed review gate");
+  assert.equal(a.call("DASHBOARD-7", "worker", v2Defaults.bounded, "review brief", "rev-2"), undefined, "sync launch error restores the consumed review gate");
   a.result("rev-2", "revJob");
   assert.equal(f.outcomes.filter(o => o.kind === "dispatch").length, 2, "failed launch records no dispatch");
 });
@@ -401,7 +431,7 @@ test("v2 outcomes: verified on guarded main-owned tick, rework on retry dispatch
   await a.input("go ahead");
   await a.watch();
   await a.input("no, do it another way");
-  assert.equal(a.call("ECFX-71", "worker", v2Models.bounded, "retry brief", "retry-call"), undefined);
+  assert.equal(a.call("ECFX-71", "worker", v2Defaults.bounded, "retry brief", "retry-call"), undefined);
   a.result("retry-call", "jobR");
   assert.deepEqual(f.outcomes.map(o => o.kind), ["dispatch", "rework"]);
 
@@ -431,14 +461,14 @@ test("v2 rollback and new segment keep prior reservations fail-closed", async t 
   await a.input("/run-day --v2");
   await a.input("go ahead");
   await a.watch();
-  assert.equal(a.call("ECFX-80", "worker", v2Models.bounded, "brief", "call-old"), undefined);
+  assert.equal(a.call("ECFX-80", "worker", v2Defaults.bounded, "brief", "call-old"), undefined);
   await a.input("/run-day --v1");
   await a.input("/run-day --v2");
   await a.input("go ahead");
   a.handlers.agent_settled();
   const saved = f.entries.filter(e => e.customType === "daily-queue").at(-1).data;
   assert.ok(saved.reservations.some((r: any) => r.call === "call-old"), "prior-segment reservation is preserved, not dropped");
-  assert.ok(a.call("ECFX-80", "worker", v2Models.bounded, "brief", "call-new").block);
+  assert.ok(a.call("ECFX-80", "worker", v2Defaults.bounded, "brief", "call-new").block);
   const sections: any = {};
   a.handlers.before_agent_start({ systemPromptOptions: { sections } }, f.ctx);
   assert.match(sections.daily_queue, /Reconcile ecfx-80: launch uncertain; do not retry/);

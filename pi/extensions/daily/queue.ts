@@ -4,14 +4,14 @@ import { extractBlock, mrKeysOf, parseItems, ticketKey } from "./mod/diary.ts";
 import { parseRunState } from "./mod/runstate.ts";
 import { recheckDue } from "./mod/waits.ts";
 import { REPORT_MARK } from "./mod/warm.ts";
-import { v2Models } from "./models.ts";
+import { resolveModels, v2Defaults, type DailyModels } from "./models.ts";
 
 export type Route = "ticket" | "approach" | "review" | "round" | "child";
 export type Reservation = { call: string; key: string; route: Route; revision: string; id?: string; recorded?: boolean; rework?: boolean };
 export type QueueInput = {
   today: string; diary: string; state: string; provisional: string; notes?: string;
   reservations?: Reservation[]; running?: { id: string; label: string }[]; finished?: string[];
-  approved: boolean; pool: string[]; gates?: string[]; approaches?: Record<string, string>;
+  approved: boolean; pool: string[]; gates?: string[]; approaches?: Record<string, string>; models?: DailyModels;
 };
 type Candidate = {
   key: string; route: Route; label: string; role: "worker" | "researcher"; model: string | undefined;
@@ -83,6 +83,12 @@ function routeFor(run: Row | undefined): Route {
   return "ticket";
 }
 
+function dispatchRole(route: Route, run: Row | undefined): "worker" | "complex" | "bounded" {
+  if (route === "approach" || run?.stage === "retry" || (run?.retries ?? 0) > 0) return "complex";
+  if (["review", "round", "child"].includes(route)) return "bounded";
+  return "worker";
+}
+
 function childrenOf(block: string, line: string): string {
   const lines = block.split("\n");
   const start = lines.indexOf(line);
@@ -116,6 +122,7 @@ function stageBlock(run: Row, route: Route, started: boolean, children: string, 
 /** No I/O. Both the preview and the last preflight use the entire current plan. */
 export function reconcileQueue(input: QueueInput) {
   const { today, diary, state, provisional, pool } = input;
+  const models = input.models ?? v2Defaults;
   const block = extractBlock(diary);
   const items = parseItems(diary);
   const notes = parseAgent(input.notes ?? "");
@@ -178,8 +185,7 @@ export function reconcileQueue(input: QueueInput) {
     const route = routeFor(run);
     const role: Candidate["role"] = route === "approach" ? "researcher" : "worker";
     const label = key.toUpperCase() + (route === "approach" ? "-approach" : "");
-    const preferred = ["review", "round", "child"].includes(route) ? v2Models.bounded : v2Models.worker;
-    const model = [preferred, v2Models.worker, v2Models.bounded].find(m => pool.includes(m));
+    const model = resolveModels(models, pool)[dispatchRole(route, run)];
     const children = block ? childrenOf(block, item.line) : "";
     const revision = digest(JSON.stringify([item.text, children, input.approaches?.[key], run?.cls, run?.mrs, run?.sha]));
     const side = aliases.some(k => external.has(k));

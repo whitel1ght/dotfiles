@@ -1,10 +1,8 @@
 import { createHash } from "node:crypto";
-import { v2Planner } from "./models.ts";
-
-// Qwen4 Max advice and Claude ownership safeguards for v2 (pure, no I/O).
-// Advice comes only through pi-sub's read-only `planner` role on v2Planner; it is never
-// a parent model switch, never an unattended subscription call, and a pi-sub fallback to
-// another model is never Qwen advice.
+// Configured planner advice and Claude ownership safeguards for v2 (pure, no I/O).
+// Advice comes only through pi-sub's read-only `planner` role on the configured planner; it
+// is never a parent model switch, never an unattended subscription call, and a pi-sub
+// fallback to another model is never planner advice.
 
 export const CONSULT_CAP = 10; // counted consultations per day, not inference requests
 
@@ -75,9 +73,12 @@ export function requestConsult(state: AdviceState, req: ConsultRequest):
   const cacheKey = consultKey(req.taskKey, req.evidenceRevision, req.question);
   const prior = find({ ...state, records }, cacheKey);
   if (prior?.segment === req.segment && prior.owner === req.owner) {
-    if (prior.status === "delivered") return done("reuse" as never, "Unchanged advice reused; no new consultation", prior);
+    if (prior.status === "delivered") return done("reuse" as never, "Unchanged planner advice reused; no new consultation", prior);
     if (prior.status === "inflight") return done("duplicate" as never, "Consultation already in flight for this question", prior);
   }
+  const running = records.find(r => r.status === "inflight");
+  if (running)
+    return done("blocked" as never, `One consultation in flight at a time globally; wait for ${running.taskKey} advice before starting another question`, undefined);
   if (!req.plannerAvailable) {
     const record: AdviceRecord = { cacheKey, taskKey: req.taskKey.toLowerCase(), evidenceRevision: req.evidenceRevision,
       question: normQuestion(req.question), trigger: req.trigger, owner: req.owner, segment: req.segment, status: "parked", reason: "planner unavailable" };
@@ -118,7 +119,7 @@ export function cancelAdvice(state: AdviceState, input: { taskKey: string; segme
 /** Apply a returned advice text. Anything stale, foreign-segment, post-rollback (mode != v2),
  * from a fallback model, or no longer matching the evidence/owner is rejected, never adopted. */
 export function deliverAdvice(state: AdviceState, input: {
-  cacheKey: string; advice: string; model: string; evidenceRevision: string; owner: string; segment: string; mode: string;
+  cacheKey: string; advice: string; model: string; planner: string; evidenceRevision: string; owner: string; segment: string; mode: string;
 }): { state: AdviceState; action: "delivered" | "rejected" | "stale"; reason: string } {
   const records = state.records.map(r => ({ ...r }));
   // A cacheKey can recur (rejected/stale record, then a fresh launch): deliver only to the inflight one.
@@ -131,12 +132,12 @@ export function deliverAdvice(state: AdviceState, input: {
   if (input.mode !== "v2") return finish("stale", "Advice arrived after v2 rollback; ignored in v1", "stale");
   if (record.segment !== input.segment) return finish("stale", "Advice belongs to another segment", "stale");
   const baseModel = (input.model ?? "").replace(/:[^:/]+$/, ""); // strip optional :thinking/:high suffix
-  if (baseModel !== v2Planner)
-    return finish("rejected", `Fallback model ${input.model || "unknown"} is not Qwen advice and never counts as Qwen approval`, "rejected");
+  if (baseModel !== input.planner)
+    return finish("rejected", `Fallback model ${input.model || "unknown"} is not configured planner ${input.planner} advice and never counts as planner approval`, "rejected");
   if (record.evidenceRevision !== input.evidenceRevision) return finish("stale", "Evidence changed during consultation; advice is stale", "stale");
   if (record.owner !== input.owner) return finish("stale", "Ownership changed during consultation; advice is stale", "stale");
   record.advice = input.advice; record.model = baseModel;
-  return finish("delivered", "Qwen advice delivered", "delivered");
+  return finish("delivered", "Configured planner advice delivered", "delivered");
 }
 
 /** Delivered advice is adopted only while evidence, owner, segment and mode are still current. */
@@ -152,7 +153,7 @@ export function decideAdvice(state: AdviceState, input: {
   if (record.evidenceRevision !== input.evidenceRevision) return reject("Evidence changed; advice invalidated");
   if (record.owner !== input.owner) return reject("Ownership changed; advice invalidated");
   if (!input.adopt) return reject("Advice rejected by user");
-  return { state: { ...state, records }, action: "adopted", reason: `Qwen advice adopted for ${input.taskKey}` };
+  return { state: { ...state, records }, action: "adopted", reason: `Planner advice adopted for ${input.taskKey}` };
 }
 
 /** The packet sent to the planner: objective, constraints, verified excerpts, failed options
