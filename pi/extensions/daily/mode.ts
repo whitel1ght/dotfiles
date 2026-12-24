@@ -93,28 +93,55 @@ function validControl(m: DayControl) {
 }
 
 export function claimDay(p: Day, session: string) {
-  dayControl(p, session); // throws unless ours, absent, or a validated dead-owner takeover
   const file = ownerPath(p.stateDir, p.today);
   mkdirSync(p.stateDir, { recursive: true });
-  const current = optional(file);
-  if (current === undefined) {
-    writeFileSync(file, formatOwner(session), { flag: "wx", mode: 0o600 });
-  } else if (parseOwner(current) !== session) {
-    const temp = `${file}.${randomUUID()}`; // atomic replace of the stale owner
-    try {
-      writeFileSync(temp, formatOwner(session), { flag: "wx", mode: 0o600 });
-      renameSync(temp, file);
-    } finally { rmSync(temp, { force: true }); }
-  }
-  if (parseOwner(optional(file) ?? null) !== session) throw new Error("Day ownership changed");
+  const claimLock = `${file}.claim`;
+  const take = () => {
+    try { writeFileSync(claimLock, `${process.pid}\n`, { flag: "wx", mode: 0o600 }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      let pid = 0;
+      try { pid = Number(readFileSync(claimLock, "utf8").trim()); } catch { /* fail closed on unreadable claim */ }
+      if (!Number.isSafeInteger(pid) || pid <= 0 || alive(pid)) throw new Error("Day ownership claim in progress; retry /run-day");
+      rmSync(claimLock, { force: true });
+      writeFileSync(claimLock, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
+    }
+  };
+  take();
+  try {
+    dayControl(p, session); // throws unless ours, absent, or a validated dead-owner takeover
+    const current = optional(file);
+    if (current === undefined) {
+      writeFileSync(file, formatOwner(session), { flag: "wx", mode: 0o600 });
+    } else if (parseOwner(current) !== session) {
+      const temp = `${file}.${randomUUID()}`; // atomic replace of the stale owner
+      try {
+        writeFileSync(temp, formatOwner(session), { flag: "wx", mode: 0o600 });
+        renameSync(temp, file);
+      } finally { rmSync(temp, { force: true }); }
+    }
+    if (parseOwner(optional(file) ?? null) !== session) throw new Error("Day ownership changed");
+  } finally { rmSync(claimLock, { force: true }); }
+}
+
+function sameControl(a: DayControl | undefined, b: DayControl) {
+  return !!a && validControl(a) && a.date === b.date && a.session === b.session && a.segment === b.segment &&
+    a.mode === b.mode && a.profile === b.profile && a.pid === b.pid && a.watching === b.watching;
 }
 
 export function saveControl(p: Day, control: DayControl | undefined) {
   const path = marker(p);
   if (!control) return rmSync(path);
+  if (parseOwner(optional(ownerPath(p.stateDir, p.today)) ?? null) !== control.session)
+    throw new Error("Day ownership changed before saving control; reconcile before retrying");
   const temp = `${path}.${randomUUID()}`;
   try {
     writeFileSync(temp, JSON.stringify(control) + "\n", { flag: "wx", mode: 0o600 });
     renameSync(temp, path);
   } finally { rmSync(temp, { force: true }); }
+  if (parseOwner(optional(ownerPath(p.stateDir, p.today)) ?? null) !== control.session)
+    throw new Error("Day ownership changed while saving control; reconcile before retrying");
+  let saved: DayControl | undefined;
+  try { saved = JSON.parse(optional(path) ?? "null"); } catch { saved = undefined; }
+  if (!sameControl(saved, control)) throw new Error("Day control changed while saving control; reconcile before retrying");
 }

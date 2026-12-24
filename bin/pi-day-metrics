@@ -486,7 +486,7 @@ def report_v2(day, sessions):
                           '20_days_observed_list_usd': round(total['list_usd_observed']*20, 8)
                                                     if total['priced_records'] == total['records'] and total['records'] else None},
               'outcomes_observed': {k: outcomes.get(k) for k in OUTCOMES},
-              'outcomes_scope': 'observed ledger events only; null = none recorded',
+              'outcomes_scope': 'observed ledger events only; null = none recorded; verified/rework emitted by extension; correction is manual/not plugin-emitted',
               'completed_jobs': sum(a['state']=='done' for a in attempts),
               'parent_calls_per_wake': own['calls']/outcomes['wake'] if outcomes['wake'] else None,
               'parent_http_errors_observed': sum(r.get('httpError') is True for r in rows),

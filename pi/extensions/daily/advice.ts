@@ -20,13 +20,13 @@ export type ConsultRequest = {
 export type AdviceRecord = {
   cacheKey: string; taskKey: string; evidenceRevision: string; question: string;
   trigger: ConsultTrigger; owner: string; segment: string;
-  status: "inflight" | "delivered" | "parked" | "rejected" | "stale";
+  status: "inflight" | "delivered" | "parked" | "rejected" | "stale" | "cancelled";
   advice?: string; model?: string; agentId?: string; call?: string; reason?: string;
 };
 export type AdviceState = { records: AdviceRecord[]; consultations: number; armed?: { taskKey: string; question?: string; trigger?: string } };
 export const emptyAdvice = (): AdviceState => ({ records: [], consultations: 0 });
 
-const adviceStatuses = new Set(["inflight", "delivered", "parked", "rejected", "stale"]);
+const adviceStatuses = new Set(["inflight", "delivered", "parked", "rejected", "stale", "cancelled"]);
 const isStr = (v: unknown): v is string => typeof v === "string";
 /** Strict shape check for restored daemon state: anything less is reconciled, never trusted. */
 export function validAdviceState(value: unknown): value is AdviceState {
@@ -90,6 +90,29 @@ export function requestConsult(state: AdviceState, req: ConsultRequest):
     question: normQuestion(req.question), trigger: req.trigger, owner: req.owner, segment: req.segment, status: "inflight" };
   records.push(record);
   return done("start" as never, "Consultation started", record, state.consultations + 1);
+}
+
+/** Cancel launch-uncertain inflight records (no agent id) for one key in the current segment.
+ * Live consultations with an agent id stay fail-closed; the consultation count is kept because
+ * an uncertain launch may have spent a request. */
+export function cancelAdvice(state: AdviceState, input: { taskKey: string; segment: string; mode: string }):
+  { state: AdviceState; action: "cancelled" | "blocked"; reason: string } {
+  const records = state.records.map(r => ({ ...r }));
+  const key = input.taskKey.toLowerCase();
+  if (input.mode !== "v2") return { state, action: "blocked", reason: "Advice cannot be cancelled outside v2" };
+  const pending = records.filter(r => r.taskKey === key && r.status === "inflight" && r.segment === input.segment);
+  if (!pending.length) return { state, action: "blocked", reason: `No in-flight consultation for ${key}` };
+  const uncertain = pending.filter(r => !r.agentId);
+  if (!uncertain.length) {
+    const ids = pending.map(r => r.agentId).join(", ");
+    return { state, action: "blocked", reason: `Consultation for ${key} already has planner agent id ${ids}; reconcile or stop that job before cancelling` };
+  }
+  for (const record of uncertain) {
+    record.status = "cancelled";
+    record.reason = "Cancelled uncertain launch without an agent id; reconcile jobs before retrying";
+  }
+  return { state: { ...state, records }, action: "cancelled",
+    reason: `Cancelled ${uncertain.length} uncertain consultation(s) for ${key}; the ${state.consultations} counted consultation(s) stay counted` };
 }
 
 /** Apply a returned advice text. Anything stale, foreign-segment, post-rollback (mode != v2),

@@ -270,12 +270,12 @@ test("staged routes, children, priority idle, evidence and reservations fail clo
 async function replayFixture(t: import("node:test").TestContext, opts: { diary?: string; state?: string; worker?: boolean } = {}) {
   const root = mkdtempSync(join(tmpdir(), "daily-queue-replay-"));
   const old = { ...process.env };
-  const env: Record<string, string> = { HOME: root, DOTFILES_DIR: root, WIKI_DIR: root, PATH: root, DECISIONS_DIR: root,
+  const env: Record<string, string> = { HOME: root, DOTFILES_DIR: root, WIKI_DIR: join(root, "wiki"), PATH: root, DECISIONS_DIR: root,
     RUN_DAY_DATE: today, RUN_DAY_STATE_DIR: root, PI_SUB_STATE_DIR: root, FRICTION_LIVE_WORKER: "1" };
   Object.assign(process.env, env);
   delete process.env.PI_SUBAGENT;
-  mkdirSync(join(root, "diary"), { recursive: true });
-  const diaryPath = join(root, "diary", `${today}.md`), statePath = join(root, `${today}.md`);
+  mkdirSync(join(root, "wiki", "diary"), { recursive: true });
+  const diaryPath = join(root, "wiki", "diary", `${today}.md`), statePath = join(root, `${today}.md`);
   if (opts.diary !== undefined) writeFileSync(diaryPath, opts.diary);
   if (opts.state !== undefined) writeFileSync(statePath, opts.state);
   const entries: any[] = [], outcomes: any[] = [], notices: string[] = [];
@@ -384,9 +384,64 @@ test("v2 replay: approved approach brief and review gate guards", async t => {
   a.bash("review-gate ecfx/ecfx-dashboard 7", true);
   assert.ok(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief", "rev-fail").block, "failed gate does not count");
   a.bash("~/.local/bin/review-gate ecfx/ecfx-dashboard 7");
-  assert.equal(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief", "rev-1"), undefined);
-  a.result("rev-1", "revJob");
-  assert.equal(f.outcomes.filter(o => o.kind === "dispatch").length, 2);
+  assert.equal(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief", "rev-fail-launch"), undefined);
+  a.handlers.tool_result({ toolName: "subagent", toolCallId: "rev-fail-launch", input: {}, isError: true, details: {} }, f.ctx);
+  assert.equal(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief", "rev-2"), undefined, "sync launch error restores the consumed review gate");
+  a.result("rev-2", "revJob");
+  assert.equal(f.outcomes.filter(o => o.kind === "dispatch").length, 2, "failed launch records no dispatch");
+});
+
+test("v2 outcomes: verified on guarded main-owned tick, rework on retry dispatch, correction not emitted", async t => {
+  const diary = plan("- [ ] ECFX-71 retry fix", "- [ ] ECFX-72 user thing");
+  const retry = row("ecfx-71", "retry").replace("retries=0", "retries=1");
+  const me = row("ecfx-72").replace("class=auto", "class=me");
+  const f = await replayFixture(t, { diary, state: state(retry, me) });
+  const a = await f.open();
+  await a.input("/run-day --v2");
+  await a.input("go ahead");
+  await a.watch();
+  await a.input("no, do it another way");
+  assert.equal(a.call("ECFX-71", "worker", v2Models.bounded, "retry brief", "retry-call"), undefined);
+  a.result("retry-call", "jobR");
+  assert.deepEqual(f.outcomes.map(o => o.kind), ["dispatch", "rework"]);
+
+  const badTick = a.handlers.tool_call({ toolName: "edit", toolCallId: "tick-bad", input: { path: f.diaryPath,
+    edits: [{ oldText: "- [ ] ECFX-71 retry fix", newText: "- [x] ECFX-71 retry fix" }] } }, f.ctx);
+  assert.ok(badTick.block, "tick without evidence stays blocked");
+  assert.equal(f.outcomes.filter(o => o.kind === "verified").length, 0);
+
+  const meTick = a.handlers.tool_call({ toolName: "edit", toolCallId: "tick-me", input: { path: f.diaryPath,
+    edits: [{ oldText: "- [ ] ECFX-72 user thing", newText: "- [x] ECFX-72 user thing · merged" }] } }, f.ctx);
+  assert.equal(meTick, undefined);
+  a.handlers.tool_result({ toolName: "edit", toolCallId: "tick-me", input: {}, isError: false, details: {} }, f.ctx);
+  assert.equal(f.outcomes.filter(o => o.kind === "verified").length, 0, "user-owned me item is not a verified outcome");
+
+  const goodTick = a.handlers.tool_call({ toolName: "edit", toolCallId: "tick-done", input: { path: f.diaryPath,
+    edits: [{ oldText: "- [ ] ECFX-71 retry fix", newText: "- [x] ECFX-71 retry fix · merged" }] } }, f.ctx);
+  assert.equal(goodTick, undefined);
+  a.handlers.tool_result({ toolName: "edit", toolCallId: "tick-done", input: {}, isError: false, details: {} }, f.ctx);
+  assert.deepEqual(f.outcomes.map(o => o.kind), ["dispatch", "rework", "verified"]);
+  assert.ok(!f.outcomes.some(o => o.kind === "correction"), "correction stays manual/unemitted");
+});
+
+test("v2 rollback and new segment keep prior reservations fail-closed", async t => {
+  const diary = plan("- [ ] ECFX-80 fix");
+  const f = await replayFixture(t, { diary, state: state(row("ecfx-80", "simple")) });
+  const a = await f.open();
+  await a.input("/run-day --v2");
+  await a.input("go ahead");
+  await a.watch();
+  assert.equal(a.call("ECFX-80", "worker", v2Models.bounded, "brief", "call-old"), undefined);
+  await a.input("/run-day --v1");
+  await a.input("/run-day --v2");
+  await a.input("go ahead");
+  a.handlers.agent_settled();
+  const saved = f.entries.filter(e => e.customType === "daily-queue").at(-1).data;
+  assert.ok(saved.reservations.some((r: any) => r.call === "call-old"), "prior-segment reservation is preserved, not dropped");
+  assert.ok(a.call("ECFX-80", "worker", v2Models.bounded, "brief", "call-new").block);
+  const sections: any = {};
+  a.handlers.before_agent_start({ systemPromptOptions: { sections } }, f.ctx);
+  assert.match(sections.daily_queue, /Reconcile ecfx-80: launch uncertain; do not retry/);
 });
 
 test("v1 replay keeps v1 dispatch, message and outcome behavior", async t => {

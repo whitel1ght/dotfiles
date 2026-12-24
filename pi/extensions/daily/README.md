@@ -68,7 +68,8 @@ extension-injected resume:
   `go ahead`; nothing launches or starts the watcher before that.
 - `/run-day --v2 --dry` — local preview only: eligibility, routes, blockers, externally
   owned keys and anticipated briefs from the current files. No claim, marker, state
-  write, watcher, agent, usage read or approval.
+  write, watcher, agent, usage read or approval. Dry runs in either mode stay previews
+  even when a foreign session currently owns or watches the day.
 - `/run-day --v1` — explicit rollback at a safe boundary (idle, after reconcile): stops
   new v2 dispatches, closes the v2 measurement segment (`rollback`), and resumes the
   same run state, watcher and diary under v1. No checkout/reset, new session, cursor
@@ -93,25 +94,38 @@ stale owner file is atomically replaced, and a fresh segment starts — the new
 session is never treated as a resume of the old segment. Malformed markers,
 owner/marker session mismatches and ambiguous state stay blocked: reconcile
 them manually (fix or remove the dated `.pi-mode`/`.owner` in the state dir)
-before retrying. If the `.pi-mode` file is missing while this session has an
+before retrying. Takeover claims are serialized with a short-lived claim lock
+(a dead holder is recovered, a live one fails closed), and saving the mode marker
+re-verifies both owner and marker so a raced claim cannot proceed. If the `.pi-mode` file is missing while this session has an
 active segment, plain and extension resumes stay blocked (no automatic v1
 downgrade); type an explicit `/run-day --v1` or `/run-day --v2` to reconcile,
 which recreates the marker and clears the block.
 
 A synchronous `subagent` launch error (known not-launched, no job id) releases
-its reservation and any consultation created for that call (cap refunded) so
-the key/question is not wedged; launches that returned an id, or whose outcome
-is uncertain, stay fail-closed until reconciled. A planner wake whose head is
-not `done` (`failed`/`stopped`) is rejected, scrubbed and never stored or
-reused as advice.
+its reservation, restores a review gate consumed for that launch, and releases
+any consultation created for that call (cap refunded) so the key/question is not
+wedged; launches that returned an id, or whose outcome is uncertain, stay
+fail-closed until reconciled. A launch-uncertain inflight consultation with no
+agent id can be cleared with the typed `/daily-advice cancel <KEY>`: it marks
+only that segment's id-less inflight records `cancelled`, refuses while a
+planner job for the key is still running or an inflight record already has an
+agent id, and keeps the consultation counted (an uncertain launch may have spent
+a request). A planner wake whose head is not `done` (`failed`/`stopped`) is
+rejected, scrubbed and never stored or reused as advice.
 
 **Deterministic queue and wake guard (v2).** `reconcileQueue` (`queue.ts`) is a pure
 function over the full current plan, run state, provisional state, reservations,
 running/finished IDs and the live model pool — never a truncated prompt. It returns
-dispatches in plan order up to `max_agents` free slots (every route counts), with
+dispatches in plan order within queued auto/review items, then open children in plan
+order, up to `max_agents` free slots (every route counts), with
 blocked reasons for external/disputed ownership, the priority lock, waits, needs-you,
 missing stage/approach/review-gate evidence, evidence already in the diary, and
-uncertain launches (`Reconcile …; do not retry`). The extension rechecks at launch and
+uncertain launches (`Reconcile …; do not retry`). Rows must use the current run-state
+fields (`owner`, `needs_you`, `agent`, `round`); legacy/Claude rows missing them fail
+closed as malformed instead of being guessed. On rollback or a new segment, stale
+advice records are dropped but reservations are intentionally retained and keep
+blocking dispatch (fail closed: a prior-segment job may still be running; reconcile
+it before relaunching). The extension rechecks at launch and
 again when a result lands (`resultCurrent`): a completion whose key, revision or
 recorded ID no longer matches is stale and is never applied or relaunched. Duplicate
 tool callbacks record one dispatch; the same reservation survives a reload until the
@@ -133,24 +147,34 @@ that question. The packet is objective, constraints, verified excerpts fenced as
 failed options and the one question — no transcript or raw inbox. Advice whose evidence
 revision or owner changed in flight, from another segment, after rollback, or delivered
 by a fallback model is rejected/stale, never adopted as Qwen approval; `/daily-advice
-adopt|reject <KEY>` records the user's decision while the evidence is still current.
+adopt|reject <KEY>` records the user's decision while the evidence is still current;
+`/daily-advice cancel <KEY>` clears launch-uncertain id-less inflight records as above.
 
 **Claude handoff safeguards.** `/handoff <KEY>` before dispatch is the normal path; the
 user starts Claude Code themselves — v2 never auto-starts a session or stops a running
 worker to transfer ownership (a mid-flight transfer defers until the work is reconciled).
 `owner=external:<KEY>` items (including provisional reservations in
 `<date>.pre-run.md`) are excluded from dispatch, review rounds and advice; where
-provisional and regular ownership disagree the key stays blocked in both. `/report-back
+provisional and regular ownership disagree the key stays blocked in both. Disputed
+ownership is enforced in `queue.ts` (`reservation conflict` blocks the key). `/report-back
 done` supplies evidence through the normal checked path; a handback returns eligibility
-only, never an automatic restart of work.
+only, never an automatic restart of work. Handback/report-back application is
+prompt-enforced (no plugin hook observes inbox processing); `assessHandback` and
+`ownershipDisputed` in `advice.ts` are pure policy predicates covered by tests, not
+runtime gates.
 
 **Accounting.** While a v2 segment is active the extension appends compact rows to
 `<state>/pi-metrics/<date>.jsonl` (0600, dir 0700) via pi-sub's `ledger.ts`: segment
 boundaries with a passive allowance snapshot (start, resume, pre/post-reset around a
 known window reset, end; Claude is never probed with a process call — its window reads
 `unknown` when unavailable), outcome counters (`dispatch`, `wake`, `suppressed`,
-`stale`, `consult`, `adopted`, `rejected`, `handoff`, …), responses, tool times, human
-wait spans and HTTP/quota errors. A failed usage source records an empty sample, never
+`stale`, `consult`, `adopted`, `rejected`, `handoff`, `verified`, `rework`), responses,
+tool times, human wait spans and HTTP/quota errors. `verified` is emitted when a v2
+diary edit passes the evidence guard and ticks a main-owned auto/review/steps run-state
+item `[X]`; `rework` when a v2 retry dispatch (`stage=retry` or `retries>0`) records an
+agent id. `correction` is defined in the report schema but not emitted by plugin code
+(user corrections are semantic/prompt-level); it reports `null` and stays for human
+review rather than claiming automatic coverage. A failed usage source records an empty sample, never
 a fake zero, and never blocks the day. `bin/pi-day-metrics --v2 YYYY-MM-DD` prints the
 deterministic offline JSON report: segments/owners/resumes, outcome totals, child
 attempts by actual model (fallback attempts kept separate), allowance samples with

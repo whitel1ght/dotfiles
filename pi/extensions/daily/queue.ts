@@ -7,7 +7,7 @@ import { REPORT_MARK } from "./mod/warm.ts";
 import { v2Models } from "./models.ts";
 
 export type Route = "ticket" | "approach" | "review" | "round" | "child";
-export type Reservation = { call: string; key: string; route: Route; revision: string; id?: string; recorded?: boolean };
+export type Reservation = { call: string; key: string; route: Route; revision: string; id?: string; recorded?: boolean; rework?: boolean };
 export type QueueInput = {
   today: string; diary: string; state: string; provisional: string; notes?: string;
   reservations?: Reservation[]; running?: { id: string; label: string }[]; finished?: string[];
@@ -26,7 +26,8 @@ export function validReservation(value: unknown): value is Reservation {
   return typeof h.call === "string" && /^[\w/:.-]+$/.test(h.call) && typeof h.key === "string" && !!h.key &&
     routes.includes(h.route as Route) && typeof h.revision === "string" && !!h.revision &&
     (h.id === undefined || typeof h.id === "string" && /^[\w-]+$/.test(h.id)) &&
-    (h.recorded === undefined || typeof h.recorded === "boolean");
+    (h.recorded === undefined || typeof h.recorded === "boolean") &&
+    (h.rework === undefined || typeof h.rework === "boolean");
 }
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -206,10 +207,11 @@ export function reconcileQueue(input: QueueInput) {
     if (open && !side && (!run || ambiguous || blocked === "classify simple or approach")) unclassified = true;
     return { key, route, label, role, model, revision, blocked, reason, run, text: item.text };
   });
+  // Keep busy order: queued items in plan order, then open children in plan order.
   const ordered = candidates.filter(c => !c.blocked).sort((a, b) => Number(a.route === "child") - Number(b.route === "child"));
   const eligible = ordered.slice(0, free);
   const settled = (c: Candidate) => {
-    if (["closed", "me", "external", "wait", "priority lock"].includes(c.blocked)) return true;
+    if (["closed", "external", "priority lock"].includes(c.blocked)) return true;
     if (!c.blocked.startsWith("waiting ") || !c.run || !waits.has(c.run.waiting)) return false;
     const checkOk = c.run.check === "" || validDate(c.run.check);
     if (!checkOk) return false;

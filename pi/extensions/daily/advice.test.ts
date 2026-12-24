@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { assessHandback, assessHandoff, buildPacket, CONSULT_CAP, decideAdvice, deliverAdvice, emptyAdvice, ownershipDisputed, parseConsultTask, requestConsult, validAdviceState, type AdviceState, type ConsultRequest } from "./advice.ts";
+import { assessHandback, assessHandoff, buildPacket, cancelAdvice, CONSULT_CAP, decideAdvice, deliverAdvice, emptyAdvice, ownershipDisputed, parseConsultTask, requestConsult, validAdviceState, type AdviceState, type ConsultRequest } from "./advice.ts";
 import daily from "./index.ts";
 import { v2Models, v2Planner } from "./models.ts";
 import { reconcileQueue } from "./queue.ts";
@@ -78,6 +78,24 @@ test("fallback is never Qwen approval; late advice after rollback and adoption g
   assert.equal(decideAdvice(ok.state, { taskKey: "ecfx-11", adopt: true, evidenceRevision: "rev2", owner: "main", segment: seg, mode: "v2" }).action, "rejected", "changed evidence invalidates adoption");
   assert.equal(decideAdvice(ok.state, { taskKey: "ecfx-11", adopt: false, evidenceRevision: "rev1", owner: "main", segment: seg, mode: "v2" }).action, "rejected");
   assert.equal(decideAdvice(ok.state, { taskKey: "ecfx-11", adopt: true, evidenceRevision: "rev1", owner: "main", segment: seg, mode: "v2" }).action, "adopted");
+});
+
+test("cancel clears only launch-uncertain id-less inflight advice, keeps the count and refuses live records", () => {
+  const a = start(emptyAdvice());
+  const cancelled = cancelAdvice(a.state, { taskKey: "ECFX-11", segment: seg, mode: "v2" });
+  assert.equal(cancelled.action, "cancelled");
+  assert.equal(cancelled.state.consultations, 1, "uncertain launch stays counted");
+  assert.equal(cancelled.state.records[0].status, "cancelled");
+  assert.equal(validAdviceState(cancelled.state), true);
+  const retried = start(cancelled.state);
+  assert.equal(retried.action, "start", "cancelled question can launch again");
+  assert.equal(retried.state.consultations, 2);
+  assert.equal(cancelAdvice(a.state, { taskKey: "ECFX-11", segment: seg, mode: "v1" }).action, "blocked");
+  assert.equal(cancelAdvice(a.state, { taskKey: "ECFX-12", segment: seg, mode: "v2" }).action, "blocked");
+  const live = { ...a.state, records: a.state.records.map(r => ({ ...r, agentId: "job-1" })) };
+  const refused = cancelAdvice(live, { taskKey: "ecfx-11", segment: seg, mode: "v2" });
+  assert.equal(refused.action, "blocked");
+  assert.match(refused.reason, /agent id job-1/);
 });
 
 test("packet carries objective, constraints, verified excerpts as data, failed options, one question", () => {
@@ -263,4 +281,20 @@ test("v2 replay: armed planner consultation, fallback rejected, valid advice ado
   const saved = entries.filter((e: any) => e.customType === "daily-advice").at(-1).data;
   assert.equal(saved.consultations, 9, "count retained across segments (8 + this launch), not reset to 1");
   assert.ok(saved.records.every((r: any) => r.segment === saved.segment));
+
+  // Wedged id-less call-bound inflight: duplicate stays blocked until the typed cancel
+  // path releases it; the uncertain attempt remains counted.
+  await commands.get("daily-advice").handler("consult ECFX-60 user Fourth question?", ctx);
+  assert.match(consultCall("Fourth question?", {}, "c-wedge-dup").reason, /already in flight/);
+  await commands.get("daily-advice").handler("cancel ECFX-60", ctx);
+  assert.match(notices.at(-1)!, /Cancelled 1 uncertain consultation/);
+  const afterCancel = entries.filter((e: any) => e.customType === "daily-advice").at(-1).data;
+  assert.equal(afterCancel.consultations, 9, "cancel keeps the uncertain attempt counted");
+  assert.equal(afterCancel.records.find((r: any) => r.call === "c-Fourth question?").status, "cancelled");
+  await commands.get("daily-advice").handler("consult ECFX-60 user Fourth question?", ctx);
+  assert.equal(consultCall("Fourth question?", {}, "c-relaunch"), undefined, "cancelled record no longer duplicates");
+  h.tool_result({ toolName: "subagent", toolCallId: "c-relaunch", input: {}, isError: false, details: { id: "jobQ4b" } }, ctx);
+  await commands.get("daily-advice").handler("cancel ECFX-60", ctx);
+  assert.match(notices.at(-1)!, /agent id jobQ4b/);
+  assert.equal(entries.filter((e: any) => e.customType === "daily-advice").at(-1).data.consultations, 10);
 });

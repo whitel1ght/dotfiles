@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { claimDay, dayControl, parseRunDayFlags, type RunSegmentEvent } from "./mode.ts";
+import { claimDay, dayControl, parseRunDayFlags, saveControl, type RunSegmentEvent } from "./mode.ts";
 import { defaults, v2Models, v2Planner } from "./models.ts";
 import daily from "./index.ts";
 
@@ -183,6 +183,58 @@ test("fresh v1 and malformed or stale markers fail closed", async t => {
 const deadPid = () => spawnSync(process.execPath, ["-e", ""]).pid!;
 const segId = "12345678-1234-1234-1234-123456789abc";
 const deadMarker = (pid: number) => ({ version: 1, date: today, session: "dead", mode: "v2", profile: v2Models.orchestrator, segment: segId, pid, watching: false });
+
+test("dry preview stays inert under a live foreign owner", async t => {
+  const f = fixture(t);
+  const foreign = { ...deadMarker(process.pid), session: "other", mode: "v1", profile: defaults.orchestrator, segment: segId };
+  writeFileSync(f.file("owner"), "other\n");
+  writeFileSync(f.file("pi-mode"), `${JSON.stringify(foreign)}\n`);
+  const a = await f.open("one");
+  assert.equal(await a.input("/run-day --dry"), undefined, "v1 dry passes through without dayControl throw");
+  assert.ok(!f.notes.some(n => /run-day:/.test(n)), "no config error notification");
+  assert.deepEqual(await a.input("/run-day --v2 --dry"), handled);
+  assert.ok(!f.notes.some(n => /run-day:/.test(n)));
+  assert.equal(readFileSync(f.file("owner"), "utf8"), "other\n");
+  assert.equal(readFileSync(f.file("pi-mode"), "utf8"), `${JSON.stringify(foreign)}\n`);
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(f.sent, []);
+});
+
+test("saveControl re-verifies ownership and fails closed when another session wins the claim", t => {
+  const stateDir = mkdtempSync(join(tmpdir(), "daily-save-control-"));
+  const sub = process.env.PI_SUBAGENT;
+  delete process.env.PI_SUBAGENT;
+  t.after(() => { if (sub === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = sub; rmSync(stateDir, { force: true, recursive: true }); });
+  const p = { stateDir, today };
+  const ownerF = join(stateDir, `${today}.owner`), markerF = join(stateDir, `${today}.pi-mode`);
+  writeFileSync(ownerF, "dead\n");
+  writeFileSync(markerF, JSON.stringify(deadMarker(deadPid())));
+  claimDay(p, "one");
+  const control = { ...deadMarker(process.pid), session: "one", mode: "v1", profile: defaults.orchestrator, segment: segId };
+  writeFileSync(ownerF, "other\n");
+  assert.throws(() => saveControl(p, control), /ownership changed/);
+  writeFileSync(ownerF, "one\n");
+  saveControl(p, control);
+  assert.equal(dayControl(p, "one")?.segment, segId);
+});
+
+test("claimDay serializes takeover with a claim lock, fails closed on live holders and recovers dead ones", t => {
+  const stateDir = mkdtempSync(join(tmpdir(), "daily-claim-lock-"));
+  const sub = process.env.PI_SUBAGENT;
+  delete process.env.PI_SUBAGENT;
+  t.after(() => { if (sub === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = sub; rmSync(stateDir, { force: true, recursive: true }); });
+  const p = { stateDir, today };
+  const ownerF = join(stateDir, `${today}.owner`), markerF = join(stateDir, `${today}.pi-mode`), lockF = `${ownerF}.claim`;
+  writeFileSync(ownerF, "dead\n");
+  writeFileSync(markerF, JSON.stringify(deadMarker(deadPid())));
+  writeFileSync(lockF, `${process.pid}\n`);
+  assert.throws(() => claimDay(p, "one"), /claim in progress/);
+  assert.equal(readFileSync(ownerF, "utf8"), "dead\n");
+  writeFileSync(lockF, `${deadPid()}\n`);
+  claimDay(p, "one");
+  assert.equal(readFileSync(ownerF, "utf8"), "one\n");
+  assert.ok(!existsSync(lockF));
+});
 
 test("dead foreign owner: prior marker returned and claim replaces owner; live, watched, malformed or ambiguous stay blocked", t => {
   const stateDir = mkdtempSync(join(tmpdir(), "daily-dead-"));
