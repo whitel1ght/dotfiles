@@ -11,6 +11,7 @@ import { extractBlock } from "./mod/diary.ts";
 import { applyEdit, checkTicks, denyMessage, isTodaysDiary } from "./mod/guard.ts";
 import type { OnBlock } from "./mod/guard.ts";
 import { messageFiles } from "./mod/inbox.ts";
+import { claimsDayPrompt, formatOwner, ownerPath, parseOwner, receivesPings } from "./mod/owner.ts";
 import { parseRunState } from "./mod/runstate.ts";
 import { acquireLock, DayWatcher, INBOX_MS, releaseLock, WATCH_MS, type Exec } from "./watch.ts";
 import { slackPath } from "./mod/slack.ts";
@@ -201,6 +202,27 @@ export function finishedSection(): string {
   });
   if (lines.length === 0) return "";
   return `\n\n## Finished, no report handled yet (read these before dispatching)\n${lines.join("\n")}`;
+}
+
+/** The newest claim wins: this session's id in the same `<date>.owner` file Claude's mod writes. */
+function claimDay(session: string): void {
+  if (process.env.PI_SUBAGENT || !session) return;
+  const p = paths();
+  try {
+    writeFileSync(ownerPath(p.stateDir, p.today), formatOwner(session));
+  } catch {
+    // a failed claim must never block the day starting
+  }
+}
+
+/** True when this session owns the day; the run state reaches no other session. */
+function ownsDay(session: string): boolean {
+  const p = paths();
+  try {
+    return receivesPings(parseOwner(readFileSync(ownerPath(p.stateDir, p.today), "utf8")), session);
+  } catch {
+    return false;
+  }
 }
 
 /** The run-state context, rebuilt every request so a compaction cannot lose the day. */
@@ -506,7 +528,10 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     if (event.source === "extension") return;
     activity.userWrote = true;
     const text = String((event as { text?: unknown }).text ?? "");
-    if (/^\/start-day(?:\s|$)/.test(text.trim())) autoNameDaySession(pi);
+    if (/^\/start-day(?:\s|$)/.test(text.trim())) {
+      autoNameDaySession(pi);
+      claimDay(getSession());
+    }
     if (timers.length > 0 || /^\/run-day\b/.test(text.trim())) think("high");
   });
   pi.on("agent_start", () => {
@@ -536,6 +561,7 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     if (timers.length > 0) return "Already watching this day in this session.";
     const refused = acquireLock(lockPath(), { pid: process.pid, session: getSession() });
     if (refused) return `Not started: ${refused}. Only one pi session watches a day.`;
+    claimDay(getSession());
     think("low");
     try {
       watcher.recordPlaybook(piPrint());
@@ -688,6 +714,7 @@ export default function daily(pi: ExtensionAPI) {
   };
   pi.on("input", async (event, ctx) => {
     const runDay = /^\/run-day(?:\s|$)/.test(event.text.trim());
+    if (runDay && claimsDayPrompt(event.text)) claimDay(session);
     if (!ctx) return;
     if (!runDay) {
       if (reloadError) { reportConfigError(reloadError, ctx); return { action: "handled" as const }; }
@@ -720,6 +747,13 @@ export default function daily(pi: ExtensionAPI) {
     session = ctx?.sessionManager?.getSessionId?.() ?? session;
     nameSession(pi.getSessionName?.());
     pruneDayState(paths().stateDir);
+    // A reload keeps the day here: this session's watch.lock is still this pid and session.
+    try {
+      const held = JSON.parse(readFileSync(join(paths().stateDir, "watch.lock"), "utf8")) as { pid: number; session: string };
+      if (held.pid === process.pid && held.session === session) claimDay(session);
+    } catch {
+      // no lock, or an unreadable one: nothing to reclaim
+    }
     // The fresh copy after /daily-update's reload resumes the day with the new playbook, once.
     if ((event as { reason?: string })?.reason !== "reload") return;
     if (existsSync(paths().runState) && ctx.sessionManager.getBranch?.().some((entry) => entry.type === "custom" && entry.customType === "daily-models-active")) {
@@ -867,10 +901,12 @@ export default function daily(pi: ExtensionAPI) {
   pi.on("before_agent_start", (event, ctx) => {
     let section: string | null = null;
     try {
-      section = runStateSection();
-      if (section) {
-        for (const key of newlyNeedsYou(readIfExists(paths().runState))) {
-          ctx.ui?.notify?.(`run-day needs you: ${key}`, "warning");
+      if (ownsDay(session)) {
+        section = runStateSection();
+        if (section) {
+          for (const key of newlyNeedsYou(readIfExists(paths().runState))) {
+            ctx.ui?.notify?.(`run-day needs you: ${key}`, "warning");
+          }
         }
       }
     } catch {

@@ -42,7 +42,7 @@ notes:
   ecfx: export order settled
 `;
 
-function sandbox(opts: { runState?: boolean } = {}) {
+function sandbox(opts: { runState?: boolean; owner?: string } = {}) {
   const root = mkdtempSync(join(tmpdir(), "daily-ext-"));
   const diary = join(root, "wiki", "diary", `${DAY}.md`);
   const stateDir = join(root, "state", "run-day");
@@ -50,6 +50,7 @@ function sandbox(opts: { runState?: boolean } = {}) {
   mkdirSync(join(stateDir, "inbox"), { recursive: true });
   writeFileSync(diary, PLAN);
   if (opts.runState !== false) writeFileSync(join(stateDir, `${DAY}.md`), RUN_STATE);
+  if (opts.owner) writeFileSync(join(stateDir, `${DAY}.owner`), `${opts.owner}\n`);
   process.env.RUN_DAY_STATE_DIR = stateDir;
   process.env.WIKI_DIR = join(root, "wiki");
   process.env.RUN_DAY_DATE = DAY;
@@ -332,7 +333,7 @@ test("announces needs_you once per key", () => {
 });
 
 test("registers both handlers and blocks only on a bad tick", () => {
-  const { root, diary, runState } = sandbox();
+  const { root, diary, runState } = sandbox({ owner: "sess-1" });
   const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {};
   daily({
     on(event: string, callback: (event: unknown, ctx: unknown) => unknown) {
@@ -344,6 +345,7 @@ test("registers both handlers and blocks only on a bad tick", () => {
   } as never);
   assert.ok(handlers.before_agent_start);
   assert.ok(handlers.tool_call);
+  handlers.session_start({}, ctxFor("sess-1"));
 
   const options = { sections: { rules: "Keep" } as Record<string, string> };
   handlers.before_agent_start({ systemPromptOptions: options }, { ui: undefined });
@@ -770,6 +772,109 @@ test("run_day_watch: refuses while another live process holds the lock", async (
   cleanup(root);
 });
 
+test("day state reaches only the owner session", () => {
+  const { root, stateDir } = sandbox();
+  const { handlers } = fakePi();
+  const options = { sections: {} as Record<string, string> };
+  handlers.before_agent_start({ systemPromptOptions: options }, { ui: undefined });
+  assert.equal(options.sections.daily_run_state, undefined, "no owner file: no day state");
+  writeFileSync(join(stateDir, `${DAY}.owner`), "another-session\n");
+  const mismatch = { sections: {} as Record<string, string> };
+  handlers.before_agent_start({ systemPromptOptions: mismatch }, { ui: undefined });
+  assert.equal(mismatch.sections.daily_run_state, undefined, "another session's claim: no day state");
+  writeFileSync(join(stateDir, `${DAY}.owner`), "sess-1\n");
+  const owned = { sections: {} as Record<string, string> };
+  handlers.before_agent_start({ systemPromptOptions: owned }, { ui: undefined });
+  assert.match(owned.sections.daily_run_state, /run-day session is active/);
+  cleanup(root);
+});
+
+test("directions and system map still reach a non-owner session", () => {
+  const { root } = sandbox();
+  const map = join(root, "map.md");
+  writeFileSync(map, "- part: the map\n");
+  process.env.SYSTEM_MAP = map;
+  mkdirSync(join(root, "friction"), { recursive: true });
+  writeFileSync(join(root, "friction", "directions.md"), "x");
+  const ledger = join(root, "ledger");
+  writeFileSync(ledger, "#!/bin/sh\necho '- rule one'\n");
+  chmodSync(ledger, 0o755);
+  process.env.FRICTION_WIKI = join(root, "friction");
+  process.env.FRICTION_LEDGER_BIN = ledger;
+  const { handlers } = fakePi();
+  const options = { sections: {} as Record<string, string> };
+  handlers.before_agent_start({ systemPromptOptions: options }, { ui: undefined });
+  assert.equal(options.sections.daily_run_state, undefined);
+  assert.match(options.sections.standing_directions, /- rule one/);
+  assert.match(options.sections.system_map, /- part: the map/);
+  delete process.env.SYSTEM_MAP;
+  delete process.env.FRICTION_WIKI;
+  delete process.env.FRICTION_LEDGER_BIN;
+  cleanup(root);
+});
+
+test("a typed /run-day claims the day; --dry does not", async () => {
+  const { root, stateDir } = sandbox();
+  const owner = join(stateDir, `${DAY}.owner`);
+  const { handlers } = fakePi();
+  await handlers.input({ source: "user", text: "/run-day --dry" });
+  assert.ok(!existsSync(owner), "--dry claims nothing");
+  await handlers.input({ source: "user", text: "/run-day" });
+  assert.equal(readFileSync(owner, "utf8"), "sess-1\n");
+  writeFileSync(owner, "another-session\n");
+  await handlers.input({ source: "user", text: "/run-day resume" });
+  assert.equal(readFileSync(owner, "utf8"), "sess-1\n", "the newest claim wins");
+  cleanup(root);
+});
+
+test("a typed /start-day claims the day", () => {
+  const { root, stateDir } = sandbox();
+  const { handlers } = fakePi();
+  handlers.input({ source: "user", text: "/start-day" });
+  assert.equal(readFileSync(join(stateDir, `${DAY}.owner`), "utf8"), "sess-1\n");
+  cleanup(root);
+});
+
+test("run_day_watch start claims the day; a refused start does not", async () => {
+  const { root, stateDir } = sandbox();
+  fakeDotfiles(root);
+  const owner = join(stateDir, `${DAY}.owner`);
+  const { run } = fakePi();
+  await run("start");
+  assert.equal(readFileSync(owner, "utf8"), "sess-1\n");
+  await run("stop");
+  rmSync(owner);
+  writeFileSync(join(stateDir, "watch.lock"), JSON.stringify({ pid: process.ppid, session: "other" }));
+  assert.match(await run("start"), /other/);
+  assert.ok(!existsSync(owner), "a refused start claims nothing");
+  delete process.env.DOTFILES_DIR;
+  cleanup(root);
+});
+
+test("run_day_watch: no run state claims nothing", async () => {
+  const { root, stateDir } = sandbox({ runState: false });
+  const { run } = fakePi();
+  assert.match(await run("start"), /no run state/i);
+  assert.ok(!existsSync(join(stateDir, `${DAY}.owner`)));
+  cleanup(root);
+});
+
+test("a reload re-claims the day this session's watch.lock still holds", async () => {
+  const { root, stateDir } = sandbox();
+  const owner = join(stateDir, `${DAY}.owner`);
+  writeFileSync(owner, "another-session\n");
+  const { handlers } = fakePi();
+  assert.equal(readFileSync(owner, "utf8"), "another-session\n", "no lock: no claim");
+  writeFileSync(join(stateDir, "watch.lock"), JSON.stringify({ pid: process.pid, session: "sess-1" }));
+  await handlers.session_start({ reason: "reload" }, ctxFor("sess-1"));
+  assert.equal(readFileSync(owner, "utf8"), "sess-1\n");
+  rmSync(owner);
+  writeFileSync(join(stateDir, "watch.lock"), JSON.stringify({ pid: process.pid, session: "sess-2" }));
+  await handlers.session_start({ reason: "reload" }, ctxFor("sess-1"));
+  assert.ok(!existsSync(owner), "another session's lock claims nothing");
+  cleanup(root);
+});
+
 function mapSandbox() {
   const root = mkdtempSync(join(tmpdir(), "daily-map-"));
   const file = join(root, "map.md");
@@ -863,7 +968,7 @@ test("total cap: run state whole, then the map, then the directions, within 9000
 });
 
 test("total cap: before_agent_start keeps the three sections within 9000 characters", () => {
-  const { root, runState } = sandbox();
+  const { root, runState } = sandbox({ owner: "sess-1" });
   writeFileSync(runState, RUN_STATE + "- ecfx-9 | class=auto | needs_you=no | padding padding padding\n".repeat(120));
   const map = join(root, "map.md");
   writeFileSync(map, "- part: padding padding padding padding\n".repeat(80));
@@ -877,6 +982,7 @@ test("total cap: before_agent_start keeps the three sections within 9000 charact
   process.env.FRICTION_LEDGER_BIN = ledger;
   const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {};
   daily({ on: (e: string, cb: (event: unknown, ctx: unknown) => unknown) => void (handlers[e] = cb), registerTool: () => {}, registerCommand: () => {}, registerEntryRenderer: () => {} } as never);
+  handlers.session_start({}, ctxFor("sess-1"));
   const options = { sections: {} as Record<string, string> };
   handlers.before_agent_start({ systemPromptOptions: options }, { ui: undefined });
   const s = options.sections;

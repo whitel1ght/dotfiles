@@ -9,9 +9,9 @@ Three jobs, all reusing Claude Code's harness-free parsers in place
 (`../../../claude/daily/mod/*.ts` — diary, events, guard, inbox, runstate):
 
 - **`before_agent_start`** — injects today's run state and diary plan block as the
-  `<daily_run_state>` system section at the start of every turn. Replaces CC's `SessionStart`
+  `<daily_run_state>` system section at the start of every turn in the day session. Replaces CC's `SessionStart`
   hook and, unlike it, refreshes after a compaction. (`context_with_system` looks like the
-  right hook but its sections never reach the request — measured on pi 1.2.0.) Silent unless `~/.local/state/run-day/<today>.md` exists. Same 6000-char cap
+  right hook but its sections never reach the request — measured on pi 1.2.0.) Silent unless this session owns the day (`<date>.owner`, claimed by a typed `/start-day` or `/run-day` without `--dry`, a watcher start, or a reload while its `watch.lock` holds) and `~/.local/state/run-day/<today>.md` exists. Same 6000-char cap
   and the same trim order (diary block first, run state always survives). Also announces
   items whose `needs_you` flipped on, once each — pi's replacement for `PushNotification`.
 - **`tool_call`** — the diary tick guard. Blocks an `edit`/`write` on today's diary that would

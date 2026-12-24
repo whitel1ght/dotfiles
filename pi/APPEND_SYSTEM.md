@@ -6,4 +6,4 @@ Delegate through `subagent({ role, model, task, cwd })`. Roles are the files in 
 
 If this prompt contains no `<subagent_models>` list, launch no subagents at all: say that the list is missing and that `pi/extensions/session-models` needs re-checking, then stop. A missing list means Pi changed its prompt hooks — it is never permission to pick a model yourself.
 
-If this prompt has no `<daily_run_state>` section but `~/.local/state/run-day/<today>.md` exists, a /run-day session is active: read that file and today's plan block in `~/wiki/diary/<today>.md` before acting on anything, and tell me the `pi/extensions/daily` injection is missing.
+The `<daily_run_state>` section appears only in the day session — the one that ran `/start-day` or `/run-day`, or was explicitly asked to run the day. If this session ran `/run-day` and the section is missing, tell me the `pi/extensions/daily` injection is missing. No other session reads or acts on run-day state: ignore `~/.local/state/run-day/` and the diary plan block unless the user explicitly asks this session to run the day.

@@ -60,6 +60,9 @@ EOF
 
 # The daily extension stays silent without a run state, so give it one.
 printf '# run-day %s\nmax_agents: 3\n\n- ecfx-1001 | class=me | agent=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main\n' "$TODAY" > "$T/state/run-day/$TODAY.md"
+# The run state reaches only the day's owner session: give this probe session the claim.
+DAY_SID="$(uuidgen | tr 'A-Z' 'a-z')"
+printf '%s\n' "$DAY_SID" > "$T/state/run-day/$TODAY.owner"
 {
   printf '# %s\n\n<!-- start-day:start -->\n#### Plan\n\n**Today**\n\n- [ ] ecfx-1001 fix the export\n<!-- start-day:end -->\n' "$TODAY"
 } > "$T/wiki/diary/$TODAY.md"
@@ -72,7 +75,7 @@ RUN_DAY_STATE_DIR="$T/state/run-day" \
 WIKI_DIR="$T/wiki" \
 RUN_DAY_DATE="$TODAY" \
 PI_OFFLINE=1 \
-  pi -p --provider "$PROVIDER" --model "$MODEL_ID" --models "$MODEL" --thinking off \
+  pi -p --session-id "$DAY_SID" --provider "$PROVIDER" --model "$MODEL_ID" --models "$MODEL" --thinking off \
   'Reply with one word: ok' > "$T/out.txt" 2> "$T/err.txt" || {
     echo "FAIL: pi exited non-zero"; sed 's/^/  /' "$T/err.txt" | head -20; exit 1;
   }
@@ -94,7 +97,7 @@ check "session-models: the scoped model is the one listed" "$MODEL"
 check "daily: run state reaches the request" "A /run-day session is active for $TODAY"
 check "daily: plan block reaches the request" "ecfx-1001 fix the export"
 check "APPEND_SYSTEM: fail-closed subagent rule reaches the request" "launch no subagents at all"
-check "APPEND_SYSTEM: fail-closed run-day rule reaches the request" "daily_run_state"
+check "APPEND_SYSTEM: scoped run-day rule reaches the request" "appears only in the day session"
 
 # Every tool the prose tells the model to call must exist in this install. Dotfiles once
 # shipped prompts calling `subagent({…})` from a package that was no longer installed, and
