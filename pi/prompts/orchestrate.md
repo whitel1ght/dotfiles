@@ -83,9 +83,9 @@ request's list, or report the failure. The pi-sub wrapper does retry a child onc
 list is empty, launch nothing and ask the user to repair the
 session model pool. `~/.pi/agent/model-selection.md` is the policy source.
 
-A session playbook can pin the pair instead of choosing per piece: `/run-day` does
-(`qwen-token-plan/qwen4-max` orchestrating, `openai/gpt-6.1-terra` / `openai/gpt-6-luna`
-children, with the automatic quota fallback). Follow the pin there.
+A session playbook can pin models instead of choosing per piece: `/run-day` uses the
+configured `<daily_models>` section, subject to the live `<subagent_models>` list and the
+automatic quota fallback. Follow the daily configuration there.
 
 **Escalate** when a child fails the same piece twice: launch the appropriate agent with a
 stronger model from the current live list and include what went wrong in the brief,

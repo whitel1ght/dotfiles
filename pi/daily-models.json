@@ -1,0 +1,10 @@
+{
+  "orchestrator": "qwen-token-plan-individual/qwen4-max",
+  "worker": "openai-codex/gpt-6.1-terra",
+  "bounded": "openai-codex/gpt-6-luna",
+  "workerThinking": "high",
+  "complexThinking": "max",
+  "boundedThinking": "high",
+  "routineThinking": "low",
+  "importantThinking": "high"
+}

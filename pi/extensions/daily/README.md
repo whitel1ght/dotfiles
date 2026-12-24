@@ -40,8 +40,16 @@ Three jobs, all reusing Claude Code's harness-free parsers in place
   answers it through `decide answer`/`tell`, and an answer from the deck closes it here. How it
   works: `~/wiki/work/system/decisions-app.md`.
 
-Everything else CC's plugin does is native pi or an existing repo tool: model tiers come from
-the `session-models` extension's `<subagent_models>` list at run time, the plan display is `day-plan`
+`pi/daily-models.json` configures the orchestrator, implementation and bounded worker models,
+plus worker, complex, bounded, routine and important thinking levels. `/run-day` reads it at
+startup or resume, selects the orchestrator for this session and injects the worker choices.
+Workers must also be in the live `<subagent_models>` list: one available worker covers both
+roles; neither means no dispatch. Invalid configuration or an unavailable orchestrator stops
+startup. Reload restores the configuration for a previously started daily session; if it fails,
+input is blocked until `/run-day` succeeds. Missing fields use the defaults in `models.ts`
+(`qwen-token-plan-individual/qwen4-max`, `openai-codex/gpt-6.1-terra` and
+`openai-codex/gpt-6-luna`); Pi clamps unsupported thinking levels.
+This does not change global defaults or the quota fallback. The plan display is `day-plan`
 (tmux popup), running agents are the `pi-sub` footer and `/agents` overlay.
 
 Playbooks: `~/projects/dotfiles/pi/prompts/{run-day,handoff,pickup,report-back}.md`

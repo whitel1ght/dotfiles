@@ -33,21 +33,13 @@ options, and a model-selection policy never widens the pool.
 
 ## The daily session
 
-`/run-day` pins a model pair instead of choosing per piece:
-
-- The orchestrator is always `qwen-token-plan/qwen4-max` (`pi/settings.json`'s
-  `defaultModel`). A day run never moves to another model; if the session was switched,
-  say so and have the user run `/model qwen-token-plan/qwen4-max` before the day starts.
-- Children run on the two OpenAI models (user rule, 2026-12-14, retiring the 2026-12-07
-  deepseek-only pin):
-  `openai/gpt-6.1-terra` for implementation, debugging and complex pieces, with `:max`
-  when the piece is complex (ambiguous implementation, root-cause debugging, security
-  or compliance review, architecture, many files or repos); `openai/gpt-6-luna` for
-  bounded work — extraction, checks, review rounds, drafting. Both must be in the live
-  list; if one is missing, use the other for everything and say so. When a child
-  ends on a quota or rate-limit error (terra/luna limits), pi-sub automatically retries
-  the same task once on `opencode-go/deepseek-v4.1-flash`; do not choose deepseek
-  directly for a child (user rule, 2026-12-23, making the 2026-12-16 fallback automatic).
+`/run-day` reads `pi/daily-models.json`, selects its orchestrator for this session and
+injects the configured worker models and thinking levels in `<daily_models>`. Use the
+implementation model for coding, the complex level for difficult work, and the bounded model
+for extraction, checks, review rounds and drafting. Choose only from the live list: if one
+configured worker is missing, use the other for everything and say so; if both are missing,
+dispatch nothing. A quota/rate-limit error still triggers pi-sub's one automatic retry on
+`opencode-go/deepseek-v4.1-flash`; it is not a general model-selection fallback.
 
 ## Roles and mechanics
 

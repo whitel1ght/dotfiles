@@ -2,7 +2,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, rmSync, statSync, watch as watchFile, writeFileSync, type FSWatcher } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 // The Claude Code plugin's harness-free parsers, imported in place so both
 // harnesses read and write byte-identical state. Only the glue is pi-specific.
 import { readExit, stateDir } from "../pi-sub/state.ts";
@@ -34,6 +34,7 @@ import {
   widgetLine,
 } from "./question.ts";
 import { PI_PLAYBOOK, UPDATE_ARGS, fingerprint } from "./mod/update.ts";
+import { defaults, loadDailyModels, workerInstructions } from "./models.ts";
 
 const MAX_CHARS = 6000;
 const BLOCK_MAX = 3000;
@@ -443,7 +444,7 @@ export function thinkingForWake(content: string): ThinkingPhase {
   return /^\[daily-(wake|plan|slack|idle|obligation|recheck)\]/.test(content) ? "low" : "high";
 }
 
-function setThinking(pi: ExtensionAPI, level: ThinkingPhase) {
+function setThinking(pi: ExtensionAPI, level: string) {
   try {
     pi.setThinkingLevel(level as never);
   } catch {
@@ -657,26 +658,74 @@ export default function daily(pi: ExtensionAPI) {
       // Capture must never interfere with tool execution.
     }
   });
+  let config = { ...defaults };
+  let dailyConfigured = false;
+  let reloadError = "";
+  const configure = async (ctx: ExtensionContext) => {
+    const next = loadDailyModels(join(dotfilesTop(), "pi", "daily-models.json"));
+    const model = ctx.modelRegistry.getAvailable().find((m) => `${m.provider}/${m.id}` === next.orchestrator);
+    if (!model) throw new Error(`orchestrator ${next.orchestrator} is unavailable or unauthenticated`);
+    const previous = ctx.model;
+    const previousThinking = ctx.thinkingLevel;
+    try {
+      if (!(await pi.setModel(model))) throw new Error(`cannot select orchestrator ${next.orchestrator}: authentication unavailable`);
+    } catch (error) {
+      // Pi checks auth before mutation, but persistence or other unexpected errors can occur afterwards.
+      if (previous && ctx.model !== previous) {
+        try { await pi.setModel(previous); pi.setThinkingLevel(previousThinking); }
+        catch (restore) { throw new Error(`${String(error)}; restoring the previous model failed: ${String(restore)}`); }
+      }
+      throw error;
+    }
+    config = next;
+    dailyConfigured = true;
+    reloadError = "";
+  };
+  const reportConfigError = (error: unknown, ctx: { ui?: { notify?: (message: string, type: "error") => void } }) => {
+    const message = `run-day: ${String(error)}; fix pi/daily-models.json and retry /run-day`;
+    console.error(message);
+    ctx.ui?.notify?.(message, "error");
+  };
+  pi.on("input", async (event, ctx) => {
+    const runDay = /^\/run-day(?:\s|$)/.test(event.text.trim());
+    if (!ctx) return;
+    if (!runDay) {
+      if (reloadError) { reportConfigError(reloadError, ctx); return { action: "handled" as const }; }
+      return;
+    }
+    try {
+      await configure(ctx);
+      pi.appendEntry("daily-models-active", {});
+      if (event.source === "extension") setThinking(pi, config.routineThinking);
+    } catch (error) {
+      reportConfigError(error, ctx);
+      return { action: "handled" as const };
+    }
+  });
   // Daily sessions default to low; a high turn drops back when it ends.
   let highTurn = false;
   const think: Think = (level) => {
     if (level === "low" && highTurn) return;
     highTurn = level === "high";
-    setThinking(pi, level);
+    setThinking(pi, level === "low" ? config.routineThinking : config.importantThinking);
   };
   pi.on("turn_end", () => {
     if (!highTurn) return;
     highTurn = false;
-    setThinking(pi, "low");
+    setThinking(pi, config.routineThinking);
   });
   pi.on("session_info_changed", (event) => nameSession((event as { name?: string }).name));
-  pi.on("session_start", (event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     ui = ctx?.ui as Ui;
     session = ctx?.sessionManager?.getSessionId?.() ?? session;
     nameSession(pi.getSessionName?.());
     pruneDayState(paths().stateDir);
     // The fresh copy after /daily-update's reload resumes the day with the new playbook, once.
     if ((event as { reason?: string })?.reason !== "reload") return;
+    if (existsSync(paths().runState) && ctx.sessionManager.getBranch?.().some((entry) => entry.type === "custom" && entry.customType === "daily-models-active")) {
+      try { await configure(ctx); }
+      catch (error) { reloadError = String(error); reportConfigError(error, ctx); }
+    }
     const marker = paths().resumeMarker;
     try {
       if (readFileSync(marker, "utf8").trim() !== session) return;
@@ -844,6 +893,7 @@ export default function daily(pi: ExtensionAPI) {
     const fitted = fitSections(section, directions, systemMap);
     // Omitting a key on a later turn is what removes it: pi diffs sections by name.
     const sections = event.systemPromptOptions.sections;
+    if (dailyConfigured) sections.daily_models = workerInstructions(config, ctx);
     if (fitted.runState) sections.daily_run_state = fitted.runState;
     if (fitted.directions) sections.standing_directions = fitted.directions;
     if (fitted.systemMap) sections.system_map = fitted.systemMap;
