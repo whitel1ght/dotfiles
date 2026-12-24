@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests for bin/jokes-week. curl and pi are stubs on PATH serving fixtures, so no
-# network and no LLM: Arctic Shift JSON, a dailyjokes.co page, and a canned ranking.
+# network and no LLM: Arctic Shift JSON, archive pages, and a canned ranking.
 set -uo pipefail
 
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -23,6 +23,9 @@ FRESH=$((NOW - 86400))
 OLD=$((NOW - 8 * 86400))
 FRESH_DATE="$(date -r "$FRESH" +%m/%d/%Y)"
 OLD_DATE="$(date -r "$OLD" +%m/%d/%Y)"
+FRESH_ISO="$(date -r "$FRESH" +%Y-%m-%d)"
+OLD_ISO="$(date -r "$OLD" +%Y-%m-%d)"
+FUTURE_ISO="$(date -r $((NOW + 86400)) +%Y-%m-%d)"
 LONG="$(python3 -c 'print("x " * 1400)')"
 STORY="$(python3 -c 'print("y " * 150)')"  # 300 chars: past the default 240 cap
 
@@ -56,13 +59,30 @@ cat > "$SANDBOX/dailyjokes.html" <<EOF
 </body></html>
 EOF
 
+cat > "$SANDBOX/hicks.html" <<EOF
+<ol class="joke-list">
+<li><a href="/jokes/$FRESH_ISO/"><time datetime="$FRESH_ISO">date</time><span>Fresh &amp; funny.</span></a></li>
+<li><a href="/jokes/$FRESH_ISO/"><time datetime="$FRESH_ISO">date</time><span>Fresh &amp; funny.</span></a></li>
+<li><a href="/jokes/$OLD_ISO/"><time datetime="$OLD_ISO">date</time><span>Old fallback.</span></a></li>
+<li><a href="/jokes/$FUTURE_ISO/"><time datetime="$FUTURE_ISO">date</time><span>Future fallback.</span></a></li>
+<li><a href="/jokes/$FRESH_ISO/"><time datetime="$FRESH_ISO">date</time><span>$STORY</span></a></li>
+<li><a href="/jokes/$FRESH_ISO/"><time datetime="$FRESH_ISO">date</time><span>  </span></a></li>
+<li><a href="/jokes/2026-02-30/"><time datetime="2026-02-30">date</time><span>Invalid date.</span></a></li>
+<li><a href="/jokes/$FRESH_ISO/"><time datetime="$OLD_ISO">date</time><span>Mismatched date.</span></a></li>
+<li><a href="https://evil.example/jokes/$FRESH_ISO/"><time datetime="$FRESH_ISO">date</time><span>External link.</span></a></li>
+</ol>
+<li><a href="/jokes/$FRESH_ISO/"><time datetime="$FRESH_ISO">date</time><span>Outside archive.</span></a></li>
+EOF
+
 # curl stub: dispatch on URL, ignore the other flags
 cat > "$BIN/curl" <<EOF
 #!/bin/bash
 url="\${@: -1}"
+echo "\$url" >> "$SANDBOX/requests"
 case "\$url" in
   *arctic-shift*) cat "$SANDBOX/reddit.json" ;;
-  *dailyjokes*)   cat "$SANDBOX/dailyjokes.html" ;;
+  *dailyjokes*)   [ "\${EMPTY_DAILY:-}" = 1 ] || cat "$SANDBOX/dailyjokes.html" ;;
+  https://hicksandgiggles.com/jokes/) cat "$SANDBOX/hicks.html" ;;
   *) echo '{}' ;;
 esac
 EOF
@@ -110,6 +130,19 @@ echo "--json dumps candidates"
 out="$("$SCRIPT" --json 2>/dev/null)"
 check "json parses" "0" "$(printf '%s' "$out" | python3 -c 'import json,sys; json.load(sys.stdin)' >/dev/null 2>&1; echo $?)"
 has "json has sources" "$out" '"source"'
+hasnt "no fallback request when primary candidates exist" "$(cat "$SANDBOX/requests")" 'hicksandgiggles.com'
+
+echo "fallback archive when primary sources are empty or unavailable"
+out="$(JOKES_SUBS= EMPTY_DAILY=1 "$SCRIPT" --json 2>"$SANDBOX/fallback-err")"
+check "fallback exit ok" "0" "$?"
+check "fallback has one valid deduped candidate with provenance and no score" "0" "$(printf '%s' "$out" | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+assert len(c) == 1 and c[0]["text"] == "Fresh & funny."
+assert c[0]["source"] == "hicksandgiggles.com" and c[0]["score"] is None
+assert c[0]["url"] == "https://hicksandgiggles.com/jokes/" + sys.argv[1] + "/"
+' "$FRESH_ISO" >/dev/null 2>&1; echo $?)"
+check "fallback makes only one archive request" "1" "$(grep -c 'hicksandgiggles.com' "$SANDBOX/requests")"
 
 echo
 echo "$PASS passed, $FAIL failed"

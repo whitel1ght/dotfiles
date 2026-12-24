@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """jokes-week — the week's funniest jokes, scraped from upvote-ranked sources and LLM-curated.
 
-Sources (all no-login, English, human-ranked):
+Sources (no-login, English; primary sources are human-ranked):
   - Arctic Shift's Reddit archive: top posts of the last week from JOKES_SUBS
     (default r/Jokes, r/dadjokes, r/puns, r/cleanjokes, r/Punny, r/OneLiners).
     Reddit's own API 403s anonymous scripts; Arctic Shift mirrors it with scores and permalinks.
     Image/video posts (post_hint) are skipped: a meme caption is not a text joke.
   - dailyjokes.co latest page (dated daily jokes, community-rated).
+  - hicksandgiggles.com joke archive (dated, unscored fallback if primary sources are empty).
 
 Pipeline: fetch -> keep fresh text jokes (score >= JOKES_MIN_SCORE where votes exist) ->
 dedupe reposts by normalized-text hash -> top JOKES_LLM_POOL by score go to `pi -p`
@@ -166,6 +167,38 @@ def dailyjokes_candidates(since):
     return out
 
 
+def hicksandgiggles_candidates(since):
+    """Dated archive entries, with no public vote counts."""
+    base = "https://hicksandgiggles.com"
+    page = fetch(base + "/jokes/")
+    archive = re.search(r'<ol\s+class="joke-list"\s*>(.*?)</ol>', page, re.S)
+    out = []
+    if archive:
+        pattern = (r'\s*<a\s+href="(/jokes/(\d{4}-\d{2}-\d{2})/)">\s*'
+                   r'<time\s+datetime="\2">[^<]*</time>\s*<span>(.*?)</span>\s*</a>\s*')
+        for block in re.findall(r'<li>(.*?)</li>', archive.group(1), re.S):
+            match = re.fullmatch(pattern, block, re.S)
+            if not match:
+                continue
+            path, date, content = match.groups()
+            try:
+                created = time.mktime(time.strptime(date, "%Y-%m-%d"))
+            except (ValueError, OverflowError):
+                continue
+            text = strip_html(content)
+            if not since <= created <= NOW or not text or len(text) > MAX_LEN:
+                continue
+            out.append({
+                "source": "hicksandgiggles.com",
+                "text": text,
+                "score": None,
+                "url": base + path,
+                "created": created,
+            })
+    log(f"hicksandgiggles.com: {len(out)} candidates")
+    return out
+
+
 def dedupe(cands):
     seen, out = set(), []
     for c in cands:
@@ -227,6 +260,8 @@ def main():
     if not os.environ.get("JOKES_SKIP_DAILYJOKES"):
         cands += dailyjokes_candidates(since)
     cands = dedupe(cands)
+    if not cands:
+        cands = dedupe(hicksandgiggles_candidates(since))
     if not cands:
         log("no candidates found; nothing to rank")
         return 1
