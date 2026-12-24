@@ -47,7 +47,11 @@ test("outlook-calendar is the Agent365 CalendarTools endpoint, with its tenant a
     config: {
       url: "https://agent365.svc.cloud.microsoft/agents/tenants/tenant-1/servers/mcp_CalendarTools",
       description: "Read and manage Outlook calendar events",
-      oauth: { clientId: "client-1", callbackPort: 19876 },
+      oauth: {
+        clientId: "client-1",
+        authServerMetadataUrl: "https://login.microsoftonline.com/tenant-1/v2.0/.well-known/openid-configuration",
+        callbackPort: 19876,
+      },
     },
   });
 });

@@ -14,6 +14,7 @@
       "description": "Read and manage Outlook calendar events",
       "oauth": {
         "clientId": "${OUTLOOK_MCP_CLIENT_ID}",
+        "authServerMetadataUrl": "https://login.microsoftonline.com/${OUTLOOK_MCP_TENANT_ID}/v2.0/.well-known/openid-configuration",
         "callbackPort": 19876
       }
     },
