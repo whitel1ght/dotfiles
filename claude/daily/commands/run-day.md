@@ -56,7 +56,9 @@ awk '/<!-- start-day:start -->/{f=1;next} /<!-- start-day:end -->/{f=0} f' ~/wik
 ```
 
    Empty output: tell the user to run `/start-day` first, and stop.
-2. If `~/.local/state/run-day/$T.md` exists and the argument is not `--dry`, this is a resume: read it and skip triage. Background agents from before the resume may be gone: run the Wake check (section 10). Items whose run-state line says `owner=external:<KEY>` are in a side session: never re-dispatch them. Then continue at step 3.
+2. If `~/.local/state/run-day/$T.pre-run.md` exists and the regular state does not, read the provisional state (including all `owner=external:<KEY>` rows). This is a fresh start, not a resume: triage the remaining open plan items in section 1, show the external items as already handed off, and wait for the usual go-ahead. With `--dry` change nothing. After approval, create the regular state in section 2 by merging the triage rows with those external rows unchanged, in plan order; preserve headers and notes, record named priorities, and remove `triage=needed`. Seed the cursor once as for a fresh run, then remove the provisional file only after the regular state is safely written. If both files exist (interrupted promotion), merge any missing external rows from the provisional file into the regular state without overwriting existing rows, then remove the provisional file; never dispatch an external row. Continue the regular resume below. Do not start watchers or dispatch before promotion and approval.
+
+   If `~/.local/state/run-day/$T.md` exists and the argument is not `--dry`, this is a resume: read it and skip triage. Background agents from before the resume may be gone: run the Wake check (section 10). Items whose run-state line says `owner=external:<KEY>` are in a side session: never re-dispatch them. Then continue at step 3.
 
    When the argument is `resume updated`, the plugin started this resume itself: a merge into dotfiles main changed this playbook or a brief template, the plugin folder reloaded, and the mod ran `/daily:run-day resume updated`. In that case, before the Wake check, say in one line what changed (`git -C ~/projects/dotfiles log --oneline -3 -- claude/daily`); after the resume, run Keep busy (section 11). From now on follow this text, not the copy you read earlier in this session, wherever the two differ. Agents already running keep their briefs.
 
@@ -82,7 +84,7 @@ With `--dry`: stop after printing the table (a merge-class `me` row says: merged
 
 ## 2. Dispatch
 
-1. Create the run-state file (and its directory). Format, one line per open item from triage, `me` and `wait` included, a line with no ticket key keyed by its `<!-- pN -->`, fields in this order, `-` for empty, no ` | ` inside a value, `mr` comma-separated as `<group>/<repo>!<iid>`:
+1. Create the run-state file (and its directory), or promote the provisional state as in section 0 without resetting its external rows. Format, one line per open item from triage, `me` and `wait` included, a line with no ticket key keyed by its `<!-- pN -->`, fields in this order, `-` for empty, no ` | ` inside a value, `mr` comma-separated as `<group>/<repo>!<iid>`:
 
 ```
 # run-day 2026-10-08

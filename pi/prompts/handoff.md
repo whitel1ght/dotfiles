@@ -1,16 +1,16 @@
 ---
 description: Hand one in-flight item to a side session — write the hand-off note, mark the run state external, tell the user how to pick it up. Only when the user explicitly asks to work this item themselves; never on your own initiative.
-argument-hint: <KEY>
+argument-hint: <KEY> [repo]
 ---
 
-# /handoff <KEY>
+# /handoff <KEY> [repo]
 
 Arguments: $ARGUMENTS
 
-Use this explicit argument as the requested key; never guess it from injected context or examples. If it is empty, stop and give the usage `/handoff <KEY>`. Normalize an uppercase or lowercase `ECFX-<number>` key as the lowercase key used by run state, or a bare number as `ecfx-<number>`, then match that tracked run-state line.
+Use the explicit first argument as the requested key; never guess it from injected context or examples. If it is empty or there are extra arguments, stop and give the usage `/handoff <KEY> [repo]`. Normalize an uppercase or lowercase `ECFX-<number>` key as the lowercase key used by run state, or a bare number as `ecfx-<number>`.
 
 Move an item out of this day's session so a side session can finish it, without losing context.
-Run it in the main session (the one running `/run-day`). Writes the hand-off note, the run state and
+Run it in the main session, including after `/start-day` and before `/run-day`. Writes the hand-off note, the run state and
 the diary — asks nothing. Never write `~/wiki` beyond the item's diary line and the `day-agent` note, and never touch the
 worktree's files.
 
@@ -18,15 +18,15 @@ Only when the user explicitly asks to work this item themselves; never on your o
 
 `<KEY>` is the argument in uppercase (`ECFX-18169`); a bare number (`18169`) is `ECFX-` plus the number, `<key>` the lowercase form the run state uses.
 
-Stop when any of these hold, and say which:
+Read today's complete diary plan block and run state. A matching existing run-state line remains eligible as before; otherwise require exactly one matching open top-level ticket line (`[ ]`, `[/]`, `[!]`) in the plan block, matching the whole key case-insensitively. If absent or ambiguous, say so and stop without writes. If the line already has `owner=external:<KEY>`, say it is already handed off, do step 6 again and change nothing.
 
-- no run-state file `~/.local/state/run-day/$(date +%F).md`, or no `- <key> | ...` line in it:
-  say `/handoff needs an item tracked by /run-day`
-- the line already has `owner=external:<KEY>` (already handed off): do step 6 again and change
-  nothing
-- `worktree=-` (nothing was dispatched; there is no work to hand over)
+If there is no run state, use `~/.local/state/run-day/$(date +%F).pre-run.md` as a provisional run state: read it first and reuse its external rows. This separate file prevents a handoff from starting day status, keepwarm or watchers. If the regular state exists, use it instead. Never start a watcher, seed a cursor or claim day ownership here.
 
-1. Collect progress from the worktree on that line, not from the agent, and do not wait for the
+Resolve the worktree: use the existing line's valid worktree first, otherwise reuse a unique existing `~/projects/worktrees/<repo>/<KEY>` worktree. Otherwise determine one repo from the optional repo argument, the item's MR/agent-file evidence or explicit plan evidence. If conflicting or unknown, stop clearly needing `/handoff <KEY> <repo>`; never guess. Validate the repo is a local clone and the selected worktree belongs to it; never overwrite an existing worktree. For an existing MR use its source branch; otherwise use the key branch. Create only if absent with `WT_TICKET_MOVE=0 wt add <repo> <KEY> [branch]` (no Jira status change); stop on failure.
+
+In step 4, after the note is written, if the selected state has no row, insert one before `notes:` with `- <key> | class=auto | agent=- | round=- | worktree=<absolute path> | mr=- | retries=0 | needs_you=no | owner=external:<KEY>` (use known MR refs for `mr=`). If creating provisional state, write `# run-day <T>`, `max_agents: 5`, `priority: -`, `triage=needed`, the row and `notes:`. If regular state exists, append only the row, preserving all other state; never add the triage marker. For a row with `worktree=-`, set it to the resolved path. Do not dispatch an agent.
+
+1. Collect progress from the resolved worktree, not from the agent, and do not wait for the
    agent — one command per call, no invented facts:
 
 ```bash
@@ -68,8 +68,10 @@ MR: <url or none>
    session's tools or cards: the side session runs them itself with the user's permission after
    the hand-off.
 
-4. Update the run-state line for `<key>`: `agent=-`, `needs_you=no`, `owner=external:<KEY>`. Leave
-   every other field (`class`, `worktree`, `mr`, `retries`, ...).
+4. Create or append the run-state row as above if missing; otherwise update the line for `<key>`:
+   `agent=-`, `needs_you=no`, `owner=external:<KEY>` and the resolved `worktree`. Leave every other
+   field (`class`, `mr`, `retries`, ...). For an existing `round=` id, stop a running review-round
+   subagent too and clear `round=-` before marking external.
 
    Withdraw the item's open decisions; the side session files its own cards from here on:
 

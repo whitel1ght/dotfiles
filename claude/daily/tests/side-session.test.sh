@@ -136,6 +136,20 @@ has "$P/pickup.md" 'Never hand them to the main/day/owner session' "pi pickup: s
 lacks "$P/handoff.md" "asks the user directly" "pi handoff does not tell the side session to ask in the chat"
 has "$R" "daily:handoff" "run-day tells the day session to run the handoff itself"
 
+echo "== pre-run handoff in both harnesses =="
+for f in "$H" "$P/handoff.md"; do
+  has "$f" '.pre-run.md' "provisional state avoids starting the day: $f"
+  has "$f" 'triage=needed' "marks triage pending: $f"
+  has "$f" 'exactly one matching open top-level ticket line' "requires an unambiguous planned key: $f"
+  has "$f" 'WT_TICKET_MOVE=0 wt add' "worktree creation does not move Jira: $f"
+  has "$f" 'preserving all other state' "preserves existing state: $f"
+done
+for f in "$R" "$P/run-day.md"; do
+  has "$f" '.pre-run.md' "promotes provisional state: $f"
+  has "$f" 'external rows unchanged' "preserves external rows through triage: $f"
+  has "$f" 'remove `triage=needed`' "clears pending triage: $f"
+done
+
 echo "== handoff guard and window reuse =="
 G="Only when the user explicitly asks to work this item themselves; never on your own initiative."
 has "$H" "$G" "claude handoff: explicit-request guard"

@@ -146,7 +146,7 @@ written.
 
 ## 0. Start or resume
 
-One harness drives a day. If today's run state exists but this session did not create it, ask the
+One harness drives a day. If today's regular run state exists but this session did not create it, ask the
 user which harness owns the day before dispatching anything — a Claude Code `/run-day` and a pi
 `/run-day` on the same diary will fight over the same lines.
 
@@ -159,7 +159,9 @@ awk '/<!-- start-day:start -->/{f=1;next} /<!-- start-day:end -->/{f=0} f' ~/wik
 
 Empty output: tell the user to run `/start-day` first, and stop.
 
-No run state: go to triage (step 1). The run state is created in step 2, after the go-ahead.
+No regular run state: go to triage (step 1). The run state is created in step 2, after the go-ahead. If `~/.local/state/run-day/$(date +%F).pre-run.md` exists, read this provisional state (including all `owner=external:<KEY>` rows). It is a fresh start, not a resume: triage the remaining open plan items, show the external items as already handed off, and wait for the usual go-ahead. With `--dry` change nothing. After approval, create the regular state in step 2 by merging the triage rows with those external rows unchanged, in plan order; preserve headers and notes, record named priorities, and remove `triage=needed`. Seed the cursor once as for a fresh run, then remove the provisional file only after the regular state is safely written. Do not start watchers or dispatch before promotion and approval.
+
+If both files exist (interrupted promotion), merge any missing external rows from the provisional file into the regular state without overwriting existing rows, then remove the provisional file; never dispatch an external row. Continue the regular resume below. With `--dry` change nothing.
 
 Run state exists and the argument is not `--dry`: this is a resume. Skip triage. Read the run
 state and re-read the plan block: the user edits the diary directly. If a session_start notice
@@ -240,9 +242,11 @@ Then wait for the user's go-ahead or edits.
 
 ## 2. Dispatch
 
-First, only when the run state does not exist yet, create it and seed the watcher cursor at once,
+First, only when the run state does not exist yet, create it (or promote provisional state as in step 0, preserving its external rows) and seed the watcher cursor at once,
 so the first watcher tick does not replay events from earlier today (a missing cursor means "since
 midnight"):
+
+For a fresh run without provisional state only:
 
 ```bash
 T=$(date +%F); S=~/.local/state/run-day; mkdir -p "$S/inbox/done/$T" "$S/inbox/bad" "$S/scratch"
