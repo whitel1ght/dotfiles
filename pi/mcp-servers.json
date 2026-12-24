@@ -9,15 +9,6 @@
         "callbackPort": 19876
       }
     },
-    "outlook-calendar": {
-      "url": "https://agent365.svc.cloud.microsoft/agents/tenants/${OUTLOOK_MCP_TENANT_ID}/servers/mcp_CalendarTools",
-      "description": "Read and manage Outlook calendar events",
-      "oauth": {
-        "clientId": "${OUTLOOK_MCP_CLIENT_ID}",
-        "authServerMetadataUrl": "https://login.microsoftonline.com/${OUTLOOK_MCP_TENANT_ID}/v2.0/.well-known/openid-configuration",
-        "callbackPort": 19876
-      }
-    },
     "decisions": {
       "command": "~/.local/bin/decisions",
       "args": [

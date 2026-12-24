@@ -87,17 +87,13 @@ at the end of the plan, and carry on.
 
 **Calendars**, from local midnight to midnight, read-only:
 
-- ECFX meetings live in Outlook. If a read-only Outlook calendar tool is actually
-  registered this session, search the day with query `*`, oldest first. Its times are
-  in the mailbox's time zone, which it names; show them as local time.
 - My epicmax events live in Google Calendar: if a read-only Google Calendar tool is
   actually registered this session, list the events on the primary calendar.
 
 Never create, change or answer events, or send mail. List today's events with start
 time and title, merged in time order. Skip events I declined and all-day events that
-aren't meetings. If a calendar has no such tool or one needs a sign-in, write "Outlook
-not connected" or "Google Calendar not connected" at the end of the plan, and carry on
-with the other.
+aren't meetings. If a calendar has no such tool or one needs a sign-in, write "Google
+Calendar not connected" at the end of the plan, and carry on with the other.
 
 **MR notes.** When `## My open MRs` shows notes still owed a reply, start one read-only
 `researcher` subagent per such MR in the background (`subagent({ role: "researcher", model:

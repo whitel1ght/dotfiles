@@ -36,24 +36,7 @@ test("the committed mcp-servers.json names its secrets only as variables", () =>
   assert.deepEqual(out.servers.map((s) => s.name), ["decisions", "mixpanel", "chrome-devtools"]);
   assert.deepEqual(out.skipped, [
     { name: "slack", missing: ["SLACK_MCP_CLIENT_ID", "SLACK_MCP_CLIENT_SECRET"] },
-    { name: "outlook-calendar", missing: ["OUTLOOK_MCP_TENANT_ID", "OUTLOOK_MCP_CLIENT_ID"] },
   ]);
-});
-
-test("outlook-calendar is the Agent365 CalendarTools endpoint, with its tenant and client id expanded", () => {
-  const { servers } = expandServers(committed(), { OUTLOOK_MCP_TENANT_ID: "tenant-1", OUTLOOK_MCP_CLIENT_ID: "client-1" });
-  assert.deepEqual(servers.find((s) => s.name === "outlook-calendar"), {
-    name: "outlook-calendar",
-    config: {
-      url: "https://agent365.svc.cloud.microsoft/agents/tenants/tenant-1/servers/mcp_CalendarTools",
-      description: "Read and manage Outlook calendar events",
-      oauth: {
-        clientId: "client-1",
-        authServerMetadataUrl: "https://login.microsoftonline.com/tenant-1/v2.0/.well-known/openid-configuration",
-        callbackPort: 19876,
-      },
-    },
-  });
 });
 
 test("the committed decisions server is unchanged", () => {

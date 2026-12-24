@@ -74,10 +74,7 @@ start it with `localai`. See the `pigm` profile below.
 Pi/provider authentication stays outside the repo. MCP configuration uses
 `${VAR}` references, filled from the environment (`zsh/.zshrc.local.example`)
 or from `~/.secrets/secrets.env` (secrets such as the Slack client secret). MCP OAuth state lives in
-`~/.pi/agent/mcp-auth.json`. The `outlook-calendar` server uses the Agent365
-CalendarTools endpoint with `OUTLOOK_MCP_TENANT_ID` and `OUTLOOK_MCP_CLIENT_ID`
-from `~/.zshrc.local`; sign in inside a new pi session with
-`/mcp login outlook-calendar`. Claude Bridge is no longer installed or required
+`~/.pi/agent/mcp-auth.json`. Claude Bridge is no longer installed or required
 by the active model-selection policy.
 
 ### Team skills

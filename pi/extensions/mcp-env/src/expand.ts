@@ -1,7 +1,7 @@
 // Pi expands ${VAR} in an MCP server's headers, env and oauth.clientSecret, but
 // passes url and oauth.clientId through as written. So a server whose url or
 // client id lives in ~/.zshrc.local reaches the provider as a literal
-// "${OUTLOOK_MCP_TENANT_ID}". This expands every string up front instead.
+// "${SOME_VAR}". This expands every string up front instead.
 
 export type Env = Record<string, string | undefined>;
 
