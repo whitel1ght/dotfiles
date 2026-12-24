@@ -369,7 +369,9 @@ fi
 
 # Agents stay out of ~/.secrets: secrets-guard runs before every Bash call (pi
 # runs it too, through its claude-hooks extension) and the deny rules keep
-# Claude's file tools out. docker-guard refuses a Gradle test run while Docker is
+# Claude's file tools out. location-guard blocks proxy/SSH routing files and
+# commands that reveal the home IP or local location (best-effort denylist).
+# docker-guard refuses a Gradle test run while Docker is
 # down (it would hang on Testcontainers). gitlab-api-guard refuses a GitLab API
 # write whose body comes from stdin or that lacks a JSON content type.
 # credentials-guard keeps CI variables, keyrings and credential files out of
@@ -383,20 +385,28 @@ mkdir -p "$HOME/.claude"
 tmp="$(mktemp)"
 if jq --arg g "$DOTFILES_DIR/bin/secrets-guard" --arg d "$DOTFILES_DIR/bin/docker-guard" \
       --arg a "$DOTFILES_DIR/bin/gitlab-api-guard" --arg k "$DOTFILES_DIR/bin/credentials-guard" \
+      --arg l "$DOTFILES_DIR/bin/location-guard" \
       --arg c "$DOTFILES_DIR/bin/dashboard-check" --arg s "$DOTFILES_DIR/bin/session-save hook" '
     def without($cmds): [.[]? | select([.hooks[]?.command] - $cmds == [.hooks[]?.command])];
-    .hooks.PreToolUse = ((.hooks.PreToolUse | without([$g, $d, $a, $k]))
+    .hooks.PreToolUse = ((.hooks.PreToolUse | without([$g, $d, $a, $k, $l]))
         + [{matcher: "Bash", hooks: [{type: "command", command: $g}]},
            {matcher: "Bash", hooks: [{type: "command", command: $d}]},
            {matcher: "Bash", hooks: [{type: "command", command: $a}]},
-           {matcher: "Bash", hooks: [{type: "command", command: $k}]}])
+           {matcher: "Bash", hooks: [{type: "command", command: $k}]},
+           {matcher: "Bash", hooks: [{type: "command", command: $l}]}])
     | .hooks.PostToolUse = ((.hooks.PostToolUse | without([$c]))
         + [{matcher: "Edit|Write|MultiEdit", hooks: [{type: "command", command: $c, timeout: 40}]}])
     | .hooks.SessionEnd = ((.hooks.SessionEnd | without([$s]))
         + [{hooks: [{type: "command", command: $s, timeout: 10}]}])
     | (.permissions.deny // []) as $deny
     | .permissions.deny = $deny + (["Read(~/.secrets/**)", "Edit(~/.secrets/**)",
-        "Read(~/.config/ecfx/jira.env)"] - $deny)' "$settings" > "$tmp"; then
+        "Read(~/.config/ecfx/jira.env)",
+        "Read(~/projects/dotfiles/proxy/**)", "Edit(~/projects/dotfiles/proxy/**)",
+        "Read(~/projects/worktrees/dotfiles/*/proxy/**)", "Edit(~/projects/worktrees/dotfiles/*/proxy/**)",
+        "Read(~/projects/dotfiles/bin/proxyctl)", "Edit(~/projects/dotfiles/bin/proxyctl)",
+        "Read(/usr/local/etc/sing-box/**)", "Edit(/usr/local/etc/sing-box/**)",
+        "Read(~/.ssh/config)", "Edit(~/.ssh/config)",
+        "Read(~/.ssh/known_hosts)", "Edit(~/.ssh/known_hosts)"] - $deny)' "$settings" > "$tmp"; then
     mv "$tmp" "$settings"
 else
     rm -f "$tmp"; log_warn "Could not add the agent hooks to $settings"

@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+r"""PreToolUse hook (Bash): keep the agent from learning the user's real location.
+
+Blocks commands that read the proxy/SSH routing files (proxy/, proxyctl,
+sing-box, ~/.ssh/config, ~/.ssh/known_hosts), run local network/identity
+commands (ifconfig, networksetup, scutil --dns, ...), print the local timezone
+or locale (plain `date`, /etc/localtime, $TZ, AppleLocale), or reach an IP-echo
+host (2ip.ru, ipify.org, ...) that would answer with the home IP.
+Exit 2 blocks with the reason on stderr; anything unreadable passes.
+
+This is a best-effort denylist, not a sandbox: the agent runs as you. An
+unlisted echo host, a raw socket, or an unblocked path to a local hint still
+works. Claude Code's file tools are kept out by the Read/Edit deny rules
+install.sh adds; pi runs this through claude-hooks (its file tools are not
+covered by those deny rules).
+"""
+
+import json
+import re
+import sys
+
+# Routing files: any mention of the path (or of proxyctl/sing-box) is blocked,
+# whatever the reader — cat, rg, an editor, a copy. `\bproxy\b` also catches a
+# bare `proxy` operand (`ls proxy`, `rg x proxy/config.template.json`) and any
+# worktree copy under projects/worktrees/dotfiles/*/proxy/.
+ROUTING = re.compile(
+    r"\bproxy\b|\bproxyctl\b|\bsing-box\b|\.ssh/(?:config|known_hosts)\b"
+)
+# Local network/location identity. Matched anywhere in the command, so
+# `bash -c "ifconfig"` is caught too; a quoted mention blocks as well.
+LOCATION = [
+    (re.compile(r"\bifconfig\b"), "ifconfig"),
+    (re.compile(r"\bipconfig\s+getifaddr\b"), "ipconfig getifaddr"),
+    (re.compile(r"\bnetworksetup\b"), "networksetup"),
+    (re.compile(r"\bsystemsetup\s+-get(?:timezone|networktimeserver)\b"),
+     "systemsetup -gettimezone/-getnetworktimeserver"),
+    (re.compile(r"\bscutil\s+(?:--dns|--getinfo)\b"), "scutil --dns/--getinfo"),
+    (re.compile(r"\bSP(?:Network|AirPort)\w*\b"), "system_profiler SPNetwork*/SPAirPort*"),
+    (re.compile(r"\barp\b"), "arp"),
+    (re.compile(r"\broute\s+(?:-n\s+)?get\b"), "route get"),
+    (re.compile(r"\bnetstat\s+(?:-\w+\s+)*-(?:rn|r)\b"), "netstat -rn"),
+    (re.compile(r"\bdefaults\s+read\s+(?:-g|NSGlobalDomain|-globalDomain)\s+"
+                r"Apple(?:Locale|Languages|ITunesCountry)\b"),
+     "defaults read -g AppleLocale/AppleLanguages/AppleITunesCountry"),
+    (re.compile(r"\betc/localtime\b"), "/etc/localtime"),
+    (re.compile(r"\bprintenv\s+TZ\b|\$\{?TZ\b"), "TZ"),
+]
+# IP-echo hosts: matched as a whole label or a subdomain (api.ipify.org), not a
+# bare substring — 2ip.ru must not match 2ip.run, nor ipify.org match notipify.org.
+ECHO_HOSTS = [
+    "2ip.ru", "ifconfig.ru", "myip.ru", "ipify.org", "ifconfig.me", "ifconfig.co",
+    "icanhazip.com", "checkip.amazonaws.com", "ipinfo.io", "ipapi.co", "ip-api.com",
+    "ip.sb", "ip.me", "ident.me", "seeip.org", "ipwho.is", "whoer.net", "ipleak.net",
+    "browserleaks.com", "myip.opendns.com", "whoami.akamai.net", "o-o.myaddr.l.google.com",
+    "test.tunnel.workers.dev", "whatismyip.akamai.net", "whatismyip.com", "wtfismyip.com",
+    "ipconfig.io", "curlmyip.com", "showip.net", "myexternalip.com",
+]
+ECHO = re.compile(
+    r"(?<![\w-])(?:" + "|".join(h.replace(".", r"\.") for h in ECHO_HOSTS) + r")(?![\w.-])"
+)
+# `date` at a command start (also inside $(...)); plain date prints the local
+# zone offset. -u/--utc or an exact epoch form passes.
+DATE = re.compile(r"(?:^|[;&|(\n]|\$\()\s*(?:\S*/)?date(?=\s|$|[;&|)])")
+SEGMENT_END = re.compile(r"[|;&)\n]")
+UTC_FLAG = re.compile(r"-[A-Za-z]*u[A-Za-z]*")
+
+
+def date_reason(command: str) -> str | None:
+    for m in DATE.finditer(command):
+        rest = command[m.end():]
+        end = SEGMENT_END.search(rest)
+        args = rest[: end.start() if end else len(rest)].split()
+        if any(a == "--utc" or UTC_FLAG.fullmatch(a) for a in args):
+            continue
+        if [a for a in args if not a.startswith("-")] in (["+%s"], ["+%s%N"]):
+            continue
+        return "plain `date` prints the local zone offset (a location hint). Use `date -u` or `date +%s`."
+    return None
+
+
+def reason(command: str) -> str | None:
+    if ROUTING.search(command):
+        return ("proxy/SSH routing files (proxy/, proxyctl, sing-box, ~/.ssh/config, "
+                "~/.ssh/known_hosts) are off limits to agents: they reveal the home IP and location.")
+    for pattern, name in LOCATION:
+        if pattern.search(command):
+            return f"`{name}` reveals the local network or location (home-IP privacy); ask the user to run it."
+    m = ECHO.search(command)
+    if m:
+        return f"`{m.group(0)}` echoes the public (home) IP; IP-echo hosts are off limits to agents (location privacy)."
+    return date_reason(command)
+
+
+def main() -> int:
+    try:
+        event = json.load(sys.stdin)
+        if event.get("tool_name") != "Bash":
+            return 0
+        command = str(event["tool_input"]["command"])
+    except Exception:
+        return 0
+    why = reason(command)
+    if why:
+        print(why, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
