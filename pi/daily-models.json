@@ -1,9 +1,11 @@
 {
-  "orchestrator": "qwen-token-plan-individual/qwen4-max",
+  "orchestrator": "opencode-go/deepseek-v4.1-flash",
   "worker": "openai-codex/gpt-6.1-terra",
+  "complex": "openai-codex/gpt-6.1-terra",
   "bounded": "openai-codex/gpt-6-luna",
+  "planner": "qwen-token-plan-individual/qwen4-max",
   "workerThinking": "high",
-  "complexThinking": "max",
+  "complexThinking": "high",
   "boundedThinking": "high",
   "routineThinking": "low",
   "importantThinking": "high"
