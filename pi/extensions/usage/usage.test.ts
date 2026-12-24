@@ -73,6 +73,8 @@ test("parseOpenAiUsage renders both rate-limit windows", () => {
   assert.deepEqual(section.bars.map((bar) => bar.label), ["5-hour", "Weekly"]);
   assert.equal(section.bars[0].detail, "96% used · resets in 12m");
   assert.equal(section.bars[1].detail, "96% used · resets in 2d 21h");
+  assert.equal(section.bars[0].resetMs, resetSeconds * 1000);
+  assert.equal(section.bars[1].resetMs, NOW + 248_802_000, "reset_after_seconds alone still exports a computed reset");
 });
 
 test("parseOpenCodeUsage renders rolling, weekly and monthly windows", () => {
@@ -89,6 +91,8 @@ test("parseOpenCodeUsage renders rolling, weekly and monthly windows", () => {
   assert.deepEqual(section.bars.map((bar) => bar.label), ["5-hour", "Weekly", "Monthly"]);
   assert.equal(section.bars[0].detail, "10% used · resets in 54m");
   assert.equal(section.bars[2].detail, "2% used · resets Jan 15, 2027, 09:43 UTC");
+  assert.equal(section.bars[0].resetMs, Date.parse("2026-12-16T12:23:43.000Z"));
+  assert.equal(section.bars[2].resetMs, Date.parse("2027-01-15T09:43:48.000Z"));
 });
 
 test("parseClaudeUsage reads subscription windows from claude /usage", () => {
@@ -132,6 +136,7 @@ test("parseQwenUsage renders the active token plan", () => {
   assert.equal(section.bars.length, 1);
   assert.equal(section.bars[0].label, "Monthly");
   assert.equal(section.bars[0].detail, "14.1% used · resets Jan 14, 2027, 16:00 UTC");
+  assert.equal(section.bars[0].resetMs, Date.parse("2027-01-14T16:00:00.000Z"));
 });
 
 test("loadUsage isolates a failing provider", async () => {
@@ -175,6 +180,20 @@ test("loadUsage isolates a failing provider", async () => {
   assert.equal(sections[1].bars[0].usedPercent, 10);
   assert.equal(sections[2].error, "not logged in");
   assert.equal(sections[3].bars[0].usedPercent, 22);
+});
+
+test("loadUsage selects providers without launching the others", async () => {
+  const commands: string[] = [];
+  const sections = await loadUsage({
+    now: () => NOW,
+    run: async (cmd) => {
+      commands.push(cmd);
+      return "key";
+    },
+    fetch: async () => ({ ok: true, status: 200, json: async () => ({ usage: { rolling: { percent: 7 } } }) }),
+  }, undefined, ["opencode"]);
+  assert.deepEqual(commands, ["pi"]);
+  assert.deepEqual(sections.map(s => [s.id, s.bars[0].resetMs, s.bars[0].usedPercent]), [["opencode", undefined, 7]]);
 });
 
 test("buildUsageLines lays out provider headers, bars and errors within width", () => {

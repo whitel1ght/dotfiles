@@ -9,6 +9,7 @@ import { spawn } from "node:child_process";
 import { existsSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
+import { childLedger } from "./ledger.ts";
 import { finalReport, LineBuffer } from "./events.ts";
 import { fallbackArgv, FALLBACK_MODEL, isQuotaFailure } from "./fallback.ts";
 import { atomicWrite, validOwnerSession } from "./state.ts";
@@ -48,10 +49,13 @@ const stopPath = join(dir, "stop-request.json");
 // while message_end already has the assembled text, which is all result.md
 // and the live activity need. Everything else is teed verbatim, line by line.
 const lines = new LineBuffer();
+const usage = process.argv[4] && childLedger({ date: process.argv[3], segment: process.argv[4] }, meta.id, meta.role);
 
 function writeEvent(line) {
   try {
-    if (JSON.parse(line).type === "message_update") return;
+    const event = JSON.parse(line);
+    if (event.type === "message_update") return;
+    usage?.event(event);
   } catch {
     // Not parseable, so not known to be a delta: keep it exactly as it came.
   }
@@ -67,6 +71,7 @@ function writeEvent(line) {
 let ended = false;
 
 function startChild() {
+  usage?.start();
   let childEnded = false;
   const child = spawn(piBin, meta.argv.slice(1), {
     cwd: meta.cwd,
@@ -88,6 +93,7 @@ function startChild() {
     if (ended || childEnded) return;
     childEnded = true;
     ended = true;
+    usage?.finish("failed");
     // result.md first, then exit.json last: its presence is what pollers
     // treat as "the run ended", so the agent never looks running forever.
     atomicWrite(join(dir, "result.md"), "");
@@ -127,6 +133,7 @@ function startChild() {
         argv: fallbackArgv(Array.isArray(current.argv) ? current.argv : meta.argv),
       };
       atomicWrite(join(dir, "meta.json"), `${JSON.stringify(meta, null, 2)}\n`);
+      usage?.finish("fallback");
       startChild();
       return;
     }
@@ -149,6 +156,7 @@ function startChild() {
     }
     const owner = completionOwner();
     const exit = { code, signal, ended_at: new Date().toISOString(), how, by, reason, ...(owner ? { owner_session: owner } : {}) };
+    usage?.finish(how);
     // exit.json goes last: its presence is what pollers treat as "the run ended".
     atomicWrite(join(dir, "exit.json"), `${JSON.stringify(exit, null, 2)}\n`);
     process.exit(how === "failed" ? code || 1 : code ?? 1);

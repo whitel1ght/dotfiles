@@ -1,0 +1,495 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import daily from "./index.ts";
+import { v2Models } from "./models.ts";
+import { queueText, reconcileQueue, resultCurrent, type QueueInput } from "./queue.ts";
+import { DayWatcher } from "./watch.ts";
+
+const today = "2026-01-01";
+const plan = (...lines: string[]) => ["<!-- start-day:start -->", ...lines, "<!-- start-day:end -->"].join("\n");
+const row = (key: string, stage = "simple") => `- ${key} | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main | stage=${stage}`;
+const state = (...rows: string[]) => [`# run-day ${today}`, "max_agents: 2", "priority: -", ...rows, "notes:"].join("\n");
+const fixture: QueueInput = { today, diary: plan("- [ ] ECFX-11 fix", "- [ ] ECFX-12 fix", "- [ ] audit <!-- p1 -->"),
+  state: state(row("p1"), row("ecfx-12", "approach"), row("ecfx-11")), provisional: "", pool: [v2Models.worker, v2Models.bounded], approved: true };
+const labels = (overrides: Partial<QueueInput>) => reconcileQueue({ ...fixture, ...overrides }).eligible.map(c => c.label);
+
+// Invoke every handler registered for an event (accounting's message_end and the queue's
+// message_end both run in pi), threading a replaced message into the next handler and
+// stopping at a block/handled result. A first non-undefined result wins.
+function handlerHub() {
+  const byName = new Map<string, Function[]>();
+  const fire = (name: string, event: unknown, ctx?: unknown) => {
+    let cur: any = event, result: any;
+    for (const fn of byName.get(name) ?? []) {
+      const r = fn(cur, ctx);
+      if (r?.message) cur = { ...cur, message: r.message };
+      if (result === undefined && r !== undefined) result = r;
+      if (r?.block || r?.action === "handled") break;
+    }
+    return result;
+  };
+  const handlers = new Proxy({} as Record<string, (e: any, c?: any) => any>, {
+    get: (_t, prop) => typeof prop === "string" ? (e: any, c?: any) => fire(prop, e, c) : undefined,
+  });
+  return { handlers, add: (name: string, fn: Function) => { byName.set(name, [...(byName.get(name) ?? []), fn]); } };
+}
+
+test("full plan order, cap, priority, aliases, promotion conflict and due waits", () => {
+  assert.deepEqual(labels({}), ["ECFX-11", "ECFX-12-approach"]);
+  assert.deepEqual(labels({ diary: plan("z".repeat(8000), "- [ ] audit <!-- p1 -->", "- [ ] ECFX-12 fix", "- [ ] ECFX-11 fix") }), ["P1", "ECFX-12-approach"]);
+  const locked = fixture.state.replace("priority: -", "priority: ecfx-12");
+  assert.deepEqual(labels({ state: locked }), ["ECFX-12-approach"]);
+  const provisional = state(row("ecfx-12").replace("owner=main", "owner=external:ECFX-12"));
+  assert.deepEqual(labels({ provisional, state: locked }), []);
+  assert.deepEqual(labels({ provisional }), ["ECFX-11", "P1"]);
+  assert.deepEqual(labels({ state: locked, diary: fixture.diary.replace("[ ] ECFX-12", "[X] ECFX-12") }), ["ECFX-11", "P1"]);
+  assert.deepEqual(labels({ state: state(row("ecfx-11"), row("offplan").replace("agent=- | round=-", "agent=x | round=y")) }), []);
+  const waiting = state(row("ecfx-11") + " | waiting=scheduled | check=" + today);
+  assert.equal(reconcileQueue({ ...fixture, state: waiting }).due[0].key, "ecfx-11");
+  for (const bad of [waiting, "", state(row("ecfx-11", "unknown")), state(row("ecfx-11").replace("needs_you=no", "needs_you=yes")),
+    state(row("ecfx-11"), row("ecfx-11")), state(row("ecfx-11")).replace("max_agents: 2", "max_agents: ?"), state(row("ecfx-11") + " | owner=main")])
+    assert.deepEqual(labels({ state: bad }), []);
+  assert.deepEqual(labels({ approved: false }), []);
+  assert.deepEqual(labels({ pool: [] }), []);
+});
+
+test("round and review count, review requires gate and exact evidence revision", () => {
+  const mr = "ecfx/backend!21";
+  const review = row("ecfx-11", "review").replace("class=auto", "class=review").replace("mr=-", `mr=${mr}`) + ` | sha=${"a".repeat(40)}`;
+  const input = { ...fixture, state: state(review, row("ecfx-12", "round").replace("mr=-", `mr=${mr}`)) };
+  assert.deepEqual(labels(input), ["ECFX-12"]);
+  const q = reconcileQueue({ ...input, gates: [mr] });
+  assert.deepEqual(q.eligible.map(c => c.route), ["review", "round"]);
+  const reservations = [{ key: "ecfx-11", route: q.eligible[0].route, revision: q.eligible[0].revision, id: "job", call: "a" }];
+  const recorded = { ...input, reservations, state: input.state.replace("agent=-", "agent=job") };
+  const bound = reconcileQueue(recorded);
+  assert.equal(bound.free, 1);
+  assert.ok(resultCurrent(bound, "job"));
+  assert.ok(!resultCurrent(reconcileQueue({ ...recorded, state: recorded.state.replace("sha=a", "sha=b") }), "job"));
+  assert.ok(!resultCurrent(reconcileQueue({ ...recorded, diary: fixture.diary.replace("fix", "changed") }), "job"));
+  assert.equal(reconcileQueue({ ...input, reservations: bound.reservations }).free, 1);
+  assert.equal(reconcileQueue({ ...input, reservations: bound.reservations, finished: ["job"] }).free, 2);
+});
+
+test("Pi replay: inert dry, trusted go, simultaneous launches, duplicate callback, reload and rollback", async t => {
+  const root = mkdtempSync(join(tmpdir(), "daily-queue-"));
+  const old = { ...process.env };
+  const env = { HOME: root, DOTFILES_DIR: root, WIKI_DIR: root, PATH: root, DECISIONS_DIR: root, RUN_DAY_DATE: today, RUN_DAY_STATE_DIR: root, PI_SUB_STATE_DIR: root };
+  Object.assign(process.env, env);
+  delete process.env.PI_SUBAGENT;
+  mkdirSync(join(root, "diary"));
+  const diary = join(root, "diary", today + ".md"), file = join(root, today + ".md");
+  writeFileSync(diary, fixture.diary);
+  const entries: any[] = [], outcomes: any[] = [], notices: string[] = [];
+  const parent = { provider: "opencode-go", id: "deepseek-v4.1-flash" };
+  const ctx = { sessionManager: { getSessionId: () => "owner", getEntries: () => entries, getBranch: () => entries },
+    model: parent, scopedModels: [], modelRegistry: { getAvailable: () => [parent, { provider: "qwen-token-plan-individual", id: "qwen4-max" }] },
+    isIdle: () => true, hasPendingMessages: () => false, ui: { notify: (s: string) => notices.push(s) } };
+  const open = async () => {
+    const hub = handlerHub();
+    const handlers = hub.handlers;
+    let watch: any;
+    daily({ on: hub.add,
+      registerTool(def: any) { watch = def; }, registerCommand() {}, registerEntryRenderer() {}, setModel: () => true, setThinkingLevel() {},
+      appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
+      events: { emit(name: string, data: unknown) { if (name === "daily:outcome") outcomes.push(data); } } } as never);
+    await handlers.session_start({ reason: "startup" }, ctx);
+    return { handlers, input: (text: string, source = "interactive") => handlers.input({ text, source }, ctx),
+      watch: () => watch.execute("w", { action: "start" }),
+      call: (label: string, role = "worker", toolCallId = label) => handlers.tool_call({ toolName: "subagent", toolCallId, input: { role, label, model: v2Models.bounded, task: "test" } }, ctx) };
+  };
+  let a = await open();
+  t.after(() => {
+    a.handlers.session_shutdown();
+    for (const key of [...Object.keys(env), "PI_SUBAGENT"]) {
+      if (old[key] === undefined) delete process.env[key]; else process.env[key] = old[key];
+    }
+    rmSync(root, { force: true, recursive: true });
+  });
+  await a.input("/run-day --v2 --dry");
+  assert.match(notices[0], /triage/);
+  assert.equal(entries.length, 0);
+  await a.input("/run-day --v2");
+  await a.input("go ahead", "extension");
+  writeFileSync(file, fixture.state);
+  assert.ok(a.handlers.tool_call({ toolName: "run_day_watch", input: { action: "start" } }, ctx).block);
+  await a.input("go ahead");
+  await a.watch();
+  const sections: any = {};
+  a.handlers.before_agent_start({ systemPromptOptions: { sections } }, ctx);
+  assert.match(sections.daily_queue, /ECFX-11: next/);
+  assert.ok(a.call("P1").block);
+  assert.equal(a.call("ECFX-11"), undefined);
+  // A synchronous subagent tool error is known-not-launched: the reservation added at
+  // tool_call (matched by call id, no agent id yet) is released, so the key can relaunch.
+  a.handlers.tool_result({ toolName: "subagent", toolCallId: "ECFX-11", input: {}, isError: true, details: {} });
+  assert.equal(a.call("ECFX-11"), undefined, "known launch error releases the reservation");
+  assert.ok(a.call("ECFX-11", "worker", "b").block);
+  assert.ok(a.call("ECFX-12").block);
+  assert.ok(a.call("ECFX-12-approach").block);
+  assert.equal(a.call("ECFX-12-approach", "researcher"), undefined);
+  assert.ok(a.call("P1").block);
+  const callback = { toolName: "subagent", toolCallId: "ECFX-11", details: { id: "job" } };
+  a.handlers.tool_result(callback);
+  a.handlers.tool_result(callback);
+  writeFileSync(file, fixture.state.replace(row("ecfx-11"), row("ecfx-11").replace("agent=-", "agent=job")));
+  a.handlers.session_shutdown();
+  a = await open();
+  assert.ok(a.call("P1").block, "unconfirmed sibling remains reserved after reload");
+  const wake = { message: { role: "custom", customType: "pi-sub", content: "[pi-sub] #1 done\nsecret report\nresult: /tmp/job/result.md   activity: /tmp/job/events.jsonl" } };
+  assert.equal(a.handlers.message_end(wake), undefined);
+  writeFileSync(diary, fixture.diary.replace("fix", "changed"));
+  assert.doesNotMatch(a.handlers.message_end(wake).message.content, /secret report/);
+  assert.deepEqual(outcomes.map(o => o.kind), ["dispatch", "wake", "wake", "stale"]);
+  assert.ok(outcomes.every(o => o.segment && Object.keys(o).length === 2));
+  await a.input("/run-day --v1");
+  assert.ok(a.call("P1").block);
+  a.handlers.agent_settled();
+  assert.equal(a.call("unrelated"), undefined);
+});
+
+test("only v2 suppresses unchanged idle and exact duplicates; edits, inbox, due and new events survive", async t => {
+  const root = mkdtempSync(join(tmpdir(), "queue-wake-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const paths = { today, diary: join(root, "day"), runState: join(root, "run"), seen: join(root, "seen"), playbook: "", slack: "", recheckMarker: join(root, "check") };
+  writeFileSync(paths.diary, plan("- [ ] ECFX-11 fix"));
+  writeFileSync(paths.runState, state(row("ecfx-11") + " | waiting=approval"));
+  let v2 = true, suppressed = 0;
+  const wakes: string[] = [], inbox: string[] = [];
+  const event = { kind: "comment", ticket: "ECFX-11", url: "url", at: "time", summary: "new" };
+  const watcher = new DayWatcher({ paths: () => paths, v2: () => v2, idle: () => true, suppressed: () => suppressed++,
+    holdsLock: () => true, listInbox: () => inbox, wake: s => wakes.push(s), notify() {}, friction() {}, note() {},
+    lidAndGraphics: async () => ({ lid: "", systemstate: "" }), changes: async () => ({ code: 0, stdout: JSON.stringify(event), stderr: "" }) });
+  const tick = (now: number) => watcher.checkBusy(now, { turnRunning: false, userWrote: false });
+  assert.equal(watcher.checkPlan(false), null);
+  tick(1);
+  assert.equal(tick(600001), null);
+  assert.equal(suppressed, 1);
+  writeFileSync(paths.diary, plan("- [ ] ECFX-11 edited"));
+  assert.match(watcher.checkPlan(false)!, /changed/);
+  inbox.push("20260101T090000-ECFX-11-aaaa.md");
+  assert.ok(watcher.checkInbox());
+  await watcher.checkEvents();
+  await watcher.checkEvents();
+  assert.equal(suppressed, 2);
+  event.summary = "second";
+  await watcher.checkEvents();
+  assert.equal(wakes.length, 3);
+  writeFileSync(paths.runState, state(row("ecfx-11") + ` | waiting=decision | check=${today}`));
+  assert.match(watcher.checkRechecks(false, today)!, /decision/);
+  v2 = false;
+  assert.match(tick(1200001)!, /daily-idle/);
+  await watcher.checkEvents();
+  assert.equal(wakes.length, 4);
+});
+
+test("staged routes, children, priority idle, evidence and reservations fail closed", () => {
+  const childDiary = plan("- [ ] audit <!-- p2 -->", "  - [ ] do thing", "- [ ] ECFX-11 fix");
+  const childState = state(row("p2", "child").replace("class=auto", "class=steps"), row("ecfx-11"));
+  assert.deepEqual(labels({ diary: childDiary, state: childState }), ["ECFX-11", "P2"]);
+  assert.deepEqual(labels({ diary: plan("- [ ] audit <!-- p2 -->", "  - [x] done"),
+    state: state(row("p2", "child").replace("class=auto", "class=steps")) }), []);
+  const approach = reconcileQueue({ ...fixture, diary: plan("- [ ] audit <!-- p1 -->"), state: state(row("p1", "approach")) });
+  assert.equal(approach.eligible[0].label, "P1-approach");
+  assert.equal(approach.eligible[0].role, "researcher");
+  assert.equal(approach.eligible[0].route, "approach");
+  assert.equal(approach.eligible[0].model, v2Models.worker);
+  const approved = reconcileQueue({ ...fixture, diary: plan("- [ ] audit <!-- p1 -->"), state: state(row("p1", "approved")) });
+  assert.equal(approved.eligible[0].label, "P1");
+  assert.equal(approved.eligible[0].route, "ticket");
+  assert.equal(approved.eligible[0].role, "worker");
+  const unstaged = reconcileQueue({ ...fixture, diary: plan("- [ ] audit <!-- p1 -->"),
+    state: state(row("p1").replace(" | stage=simple", "")) });
+  assert.deepEqual(unstaged.eligible, []);
+  assert.match(unstaged.candidates[0].blocked, /classify/);
+
+  const lockDiary = plan("- [ ] ECFX-11 fix", "- [ ] ECFX-12 fix");
+  const lockState = state(row("ecfx-11") + " | waiting=approval", row("ecfx-12")).replace("priority: -", "priority: ecfx-11");
+  const locked = reconcileQueue({ ...fixture, diary: lockDiary, state: lockState });
+  assert.deepEqual(locked.eligible, []);
+  assert.equal(locked.idle, true);
+  const needsCheck = state(row("ecfx-11") + " | waiting=decision", row("ecfx-12")).replace("priority: -", "priority: ecfx-11");
+  assert.equal(reconcileQueue({ ...fixture, diary: lockDiary, state: needsCheck }).idle, false);
+  const checked = state(row("ecfx-11") + " | waiting=decision | check=2099-01-01", row("ecfx-12"))
+    .replace("priority: -", "priority: ecfx-11");
+  assert.equal(reconcileQueue({ ...fixture, diary: lockDiary, state: checked }).idle, true);
+  const decided = state(row("ecfx-11").replace("needs_you=no", "needs_you=yes") + " | waiting=decision | check=2099-01-01");
+  assert.equal(reconcileQueue({ ...fixture, diary: plan("- [ ] ECFX-11 fix"), state: decided }).idle, true);
+  assert.equal(reconcileQueue({ ...fixture, diary: plan("- [ ] ECFX-11 fix"),
+    state: state(row("ecfx-11") + " | waiting=scheduled | check=2099-13-99") }).idle, false);
+
+  const external = state(row("ecfx-11").replace("owner=main", "owner=external:ECFX-11"), row("ecfx-12"));
+  const ext = reconcileQueue({ ...fixture, diary: lockDiary, state: external });
+  assert.deepEqual(ext.eligible.map(c => c.label), ["ECFX-12"]);
+  assert.equal(ext.candidates[0].blocked, "external");
+  assert.deepEqual(labels({ diary: plan("- [ ] ECFX-11 ship dashboard!1", "- [ ] ECFX-12 fix"),
+    state: state(row("ecfx-11"), row("ecfx-12")) }), ["ECFX-12"]);
+  assert.ok(!labels({ notes: "## ecfx-11\n- 09:00 done: shipped\n" }).includes("ECFX-11"));
+  assert.deepEqual(labels({ diary: plan("- [ ] ECFX-11 fix"),
+    state: state(row("ecfx-11", "simple").replace("class=auto", "class=me")) }), []);
+
+  const hold = { call: "call-1", key: "ecfx-11", route: "ticket" as const, revision: "r" };
+  const held = reconcileQueue({ ...fixture, reservations: [hold] });
+  assert.ok(!held.eligible.some(c => c.key === "ecfx-11"));
+  assert.equal(held.free, 1);
+  assert.equal(held.occupied, 1);
+  assert.match(queueText(held), /Reconcile ecfx-11: launch uncertain; do not retry/);
+  assert.ok(reconcileQueue({ ...fixture, reservations: [hold, { ...hold }] }).error);
+  assert.ok(reconcileQueue({ ...fixture, reservations: [{ ...hold, route: "bogus" } as never] }).error);
+
+  const bads = [
+    state(row("ecfx-11")).replace("class=auto", "class=auto | bogus=1"),
+    state(row("ecfx-11")) + "\n  - ecfx-11 | owner=main",
+    state(row("ecfx-11").replace("agent=-", "agent=dup"), row("ecfx-12").replace("agent=-", "agent=dup")),
+    state(row("ecfx-11"), row("ecfx-11")),
+    state(row("ecfx-11")).replace("max_agents: 2", "max_agents: x"),
+    state(row("ecfx-11")).replace("priority: -", "priority: unknown-9"),
+    state(row("ecfx-11")).replace("# run-day 2026-01-01", "# run-day 2025-01-01"),
+  ];
+  for (const bad of bads) {
+    const q = reconcileQueue({ ...fixture, state: bad });
+    assert.ok(q.error);
+    assert.equal(q.eligible.length, 0);
+  }
+  assert.ok(reconcileQueue({ ...fixture, provisional: state(row("ecfx-11")) }).error);
+
+  const reviewRow = row("dashboard-7", "review").replace("class=auto", "class=review")
+    .replace("mr=-", "mr=ecfx/ecfx-dashboard!7") + ` | sha=${"a".repeat(40)}`;
+  const reviewDiary = plan("- [ ] review [dashboard!7](https://gitlab.com/ecfx/ecfx-dashboard/-/merge_requests/7)");
+  const noGate = reconcileQueue({ ...fixture, diary: reviewDiary, state: state(reviewRow) });
+  assert.deepEqual(noGate.eligible, []);
+  assert.match(noGate.candidates[0].blocked, /review-gate/);
+  assert.equal(reconcileQueue({ ...fixture, diary: reviewDiary, state: state(reviewRow), gates: ["ecfx/ecfx-dashboard!7"] }).eligible[0].label, "DASHBOARD-7");
+  assert.deepEqual(reconcileQueue({ ...fixture, diary: reviewDiary,
+    state: state(reviewRow.replace("a".repeat(40), "short")), gates: ["ecfx/ecfx-dashboard!7"] }).eligible, []);
+});
+
+async function replayFixture(t: import("node:test").TestContext, opts: { diary?: string; state?: string; worker?: boolean } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "daily-queue-replay-"));
+  const old = { ...process.env };
+  const env: Record<string, string> = { HOME: root, DOTFILES_DIR: root, WIKI_DIR: root, PATH: root, DECISIONS_DIR: root,
+    RUN_DAY_DATE: today, RUN_DAY_STATE_DIR: root, PI_SUB_STATE_DIR: root, FRICTION_LIVE_WORKER: "1" };
+  Object.assign(process.env, env);
+  delete process.env.PI_SUBAGENT;
+  mkdirSync(join(root, "diary"), { recursive: true });
+  const diaryPath = join(root, "diary", `${today}.md`), statePath = join(root, `${today}.md`);
+  if (opts.diary !== undefined) writeFileSync(diaryPath, opts.diary);
+  if (opts.state !== undefined) writeFileSync(statePath, opts.state);
+  const entries: any[] = [], outcomes: any[] = [], notices: string[] = [];
+  const parent = { provider: "opencode-go", id: "deepseek-v4.1-flash" };
+  const worker = { provider: "opencode-go", id: "muse-ember-1.1" };
+  const qwen = { provider: "qwen-token-plan-individual", id: "qwen4-max" };
+  const scoped = [{ model: parent }];
+  if (opts.worker) scoped.push({ model: worker });
+  const ctx: any = { sessionManager: { getSessionId: () => "owner", getEntries: () => entries, getBranch: () => entries },
+    model: parent, scopedModels: scoped, modelRegistry: { getAvailable: () => [parent, worker, qwen] },
+    isIdle: () => true, hasPendingMessages: () => false, ui: { notify: (s: string) => notices.push(s) } };
+  const opened: any[] = [];
+  const open = async (reason = "startup") => {
+    const hub = handlerHub();
+    const handlers = hub.handlers;
+    let tool: any;
+    daily({ on: hub.add, registerTool(def: any) { tool = def; }, registerCommand() {}, registerEntryRenderer() {},
+      setModel: async (m: any) => { ctx.model = m; return true; }, setThinkingLevel() {},
+      appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
+      events: { emit(name: string, data: unknown) { if (name === "daily:outcome") outcomes.push(data); } },
+      sendMessage() {}, sendUserMessage() {}, getSessionName: () => undefined, setSessionName() {} } as never);
+    await handlers.session_start({ reason }, ctx);
+    const inst = {
+      handlers, ctx,
+      watch: async () => (await tool.execute("w", { action: "start" })).content[0].text,
+      input: (text: string, source = "interactive") => handlers.input({ text, source }, ctx),
+      call: (label: string, role = "worker", model = v2Models.bounded, task = "test", id = label) =>
+        handlers.tool_call({ toolName: "subagent", toolCallId: id, input: { role, label, model, task } }, ctx),
+      result: (call: string, id: string) => handlers.tool_result({ toolName: "subagent", toolCallId: call, input: {}, isError: false, details: { id } }, ctx),
+      bash: (command: string, isError = false) => handlers.tool_result({ toolName: "bash", toolCallId: command, input: { command }, isError }, ctx),
+      boot: (action: string, input: Record<string, unknown> = {}) => handlers.tool_call({ toolName: action, toolCallId: `b-${action}`, input }, ctx),
+      close: () => handlers.session_shutdown?.(),
+    };
+    opened.push(inst);
+    return inst;
+  };
+  t.after(() => {
+    for (const inst of opened) {
+      try { inst.close(); } catch { /* already closed */ }
+    }
+    for (const key of Object.keys(env)) {
+      if (old[key] === undefined) delete process.env[key]; else process.env[key] = old[key];
+    }
+    if (old.PI_SUBAGENT === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old.PI_SUBAGENT;
+    rmSync(root, { recursive: true, force: true });
+  });
+  return { root, diaryPath, statePath, entries, outcomes, notices, ctx, open,
+    writeDiary: (text: string) => writeFileSync(diaryPath, text), writeState: (text: string) => writeFileSync(statePath, text) };
+}
+
+test("v2 replay: approval, staged approach, duplicate concurrent launches and stale callbacks", async t => {
+  const diary = plan("- [ ] ECFX-30 gated fix", "- [ ] ECFX-31 simple fix");
+  const stateText = state(row("ecfx-30", "approach"), row("ecfx-31", "simple"));
+  const f = await replayFixture(t, { worker: true, diary, state: stateText });
+  let a = await f.open();
+  await a.input("/run-day --v2");
+  assert.ok(a.boot("write", { path: f.statePath, content: "x" }).block, "state write waits for go ahead");
+  assert.ok(a.boot("run_day_watch", { action: "start" }).block, "watcher waits for go ahead");
+  assert.ok(a.call("ECFX-30-approach", "researcher", v2Models.worker).block, "launch waits for go ahead");
+  await a.input("go ahead");
+  await a.watch();
+  assert.ok(a.call("ECFX-30-approach", "worker", v2Models.worker).block, "approach forbids worker implementation");
+  assert.ok(a.call("ECFX-30-approach", "researcher", v2Models.bounded).block, "approach uses the complex model");
+  assert.ok(a.call("ECFX-30", "worker", v2Models.worker).block, "must use the queue label");
+  assert.equal(a.call("ECFX-30-approach", "researcher", v2Models.worker, "approach brief", "call-1"), undefined);
+  assert.ok(a.call("ECFX-30-approach", "researcher", v2Models.worker, "approach brief", "call-1").block, "duplicate callback id");
+  assert.ok(a.call("ECFX-30-approach", "researcher", v2Models.worker, "approach brief", "call-2").block, "duplicate concurrent work");
+  const sections: any = {};
+  a.handlers.before_agent_start({ systemPromptOptions: { sections } }, f.ctx);
+  assert.match(sections.daily_queue, /Reconcile ecfx-30: launch uncertain; do not retry/);
+  assert.equal(a.call("ECFX-31", "worker", v2Models.worker, "simple brief", "call-3"), undefined, "uncertain hold blocks that key, not other slots");
+  a.result("call-1", "jobA");
+  a.result("call-1", "jobA");
+  assert.equal(f.outcomes.filter(o => o.kind === "dispatch").length, 1);
+  f.writeState(state(row("ecfx-30", "approach").replace("agent=-", "agent=jobA"), row("ecfx-31", "simple")));
+  const wake = { message: { role: "custom", customType: "pi-sub", content:
+    "[pi-sub] #1 researcher (opencode-go/muse-ember-1.1) done in 1m0s · ECFX-30-approach\nresult: /tmp/jobA/result.md   activity: /tmp/jobA/events.jsonl" } };
+  assert.equal(a.handlers.message_end(wake), undefined, "current completion stays");
+  f.writeDiary(plan("- [ ] ECFX-30 changed fix", "- [ ] ECFX-31 simple fix"));
+  assert.doesNotMatch(a.handlers.message_end(wake).message.content, /result\.md/);
+  assert.ok(a.boot("subagent_result", { id: "jobA" }).block);
+  assert.ok(f.outcomes.filter(o => o.kind === "stale").length >= 2);
+  assert.ok(f.outcomes.every(o => o.segment && Object.keys(o).length === 2));
+  a.ctx.model = { provider: "qwen-token-plan-individual", id: "qwen4-max" };
+  assert.ok(a.call("ECFX-31", "worker", v2Models.worker, "simple brief", "call-4").block, "parent model is checked");
+  a.close();
+});
+
+test("v2 replay: approved approach brief and review gate guards", async t => {
+  const reviewRow = row("dashboard-7", "review").replace("class=auto", "class=review")
+    .replace("mr=-", "mr=ecfx/ecfx-dashboard!7") + ` | sha=${"a".repeat(40)}`;
+  const diary = plan("- [ ] ECFX-40 gated fix", "- [ ] review [dashboard!7](https://gitlab.com/ecfx/ecfx-dashboard/-/merge_requests/7)");
+  const stateText = state(row("ecfx-40", "approved"), reviewRow);
+  const f = await replayFixture(t, { diary, state: stateText });
+  mkdirSync(join(f.root, "scratch"), { recursive: true });
+  writeFileSync(join(f.root, "scratch", "approach-ecfx-40.md"), "Use the saved approach.\n");
+  const a = await f.open();
+  await a.input("/run-day --v2");
+  await a.input("go ahead");
+  await a.watch();
+  assert.ok(a.call("ECFX-40", "worker", v2Models.bounded, "brief without approach").block);
+  assert.ok(a.call("ECFX-40", "researcher", v2Models.bounded, "Use the saved approach.").block);
+  assert.equal(a.call("ECFX-40", "worker", v2Models.bounded, "brief\nUse the saved approach."), undefined);
+  a.result("ECFX-40", "apprJob");
+  assert.ok(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief").block, "review gate is required");
+  a.bash("review-gate ecfx/ecfx-dashboard 7", true);
+  assert.ok(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief", "rev-fail").block, "failed gate does not count");
+  a.bash("~/.local/bin/review-gate ecfx/ecfx-dashboard 7");
+  assert.equal(a.call("DASHBOARD-7", "worker", v2Models.bounded, "review brief", "rev-1"), undefined);
+  a.result("rev-1", "revJob");
+  assert.equal(f.outcomes.filter(o => o.kind === "dispatch").length, 2);
+});
+
+test("v1 replay keeps v1 dispatch, message and outcome behavior", async t => {
+  const diary = plan("- [ ] ECFX-50 fix");
+  const stateText = state(row("ecfx-50", "simple"));
+  const f = await replayFixture(t, { diary, state: stateText });
+  const a = await f.open();
+  await a.input("/run-day");
+  assert.equal(f.ctx.model.id, "qwen4-max");
+  assert.match(await a.watch(), /Watching/);
+  assert.equal(a.call("anything", "worker", "custom/model", "brief", "v1-call"), undefined);
+  assert.deepEqual(f.outcomes, []);
+  const wake = { message: { role: "custom", customType: "pi-sub", content:
+    "[pi-sub] #1 worker (custom) done in 1m0s · anything\nresult: /tmp/nope/result.md   activity: /tmp/nope/events.jsonl" } };
+  assert.equal(a.handlers.message_end(wake), undefined);
+  assert.deepEqual(f.outcomes, []);
+});
+
+test("v2 wake decisions: persistent duplicates, wait actionables, obligations, errors and idle suppression", async t => {
+  const root = mkdtempSync(join(tmpdir(), "daily-queue-wake2-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "diary"), { recursive: true });
+  const paths = { today, diary: join(root, "diary", `${today}.md`), runState: join(root, `${today}.md`),
+    seen: join(root, "seen"), playbook: "", slack: "", recheckMarker: join(root, "check"),
+    obligations: join(root, "obligations.jsonl"), obligationsMarker: join(root, `${today}.obligations`) };
+  writeFileSync(paths.diary, plan("- [ ] ECFX-11 fix"));
+  writeFileSync(paths.runState, state(row("ecfx-11") + " | waiting=approval"));
+  let v2 = true, stdout = "";
+  const wakes: string[] = [], notes: string[] = [], notices: string[] = [], suppressed: number[] = [];
+  const watcher = new DayWatcher({ paths: () => paths, v2: () => v2, idle: () => true,
+    suppressed: () => suppressed.push(1), holdsLock: () => true, listInbox: () => [],
+    wake: (s: string) => wakes.push(s), note: (s: string) => notes.push(s), notify: (m: string) => notices.push(m),
+    friction() {}, lidAndGraphics: async () => ({ lid: "", systemstate: "" }),
+    changes: async () => ({ code: 0, stdout, stderr: "" }) });
+  const event = { kind: "comment", ticket: "ECFX-11", url: "u", at: "t1", summary: "first" };
+  stdout = JSON.stringify(event);
+  await watcher.checkEvents();
+  await watcher.checkEvents();
+  assert.equal(wakes.length, 1);
+  assert.equal(suppressed.length, 1);
+  stdout = "";
+  await watcher.checkEvents();
+  stdout = JSON.stringify(event);
+  await watcher.checkEvents();
+  assert.equal(wakes.length, 1, "duplicate remains known after an empty tick");
+  assert.equal(suppressed.length, 2);
+
+  stdout = JSON.stringify({ ...event, kind: "approved", at: "t2", summary: "approved" });
+  await watcher.checkEvents();
+  assert.equal(wakes.length, 2);
+  assert.match(wakes.at(-1)!, /waiting on approval/);
+  writeFileSync(paths.runState, state(row("ecfx-11") + " | waiting=approval | check=2099-01-01"));
+  stdout = JSON.stringify({ ...event, kind: "approved", at: "t3", summary: "approved later" });
+  await watcher.checkEvents();
+  assert.equal(wakes.length, 2);
+  assert.equal(notes.length, 1);
+
+  writeFileSync(paths.runState, state(row("ecfx-11")));
+  writeFileSync(paths.obligations, JSON.stringify({ type: "add", id: "O-1", key: "ECFX-11", action: "follow up",
+    owner: "user", trigger: "event:comment:ECFX-11", created: today }) + "\n");
+  stdout = JSON.stringify({ ...event, at: "t4", summary: "obligation" });
+  await watcher.checkEvents();
+  await watcher.checkEvents();
+  assert.equal(wakes.length, 4, "matched obligations are never duplicate-suppressed");
+  stdout = `broken\n${JSON.stringify({ ...event, at: "t5", summary: "valid" })}`;
+  await watcher.checkEvents();
+  assert.equal(wakes.length, 5);
+  assert.ok(notices.some(n => /unreadable event/.test(n)));
+
+  v2 = false;
+  writeFileSync(paths.obligations, "");
+  stdout = JSON.stringify({ ...event, at: "t6", summary: "v1" });
+  await watcher.checkEvents();
+  await watcher.checkEvents();
+  assert.equal(wakes.length, 7, "v1 keeps duplicate wakes unchanged");
+  assert.equal(suppressed.length, 2);
+
+  v2 = true;
+  writeFileSync(paths.runState, state(row("ecfx-11") + " | waiting=approval"));
+  let inbox = ["20260101T090000-ECFX-11-aaaa.md"];
+  const deps = (listInbox: () => string[]) => ({ paths: () => paths, v2: () => true, idle: () => true,
+    suppressed: () => suppressed.push(1), holdsLock: () => true, listInbox,
+    wake: (s: string) => wakes.push(s), note: (s: string) => notes.push(s), notify() {}, friction() {},
+    lidAndGraphics: async () => ({ lid: "", systemstate: "" }), changes: async () => ({ code: 0, stdout: "", stderr: "" }) });
+  const pendingBusy = new DayWatcher(deps(() => inbox));
+  assert.equal(pendingBusy.checkBusy(1, { turnRunning: false, userWrote: false }), null);
+  assert.match(pendingBusy.checkBusy(600001, { turnRunning: false, userWrote: false })!, /daily-idle/);
+  inbox = [];
+  const busy = new DayWatcher(deps(() => inbox));
+  assert.equal(busy.checkBusy(1, { turnRunning: false, userWrote: false }), null);
+  assert.equal(busy.checkBusy(600001, { turnRunning: false, userWrote: false }), null);
+  assert.equal(suppressed.length, 3);
+  writeFileSync(paths.obligations, "not json\n");
+  assert.match(busy.checkBusy(1200001, { turnRunning: false, userWrote: false })!, /daily-idle/);
+  const dueBusy = new DayWatcher(deps(() => []));
+  writeFileSync(paths.obligations, JSON.stringify({ type: "add", id: "O-2", key: "ECFX-11", action: "answer",
+    owner: "main", trigger: `date:${today}`, created: today }) + "\n");
+  assert.equal(dueBusy.checkBusy(1, { turnRunning: false, userWrote: false }), null);
+  assert.match(dueBusy.checkBusy(600001, { turnRunning: false, userWrote: false })!, /daily-idle/);
+
+  const seed = new DayWatcher(deps(() => []));
+  writeFileSync(paths.obligations, "");
+  seed.seedPlan();
+  writeFileSync(paths.diary, plan("- [ ] ECFX-11 edited"));
+  assert.match(seed.checkPlan(false)!, /changed/);
+});

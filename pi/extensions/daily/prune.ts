@@ -12,7 +12,7 @@ const ARCHIVE_DAYS = 30;
 /** Loose files at the top of the state dir that nothing reads back. */
 const LOOSE = /^(card-.*\.txt|.*\.reply-watched)$/;
 /** One per day, read only on that day. */
-const DATED = /^\d{4}-\d{2}-\d{2}\.(seen|playbook|pi-playbook|slack|agents|owner|obligations|runstate)$/;
+const DATED = /^\d{4}-\d{2}-\d{2}\.(seen|playbook|pi-playbook|pi-mode|pi-resume|slack|agents|owner|obligations|runstate)$/;
 
 const DAY_MS = 86_400_000;
 

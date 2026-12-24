@@ -9,6 +9,12 @@ export const defaults: DailyModels = {
   workerThinking: "high", complexThinking: "max", boundedThinking: "high", routineThinking: "low", importantThinking: "high",
 };
 
+export const v2Models: DailyModels = {
+  orchestrator: "opencode-go/deepseek-v4.1-flash", worker: "opencode-go/muse-ember-1.1", bounded: "opencode-go/deepseek-v4.1-flash",
+  workerThinking: "high", complexThinking: "high", boundedThinking: "high", routineThinking: "low", importantThinking: "high",
+};
+export const v2Planner = "qwen-token-plan-individual/qwen4-max";
+
 export function loadDailyModels(path: string): DailyModels {
   let value: unknown;
   try { value = JSON.parse(readFileSync(path, "utf8")); }

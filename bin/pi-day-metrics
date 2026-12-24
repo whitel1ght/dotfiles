@@ -11,7 +11,9 @@ and numbers.
 """
 import argparse
 import datetime as dt
+import hashlib
 import json
+from collections import Counter, defaultdict
 import math
 import os
 import re
@@ -160,11 +162,349 @@ def fmt(value, digits=1):
     return f'{value:.{digits}f}'
 
 
+TOKEN_FIELDS = ('input', 'cacheRead', 'cacheWrite', 'output', 'reasoning')
+MODELS = {'opencode-go/deepseek-v4.1-flash', 'opencode-go/muse-ember-1.1', 'qwen-token-plan-individual/qwen4-max',
+          'openai-codex/gpt-6.1-terra', 'openai-codex/gpt-6-luna', 'openai-codex/gpt-6.3-astra'}
+OUTCOMES = 'wake suppressed dispatch stale verified rework correction handoff consult adopted rejected'.split()
+
+
+def digest(value):
+    return hashlib.sha256(value.encode('utf-8', 'replace')).hexdigest()[:16]
+
+
+def obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def objects(values):
+    return [v for v in values if isinstance(v, dict)] if isinstance(values, list) else []
+
+
+def model_label(message):
+    if not message.get('provider') or not message.get('model'):
+        return 'unknown'
+    name = f"{message['provider']}/{message.get('responseModel') or message['model']}"
+    return name if name in MODELS else 'other-' + digest(name)
+
+
+def ledger_records(path, gaps):
+    try:
+        with path.open(encoding='utf-8', errors='replace') as source:
+            for line in source:
+                if not line.strip():
+                    continue
+                try:
+                    value = json.loads(line)
+                except (ValueError, RecursionError):
+                    gaps['malformed_records'] += 1
+                    continue
+                if isinstance(value, dict):
+                    yield value
+                else:
+                    gaps['malformed_records'] += 1
+    except OSError:
+        return
+
+
+def usage_summary(messages):
+    totals, missing = Counter(), Counter()
+    equivalent = priced = 0
+    rates = defaultdict(set)
+    stamps = []
+    for m in messages:
+        usage = obj(m.get('usage'))
+        cost = obj(usage.get('cost'))
+        stamp = moment(m.get('timestamp'))
+        if m.get('assistant') and stamp:
+            stamps.append(stamp)
+        # Pi initializes counters and costs to zero even when a provider
+        # returned no usage. A positive component is required for evidence.
+        observed = any(number(usage.get(k)) and usage[k] > 0 for k in TOKEN_FIELDS[:-1])
+        valid = observed
+        for k in TOKEN_FIELDS:
+            n = usage.get(k)
+            if not observed or not number(n):
+                missing[k] += 1
+                if k != 'reasoning':
+                    valid = False
+                continue
+            totals[k] += n
+            if k != 'reasoning' and n:
+                if number(cost.get(k)) and cost[k] and stamp:
+                    rates[k].add(round(cost[k] * 1e6 / n, 8))
+                else:
+                    valid = False
+        if valid:
+            priced += 1
+            equivalent += sum(cost[k] for k in TOKEN_FIELDS[:-1] if usage[k])
+    peak = left = 0
+    stamps.sort()
+    for right, stamp in enumerate(stamps):
+        while stamp - stamps[left] >= dt.timedelta(hours=5):
+            left += 1
+        peak = max(peak, right - left + 1)
+    return {'records': len(messages), 'calls': sum(bool(m.get('assistant')) for m in messages),
+            'tokens_observed': {k: totals.get(k) for k in TOKEN_FIELDS}, 'missing': dict(missing),
+            'errors': sum(bool(m.get('error')) for m in messages), 'quota_errors': sum(bool(m.get('quota')) for m in messages),
+            'peak_calls_5h': peak or None, 'timed_calls': len(stamps), 'priced_records': priced,
+            'unpriced_records': len(messages) - priced,
+            'list_usd_observed': round(equivalent, 9) if messages and priced == len(messages) else None,
+            'implied_usd_per_million': {k: sorted(v) for k, v in rates.items()}}
+
+
+def allowances(rows):
+    windows, prior, failed = [], {}, Counter()
+    for row in rows:
+        if row.get('phase') not in ('start', 'resume', 'end', 'pre-reset', 'post-reset'):
+            continue
+        for provider in ('opencode', 'qwen', 'openai'):
+            sample = next((s for s in objects(row.get('samples')) if s.get('provider') == provider), {})
+            at = sample.get('at')
+            stamp = moment(at)
+            bars = [w for w in objects(sample.get('windows')) if w.get('label') in ('5-hour', 'Daily', 'Weekly', 'Monthly')
+                    and number(w.get('used')) and stamp]
+            if not bars:
+                failed[provider] += 1
+                continue
+            at_ms = int(stamp.timestamp() * 1000)
+            for bar in bars:
+                label, used = bar['label'], bar['used']
+                reset = bar.get('reset')
+                reset_ms = reset if number(reset) else None
+                key = row['segment'], provider, label
+                old = prior.get(key)
+                unique = sum(b['label'] == label for b in bars) == 1
+                same = bool(old and reset_ms is not None and reset_ms == old['reset_ms']
+                            and old['at_ms'] < at_ms < reset_ms and used >= old['used_pct'] and unique)
+                delta = round(used - old['used_pct'], 6) if same else None
+                point = {'provider': provider, 'window': label, 'phase': row['phase'], 'at_ms': at_ms,
+                         'reset_ms': reset_ms, 'used_pct': used, 'remaining_pct': round(100-used, 6),
+                         'change_pp': delta, 'gap': bool(old and not same),
+                         'reset_changed': bool(old and old['reset_ms'] != reset_ms)}
+                prior[key] = point if unique else None
+                windows.append(point)
+    monthly = {}
+    for provider in ('opencode', 'qwen', 'openai'):
+        points = [w for w in windows if w['provider'] == provider and w['window'] == 'Monthly']
+        if (len(points) >= 2 and points[0]['phase'] == 'start' and points[-1]['phase'] == 'end'
+                and all(p['change_pp'] is not None for p in points[1:])):
+            projected = round(sum(p['change_pp'] for p in points[1:]) * 20, 6)
+            monthly[provider] = {'used_pct': projected, 'headroom_pp': round(100-projected, 6)}
+    return {'scope': 'account, including concurrent sessions; not attributable to tickets', 'claude': None,
+            'samples': windows, 'failed_or_empty': dict(failed), '20_identical_days_monthly': monthly or None,
+            'assumption': '5% monthly per workday before side traffic; check shorter windows separately'}
+
+
+def parent_records(sessions, day, gaps):
+    segments, messages, jobs, seen = {}, [], set(), set()
+    mixed = False
+    for path in sorted(sessions.rglob('*.jsonl')):
+        stream = records(path)
+        header = next(stream, {})
+        owner = header.get('id')
+        if header.get('type') != 'session' or not isinstance(owner, str):
+            continue
+        active = None
+        for row in stream:
+            kind = row.get('type')
+            if kind == 'custom' and row.get('customType') == 'daily-segment':
+                data = obj(row.get('data'))
+                active = None
+                if data.get('session') != owner or data.get('date') != day or data.get('version') != 1:
+                    continue  # copied marker in a fork is not a new owner
+                if data.get('mode') == 'v1':
+                    mixed = True
+                    continue
+                seg = data.get('segment')
+                if data.get('mode') != 'v2' or not isinstance(seg, str) or not moment(data.get('at')):
+                    gaps['bad_segment'] += 1
+                    continue
+                s = segments.setdefault(seg, {'owner': digest(owner), 'profile': data.get('profile'), 'start': None, 'end': None, 'resumes': 0})
+                if data.get('action') == 'end':
+                    s['end'] = moment(data['at'])
+                    mixed |= data.get('reason') == 'rollback'
+                elif data.get('action') in ('start', 'resume'):
+                    active = seg
+                    if data['action'] == 'start':
+                        s['start'] = moment(data['at'])
+                    else:
+                        s['resumes'] += 1
+                continue
+            if not active:
+                continue
+            m = obj(row.get('message')) if kind == 'message' else row
+            if m.get('role') == 'toolResult' and m.get('toolName') == 'subagent' and not m.get('isError'):
+                job = obj(m.get('details')).get('id')
+                if isinstance(job, str):
+                    jobs.add(digest(job))
+                else:
+                    gaps['unlinked_launch'] += 1
+            assistant = m.get('role') == 'assistant'
+            if not assistant and kind not in ('usage', 'compaction', 'branch_summary') and not m.get('usage'):
+                continue
+            if kind == 'usage' and row.get('kind') == 'subagent':
+                gaps['excluded_possible_child_mirror'] += 1
+                continue
+            key = row.get('id'), row.get('timestamp') or m.get('timestamp')
+            if isinstance(key[0], str) and moment(key[1]):
+                if key in seen:
+                    gaps['duplicates_removed'] += 1
+                    continue
+                seen.add(key)
+            else:
+                gaps['weak_identity'] += 1
+            messages.append({'segment': active, 'model': model_label(m), 'timestamp': m.get('timestamp', row.get('timestamp')),
+                             'usage': m.get('usage'), 'assistant': assistant, 'error': m.get('stopReason') in ('error', 'aborted'),
+                             'quota': m.get('stopReason') == 'error' and bool(re.search(r'usage limit|rate.?limit|quota|too many requests|\b429\b', str(m.get('errorMessage')), re.I))})
+    return segments, messages, jobs, mixed
+
+
+def children(rows, expected, gaps):
+    attempts, jobs, messages = defaultdict(dict), set(), []
+    for r in rows:
+        job, n = r.get('job'), r.get('attempt')
+        if not isinstance(job, str) or n not in (1, 2):
+            continue
+        jobs.add(job)
+        events = attempts[job, n]
+        key = r.get('seq', r.get('state'))
+        if not isinstance(key, (int, str)):
+            gaps['malformed_child'] += 1
+        elif key in events:
+            gaps['duplicates_removed'] += 1
+        else:
+            events[key] = r
+    gaps['missing_jobs'] = len(expected-jobs)
+    gaps['wrapper_only_jobs'] = len(jobs-expected)
+    report = []
+    for (job, n), events in attempts.items():
+        state = next((s for s in ('done', 'failed', 'stopped', 'fallback') if s in events), 'incomplete')
+        seq = [k for k in events if type(k) is int]
+        if ('start' not in events or events.get(state, {}).get('count') != len(seq)
+                or sorted(seq) != list(range(1, len(seq)+1))):
+            gaps['incomplete_attempts'] += 1
+        if state == 'fallback' and (job, 2) not in attempts or n == 2 and (job, 1) not in attempts:
+            gaps['missing_attempts'] += 1
+        role = next(iter(events.values())).get('role')
+        batch = [e for e in events.values() if 'assistant' in e]
+        for e in batch:
+            name = e.get('model')
+            if not isinstance(name, str) or name not in MODELS and not re.fullmatch('other-[a-f0-9]{16}', name):
+                e['model'] = 'unknown'
+        if not any(e['assistant'] for e in batch):
+            gaps['unobserved_attempts'] += 1
+        messages.extend(batch)
+        report.append({'job': sorted(jobs).index(job)+1, 'attempt': n, 'state': state,
+                       'role': role if role in ('worker', 'planner', 'reviewer', 'researcher', 'oracle') else 'other',
+                       'models': sorted({e['model'] for e in batch}), 'retries': sum(e.get('retry') is True for e in events.values()),
+                       **usage_summary(batch)})
+    return report, messages
+
+
+def timing(rows, segments, gaps):
+    waits, wakes, latency, tools = defaultdict(list), defaultdict(list), [], []
+    started = {}
+    for r in rows:
+        seg, at = r['segment'], r['at']
+        if r.get('wait') == 'start':
+            started[seg] = at
+        if r.get('wait') == 'end' and seg in started:
+            waits[seg].append((started.pop(seg), at))
+        if r.get('tool'):
+            if number(r.get('ms')):
+                tools.append(r['ms'])
+                if r.get('human'):
+                    waits[seg].append((at-r['ms'], at))
+            else:
+                gaps['untimed_tools'] += 1
+        if r.get('outcome') == 'wake':
+            wakes[seg].append(at)
+        if r.get('response'):
+            for wake in wakes.pop(seg, []):
+                if seg in started:
+                    gaps['unresolved_wait'] += 1
+                    continue
+                covered, cursor = 0, wake
+                for start, end in sorted(waits[seg]):
+                    span_start, span_end = max(start, cursor), min(end, at)
+                    if span_end > span_start:
+                        covered += span_end - span_start
+                        cursor = span_end
+                latency.append(max(0, at - wake - covered))
+    gaps['unanswered_wakes'] = sum(map(len, wakes.values()))
+    spans = [(s['end']-s['start']).total_seconds() for s in segments.values() if s['end'] and s['start'] and s['end'] >= s['start']]
+    return {'closed_segment_wall_s': sum(spans) if spans else None, 'tool_ms_sum_including_parallel': sum(tools) if tools else None,
+            'wake_to_first_response_ms_excluding_observed_human_wait': latency or None}
+
+
+def report_v2(day, sessions):
+    gaps = Counter()
+    segments, parent, expected, mixed = parent_records(sessions, day, gaps)
+    root = Path(os.environ.get('RUN_DAY_STATE_DIR', Path.home() / '.local/state/run-day'))
+    rows, seen = [], set()
+    for r in ledger_records(root / 'pi-metrics' / (day + '.jsonl'), gaps):
+        seg = r.get('segment')
+        if not isinstance(seg, str) or not number(r.get('at')):
+            gaps['invalid_records'] += 1
+            continue
+        if isinstance(r.get('id'), str):
+            if r['id'] in seen:
+                gaps['duplicates_removed'] += 1
+                continue
+            seen.add(r['id'])
+        if seg not in segments:
+            gaps['no_session_link'] += 1
+        mixed |= r.get('rollback') is True
+        rows.append(r)
+    rows.sort(key=lambda r: r['at'])
+    if not rows and not segments:
+        print(json.dumps({'date': day, 'coverage': 'unknown: no v2 records'}))
+        return 1
+    gaps['open_segments'] = sum(not s['end'] for s in segments.values())
+    gaps['missing_starts'] = sum(not s['start'] for s in segments.values())
+    for seg, s in segments.items():
+        phases = Counter(r['phase'] for r in rows if r['segment'] == seg and isinstance(r.get('phase'), str))
+        gaps['missing_snapshots'] += int(not phases['start']) + int(not phases['end']) + max(0, s['resumes']-phases['resume'])
+    outcomes = Counter(r['outcome'] for r in rows if r.get('outcome') in OUTCOMES)
+    attempts, child = children(rows, expected, gaps)
+    groups = defaultdict(list)
+    for m in parent + child:
+        groups[m['model']].append(m)
+    total, own = usage_summary(parent + child), usage_summary(parent)
+    gaps['missing_parent_responses'] = abs(sum(bool(r.get('response')) for r in rows)-own['calls'])
+    dispatch = {seg: min((r['at'] for r in rows if r['segment'] == seg and r.get('outcome') == 'dispatch'), default=None) for seg in segments}
+    pre = [m for m in parent if dispatch[m['segment']] and moment(m['timestamp']) and moment(m['timestamp']) < moment(dispatch[m['segment']])]
+    result = {'date': day, 'mixed_v1': mixed, 'segments': len(segments), 'owners': len({s['owner'] for s in segments.values()}),
+              'profiles': sorted({s['profile'] for s in segments.values() if isinstance(s.get('profile'), str)}),
+              'resumes': sum(s['resumes'] for s in segments.values()), 'coverage': gaps,
+              'scope': 'v2 only; null = unknown; observed counts are lower bounds; reasoning included in output. Planning before segment, handoff-only cost and unlinked sessions excluded or unknown.',
+              'parent': own, 'parent_before_first_dispatch': usage_summary(pre) if any(dispatch.values()) else None,
+              'attempts': attempts, 'all_observed': total, 'by_model': {k: usage_summary(v) for k, v in groups.items()},
+              'allowance': allowances(rows), 'actual_bill_usd': None,
+              'pricing': {'as_of': day, 'source': 'Pi recorded component costs, implied list rates; time multiplier unknown, no adjustment; no subscription fees',
+                          'time_multiplier': None,
+                          '20_days_observed_list_usd': round(total['list_usd_observed']*20, 8)
+                                                    if total['priced_records'] == total['records'] and total['records'] else None},
+              'outcomes_observed': {k: outcomes.get(k) for k in OUTCOMES},
+              'outcomes_scope': 'observed ledger events only; null = none recorded',
+              'completed_jobs': sum(a['state']=='done' for a in attempts),
+              'parent_calls_per_wake': own['calls']/outcomes['wake'] if outcomes['wake'] else None,
+              'parent_http_errors_observed': sum(r.get('httpError') is True for r in rows),
+              'parent_http_429_observed': sum(r.get('limited') is True for r in rows), 'timing': timing(rows, segments, gaps),
+              'comparison': '707 prior seven-day median parent calls only; no matched-work baseline or savings claim',
+              'human_review': 'Pending: compare verified Pi-owned items; missed escalations or unnecessary consultations?'}
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description='Offline turn/batching/latency metrics for the main Pi /run-day session.')
     parser.add_argument('day', nargs='?', help='local date YYYY-MM-DD (default: today)')
     parser.add_argument('session', nargs='?', help='session id prefix to measure instead of auto-picking the /run-day session')
+    parser.add_argument('--v2', action='store_true', help='offline v2 segment and child accounting (JSON)')
     args = parser.parse_args()
+    if args.v2 and (not args.day or args.session):
+        parser.error('expected --v2 YYYY-MM-DD')
     try:
         day = dt.date.fromisoformat(args.day) if args.day else dt.date.today()
         if args.day and day.isoformat() != args.day:
@@ -173,6 +513,8 @@ def main():
         parser.error('day must be YYYY-MM-DD')
 
     sessions_dir = Path.home() / '.pi/agent/sessions'
+    if args.v2:
+        return report_v2(day.isoformat(), sessions_dir)
     selected = None
     if args.session:
         for path in sorted(sessions_dir.rglob('*.jsonl')):

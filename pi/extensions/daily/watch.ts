@@ -5,7 +5,7 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 import { agentMrKeys, agentPath } from "./mod/agentfile.ts";
-import { mrKeyFromRef, mrKeysOf, parseItems, ticketKey } from "./mod/diary.ts";
+import { extractBlock, mrKeyFromRef, mrKeysOf, parseItems, ticketKey } from "./mod/diary.ts";
 import { classify, formatNote, formatPrompt, parseEvents } from "./mod/events.ts";
 import { inboxPacket, messageFiles, nextInbox } from "./mod/inbox.ts";
 import { parseRunState } from "./mod/runstate.ts";
@@ -50,6 +50,9 @@ export type WatchDeps = {
     obligationsMarker?: string;
     recheckMarker: string;
   };
+  v2?: () => boolean;
+  idle?: () => boolean;
+  suppressed?: () => void;
   /** changes-since --cursor run-day */
   changes: () => Promise<Exec>;
   listInbox: () => string[];
@@ -70,6 +73,11 @@ export type WatchDeps = {
 const firstLine = (s: string) => s.split("\n")[0].trim();
 const readOr = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
 const dirOf = (path: string) => path.slice(0, path.lastIndexOf("/"));
+const eventIdentity = (ev: unknown) => {
+  const value = ev as Record<string, unknown>;
+  return JSON.stringify(Object.keys(value).sort().map((key) => [key, value[key]]));
+};
+const planKey = (diary: string, state: string) => JSON.stringify([extractBlock(diary), state.match(/^priority:.*$/m)?.[0]]);
 
 export class DayWatcher {
   private checking = false;
@@ -81,6 +89,9 @@ export class DayWatcher {
   private nextProbeAt = 0;
   private eventsUntil = 0;
   private blindProbes = 0;
+  private lastPlan?: string;
+  private lastIdle?: string;
+  private previousEvents = new Set<string>();
   private busyNudged = false;
   private busyAgentAt = 0;
   private planSeen: string[] = [];
@@ -119,6 +130,11 @@ export class DayWatcher {
     return existsSync(this.deps.paths().runState);
   }
 
+  seedPlan(): void {
+    const p = this.deps.paths();
+    this.lastPlan = this.deps.v2?.() ? planKey(readOr(p.diary), readOr(p.runState)) : undefined;
+  }
+
   async checkEvents(): Promise<void> {
     if (this.checking || !this.active() || Date.now() < this.eventsUntil) return;
     this.checking = true;
@@ -153,17 +169,42 @@ export class DayWatcher {
       };
       const obligations = foldObligations(readOr(p.obligations ?? obligationsPath(dirOf(p.runState)))).obligations;
       const prompts: string[] = [];
-      for (const ev of parseEvents(ran.stdout).events) {
+      const v2 = this.deps.v2?.();
+      if (!v2) this.previousEvents.clear();
+      const batch = new Set<string>();
+      const parsed = parseEvents(ran.stdout);
+      if (v2 && parsed.bad) this.deps.notify(`run-day: ${parsed.bad} unreadable event(s)`, "warning");
+      for (const ev of parsed.events) {
         try {
           const matched = matchingObligations(obligations, ev);
-          const isPrompt = classify(ev, ctx) === "prompt" || matched.length > 0;
-          if (isPrompt) prompts.push([formatPrompt(ev) + eventWaitSuffix(runs, ev, p.today), ...matched.map(obligationEventPrompt)].join("\n"));
+          const wait = eventWaitSuffix(runs, ev, p.today);
+          const waitReason = /\bwaiting on (\S+)/.exec(wait)?.[1] ?? "";
+          const waitEvent = !!v2 && !!waitReason && !wait.includes("not due until") &&
+            ((ev.kind === "approved" && waitReason === "approval") || (ev.kind === "pipeline_fixed" && waitReason === "pipeline"));
+          const isPrompt = classify(ev, ctx) === "prompt" || matched.length > 0 || waitEvent;
+          if (v2 && isPrompt && ev.at && ev.url && !matched.length) {
+            const key = eventIdentity(ev);
+            const duplicate = batch.has(key) || this.previousEvents.has(key);
+            batch.add(key);
+            if (duplicate) { this.deps.suppressed?.(); continue; }
+          }
+          if (isPrompt) prompts.push([formatPrompt(ev) + wait, ...matched.map(obligationEventPrompt)].join("\n"));
           else this.deps.note(formatNote(ev));
         } catch {
           // one malformed event never costs the others
         }
       }
       if (prompts.length > 0) this.deps.wake(prompts.join("\n"));
+      if (v2) {
+        for (const key of batch) {
+          this.previousEvents.delete(key);
+          this.previousEvents.add(key);
+        }
+        while (this.previousEvents.size > 500) {
+          const oldest = this.previousEvents.values().next().value;
+          if (oldest !== undefined) this.previousEvents.delete(oldest);
+        }
+      }
     } catch (err) {
       if (!this.failed) {
         const why = err instanceof Error ? err.message : String(err);
@@ -229,9 +270,16 @@ export class DayWatcher {
     const diary = readOr(p.diary);
     if (diary.includes(REPORT_MARK)) return null;
     this.ensureSeen();
-    const { fresh, seen } = nextPlanLines(untracked(parseItems(diary), parseRunState(readOr(p.runState))), this.planSeen);
+    const state = readOr(p.runState);
+    const { fresh, seen } = nextPlanLines(untracked(parseItems(diary), parseRunState(state)), this.planSeen);
     this.planSeen = seen;
     this.saveSeen();
+    if (this.deps.v2?.()) {
+      const plan = planKey(diary, state);
+      const changed = this.lastPlan !== undefined && this.lastPlan !== plan;
+      this.lastPlan = plan;
+      if (changed && !fresh.length) return "[daily-plan] Plan or priority changed: reconcile before dispatch.";
+    } else this.lastPlan = undefined;
     return fresh.length > 0 ? piPlanPrompt(fresh.length) : null;
   }
 
@@ -332,7 +380,21 @@ export class DayWatcher {
       agentsRunning: a.turnRunning ? 1 : 0,
       nudged: this.busyNudged,
     };
+    let unchanged = false;
+    if (this.deps.v2?.() && state.isOwner && dayRunning && !a.turnRunning) {
+      const snapshot = JSON.stringify([extractBlock(readOr(p.diary)), readOr(p.runState)]);
+      unchanged = snapshot === this.lastIdle;
+      this.lastIdle = snapshot;
+    } else this.lastIdle = undefined;
     if (!shouldNudgeBusy(state)) return null;
+    if (unchanged && !a.userWrote && !messageFiles(this.deps.listInbox()).length && this.deps.idle?.()) {
+      const fold = foldObligations(readOr(p.obligations ?? obligationsPath(dirOf(p.runState))));
+      if (!fold.malformed && !dueOrOverdueObligations(fold.obligations, p.today).length) {
+        this.deps.suppressed?.();
+        this.busyAgentAt = now;
+        return null;
+      }
+    }
     this.busyNudged = true;
     this.busyAgentAt = now;
     return PI_BUSY_PROMPT;
@@ -380,7 +442,7 @@ export class DayWatcher {
 
 type Holder = { pid: number; session: string };
 
-function alive(pid: number): boolean {
+export function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
     return true;
@@ -389,24 +451,32 @@ function alive(pid: number): boolean {
   }
 }
 
+export function watchHolder(path: string): Holder | undefined {
+  try {
+    const held = JSON.parse(readFileSync(path, "utf8"));
+    if (!Number.isSafeInteger(held?.pid) || held.pid <= 0 || typeof held.session !== "string" || !held.session) throw new Error("Invalid watch.lock");
+    return held;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
 /** Take the watch lock; returns why not, or null when this session holds it now. */
 export function acquireLock(path: string, me: Holder): string | null {
   try {
-    const held = JSON.parse(readFileSync(path, "utf8")) as Holder;
-    if (held.pid !== me.pid && alive(held.pid)) {
-      return `pi session ${held.session} (pid ${held.pid}) is already watching this day`;
-    }
-  } catch {
-    // no lock, or an unreadable one: take it
-  }
-  writeFileSync(path, `${JSON.stringify({ ...me, started: new Date().toISOString() })}\n`);
-  return null;
+    const held = watchHolder(path);
+    if (held?.pid === me.pid && held.session === me.session) return null;
+    if (held && alive(held.pid)) return `pi session ${held.session} (pid ${held.pid}) is already watching this day`;
+    if (held) rmSync(path);
+    writeFileSync(path, `${JSON.stringify({ ...me, started: new Date().toISOString() })}\n`, { flag: "wx", mode: 0o600 });
+    return null;
+  } catch (error) { return String(error); }
 }
 
-export function releaseLock(path: string, pid: number): void {
+export function releaseLock(path: string, pid: number, session?: string): void {
   try {
-    const held = JSON.parse(readFileSync(path, "utf8")) as Holder;
-    if (held.pid === pid) rmSync(path, { force: true });
+    const held = watchHolder(path);
+    if (held?.pid === pid && (!session || held.session === session)) rmSync(path, { force: true });
   } catch {
     // nothing to release
   }

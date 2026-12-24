@@ -16,7 +16,8 @@ test("installed Pi expands typed and resumed daily prompts only after model conf
   process.env.RUN_DAY_STATE_DIR = join(root, "state");
   process.env.RUN_DAY_DATE = "2026-01-01";
   process.env.WIKI_DIR = join(root, "wiki");
-  process.env.PI_SUBAGENT = "1";
+  delete process.env.PI_SUBAGENT;
+  Object.assign(process.env, { HOME: root, PATH: root, DECISIONS_DIR: root, PI_SUB_STATE_DIR: root });
   mkdirSync(join(root, "pi"), { recursive: true });
   mkdirSync(join(root, "state"), { recursive: true });
   writeFileSync(join(root, "state", "2026-01-01.md"), "# day\n");
@@ -37,7 +38,10 @@ test("installed Pi expands typed and resumed daily prompts only after model conf
     ({ session } = await sdk.createAgentSession({ cwd: root, agentDir: root, modelRuntime: runtime, model, scopedModels: [{ model: worker }], resourceLoader: loader, settingsManager: settings, sessionManager: sdk.SessionManager.inMemory(root), noTools: "all" }));
     session.agent.streamFunction = () => { throw new Error("offline test"); };
     await session.bindExtensions({ commandContextActions: { reload: async () => session.reload() } });
-    await session.prompt("/run-day typed").catch(() => {});
+    await session.prompt("/run-day --v2 --dry");
+    assert.equal(captured.length, 0);
+    assert.equal(existsSync(join(root, "state", "2026-01-01.owner")), false);
+    await session.prompt("/run-day --v1 typed").catch(() => {});
     assert.equal(captured[0].prompt, "expanded typed");
     assert.match(captured[0].section, /openai\/gpt-4o/);
     assert.equal(captured[0].model, "gpt-4o");
@@ -61,7 +65,7 @@ test("installed Pi expands typed and resumed daily prompts only after model conf
     assert.equal(captured.length, before, "failed reload must block the next run");
   } finally {
     session?.dispose();
-    for (const key of ["DOTFILES_DIR", "RUN_DAY_STATE_DIR", "RUN_DAY_DATE", "WIKI_DIR", "PI_SUBAGENT"]) {
+    for (const key of ["DOTFILES_DIR", "RUN_DAY_STATE_DIR", "RUN_DAY_DATE", "WIKI_DIR", "PI_SUBAGENT", "HOME", "PATH", "DECISIONS_DIR", "PI_SUB_STATE_DIR"]) {
       if (old[key] === undefined) delete process.env[key]; else process.env[key] = old[key];
     }
     rmSync(root, { recursive: true, force: true });

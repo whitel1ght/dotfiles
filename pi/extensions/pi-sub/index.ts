@@ -29,6 +29,7 @@ import {
 } from "./helpers.ts";
 import { keyName, type Action } from "./keys.ts";
 import { launch } from "./launch.ts";
+import type { RunSegmentEvent } from "../daily/mode.ts";
 import { startSampler } from "./perf.ts";
 import { loadRole } from "./roles.ts";
 import { deliverPending, flagText, isPidAlive, stop, Watcher } from "./runtime.ts";
@@ -117,6 +118,11 @@ export default function piSub(pi: ExtensionAPI) {
   // We are a subagent child (launch sets PI_SUBAGENT): no tools, no watcher.
   if (process.env.PI_SUBAGENT === "1") return;
 
+  let daily: RunSegmentEvent | undefined;
+  const unsubscribe = pi.events?.on?.("daily:segment", data => {
+    const event = data as RunSegmentEvent;
+    daily = event?.mode === "v2" && event.action !== "end" ? event : undefined;
+  });
   let stopWatching: (() => void) | undefined;
   let session = "";
   let refreshFooter: (agents?: Meta[]) => void = () => {};
@@ -179,6 +185,7 @@ export default function piSub(pi: ExtensionAPI) {
 
   // Stop watching only: the children outlive the session by design.
   pi.on("session_shutdown", () => {
+    unsubscribe?.();
     stopWatching?.();
     stopWatching = undefined;
     refreshFooter = () => {};
@@ -310,6 +317,7 @@ export default function piSub(pi: ExtensionAPI) {
         skills: (p.skills ?? []).map((sk) => resolveSkill(sk, ctx.cwd)),
         extras: p.with ?? [],
         ownerSession: session,
+        daily: daily?.session === session ? daily : undefined,
         ownerPid: process.pid,
         idleMinutes: p.idle_minutes ?? DEFAULT_IDLE_MINUTES,
         maxMinutes: p.max_minutes ?? DEFAULT_MAX_MINUTES,

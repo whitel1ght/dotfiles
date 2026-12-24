@@ -529,8 +529,16 @@ function fakePi() {
   let thinking = "high";
   let sessionName: string | undefined;
   const pi = {
+    setModel: async () => true, appendEntry() {}, events: { emit() {} },
     on: (e: string, cb: (event: unknown, ctx: unknown) => unknown) => {
       const previous = handlers[e];
+      if (previous && e === "input") {
+        handlers[e] = async (event, ctx = ctxFor("sess-1")) => {
+          const result = await previous(event, ctx) as { action?: string } | undefined;
+          return result?.action === "handled" ? result : cb(event, ctx);
+        };
+        return;
+      }
       handlers[e] = previous ? (event, ctx) => { previous(event, ctx); return cb(event, ctx); } : cb;
     },
     registerTool: (tool: { name: string }) => void (tools[tool.name] = tool as never),
@@ -570,7 +578,9 @@ function fakePi() {
   };
 }
 
-const ctxFor = (session: string) => ({ sessionManager: { getSessionId: () => session }, ui: { notify: () => {} } });
+const ctxFor = (session: string) => ({ sessionManager: { getSessionId: () => session }, ui: { notify: () => {} },
+  isIdle: () => true, hasPendingMessages: () => false,
+  modelRegistry: { getAvailable: () => [{ provider: "qwen-token-plan-individual", id: "qwen4-max" }] } });
 
 /** A dotfiles checkout with the files the pi playbook print reads. */
 function fakeDotfiles(root: string, playbook = "# /run-day\n") {
@@ -662,7 +672,7 @@ test("thinking: daily default low, high triggers drop back after their turn", as
   handlers.turn_end({});
   assert.equal(thinking(), "high", "turn_end leaves a level the extension did not raise alone");
   setLevel("low");
-  handlers.input({ source: "user", text: "/run-day" });
+  await handlers.input({ source: "interactive", text: "/run-day" });
   assert.equal(thinking(), "high", "a typed /run-day raises its first turn");
   handlers.turn_end({});
   assert.equal(thinking(), "low", "the turn returns to low");
@@ -673,14 +683,14 @@ test("thinking: daily default low, high triggers drop back after their turn", as
   assert.deepEqual(thinkingChanges, ["low"]);
   setLevel("low");
   thinkingChanges.length = 0;
-  handlers.input({ source: "user", text: "hello" });
+  await handlers.input({ source: "interactive", text: "hello" });
   assert.equal(thinking(), "high", "user input while watching raises the next turn");
   handlers.turn_end({});
   assert.equal(thinking(), "low", "after the turn the watched day returns to low");
   assert.deepEqual(thinkingChanges, ["high", "low"]);
   await run("stop");
   setLevel("low");
-  handlers.input({ source: "user", text: "/run-day" });
+  await handlers.input({ source: "interactive", text: "/run-day" });
   thinkingChanges.length = 0;
   await run("start");
   assert.equal(thinking(), "high", "starting the watcher does not cut a high turn short");
@@ -695,14 +705,14 @@ test("thinking: daily default low, high triggers drop back after their turn", as
 test("/start-day auto-names the pi day session when unnamed or already day-*", () => {
   const { root } = sandbox();
   const { handlers, sessionName, namingChanges, setName } = fakePi();
-  handlers.input({ source: "user", text: "/start-day --since 2026-01-01" });
+  handlers.input({ source: "interactive", text: "/start-day --since 2026-01-01" });
   assert.equal(sessionName(), "day-2026-01-01");
   assert.deepEqual(namingChanges, ["day-2026-01-01"]);
   setName("day-22-12-2026");
-  handlers.input({ source: "user", text: "/start-day" });
+  handlers.input({ source: "interactive", text: "/start-day" });
   assert.equal(sessionName(), "day-2026-01-01");
   setName("my custom session");
-  handlers.input({ source: "user", text: "/start-day" });
+  handlers.input({ source: "interactive", text: "/start-day" });
   assert.equal(sessionName(), "my custom session", "a custom name is left alone");
   handlers.input({ source: "user", text: "/start-day-ish" });
   assert.equal(sessionName(), "my custom session");
@@ -710,7 +720,8 @@ test("/start-day auto-names the pi day session when unnamed or already day-*", (
 });
 
 test("/daily-update reloads, and the reloaded extension resumes the day in the same session", async () => {
-  const { root, stateDir } = sandbox();
+  const { root, stateDir } = sandbox({ owner: "sess-1" });
+  fakeDotfiles(root);
   const before = fakePi();
   let reloaded = 0;
   await before.commands["daily-update"].handler("", { ...ctxFor("sess-1"), reload: async () => void reloaded++ });
@@ -724,6 +735,7 @@ test("/daily-update reloads, and the reloaded extension resumes the day in the s
   assert.ok(!existsSync(join(stateDir, `${DAY}.pi-resume`)), "marker consumed");
   await after.handlers.session_start({ type: "session_start", reason: "reload" }, ctxFor("sess-1"));
   assert.equal(after.userMessages.length, 1, "resumes once");
+  delete process.env.DOTFILES_DIR;
   cleanup(root);
 });
 
@@ -817,20 +829,22 @@ test("a typed /run-day claims the day; --dry does not", async () => {
   const { root, stateDir } = sandbox();
   const owner = join(stateDir, `${DAY}.owner`);
   const { handlers } = fakePi();
-  await handlers.input({ source: "user", text: "/run-day --dry" });
+  fakeDotfiles(root);
+  await handlers.input({ source: "interactive", text: "/run-day --dry" });
   assert.ok(!existsSync(owner), "--dry claims nothing");
-  await handlers.input({ source: "user", text: "/run-day" });
+  await handlers.input({ source: "interactive", text: "/run-day" });
   assert.equal(readFileSync(owner, "utf8"), "sess-1\n");
   writeFileSync(owner, "another-session\n");
-  await handlers.input({ source: "user", text: "/run-day resume" });
-  assert.equal(readFileSync(owner, "utf8"), "sess-1\n", "the newest claim wins");
+  await handlers.input({ source: "interactive", text: "/run-day resume" });
+  assert.equal(readFileSync(owner, "utf8"), "another-session\n", "a stale resume cannot reclaim the day");
+  delete process.env.DOTFILES_DIR;
   cleanup(root);
 });
 
 test("a typed /start-day claims the day", () => {
   const { root, stateDir } = sandbox();
   const { handlers } = fakePi();
-  handlers.input({ source: "user", text: "/start-day" });
+  handlers.input({ source: "interactive", text: "/start-day" });
   assert.equal(readFileSync(join(stateDir, `${DAY}.owner`), "utf8"), "sess-1\n");
   cleanup(root);
 });
@@ -859,7 +873,7 @@ test("run_day_watch: no run state claims nothing", async () => {
   cleanup(root);
 });
 
-test("a reload re-claims the day this session's watch.lock still holds", async () => {
+test("a stale watch.lock cannot reclaim ownership on reload", async () => {
   const { root, stateDir } = sandbox();
   const owner = join(stateDir, `${DAY}.owner`);
   writeFileSync(owner, "another-session\n");
@@ -867,7 +881,7 @@ test("a reload re-claims the day this session's watch.lock still holds", async (
   assert.equal(readFileSync(owner, "utf8"), "another-session\n", "no lock: no claim");
   writeFileSync(join(stateDir, "watch.lock"), JSON.stringify({ pid: process.pid, session: "sess-1" }));
   await handlers.session_start({ reason: "reload" }, ctxFor("sess-1"));
-  assert.equal(readFileSync(owner, "utf8"), "sess-1\n");
+  assert.equal(readFileSync(owner, "utf8"), "another-session\n");
   rmSync(owner);
   writeFileSync(join(stateDir, "watch.lock"), JSON.stringify({ pid: process.pid, session: "sess-2" }));
   await handlers.session_start({ reason: "reload" }, ctxFor("sess-1"));
@@ -882,8 +896,8 @@ test("a PI_SUBAGENT process claims nothing on any trigger", async () => {
   process.env.PI_SUBAGENT = "1";
   try {
     const { handlers, run } = fakePi();
-    handlers.input({ source: "user", text: "/start-day" });
-    await handlers.input({ source: "user", text: "/run-day" });
+    await handlers.input({ source: "interactive", text: "/start-day" });
+    await handlers.input({ source: "interactive", text: "/run-day" });
     assert.ok(!existsSync(owner), "typed commands claim nothing");
     await run("start");
     assert.ok(!existsSync(owner), "a watcher start claims nothing");
@@ -917,7 +931,8 @@ test("a non-owner session gets no needs-you notification", () => {
 });
 
 test("an extension-injected /run-day never claims the day", async () => {
-  const { root, stateDir } = sandbox();
+  const { root, stateDir } = sandbox({ owner: "sess-1" });
+  fakeDotfiles(root);
   const owner = join(stateDir, `${DAY}.owner`);
   writeFileSync(join(stateDir, `${DAY}.pi-resume`), "sess-1\n");
   const { handlers, userMessages } = fakePi();
@@ -928,8 +943,9 @@ test("an extension-injected /run-day never claims the day", async () => {
   assert.equal(readFileSync(owner, "utf8"), "another-session\n", "the resume claims nothing");
   await handlers.input({ source: "extension", text: "/run-day" });
   assert.equal(readFileSync(owner, "utf8"), "another-session\n", "no injected prompt moves the day");
-  await handlers.input({ source: "user", text: "/run-day" });
-  assert.equal(readFileSync(owner, "utf8"), "sess-1\n", "a typed /run-day still claims");
+  await handlers.input({ source: "interactive", text: "/run-day" });
+  assert.equal(readFileSync(owner, "utf8"), "another-session\n", "a typed command cannot steal an active day");
+  delete process.env.DOTFILES_DIR;
   cleanup(root);
 });
 

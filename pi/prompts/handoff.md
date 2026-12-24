@@ -37,9 +37,10 @@ git -C "$W" diff --stat
 git -C "$W" status --short
 ```
 
-2. If the line has an agent id (`agent=` not `-`) and that subagent is still running,
-   `subagent_stop({ id: "<id>" })`. The worktree is kept exactly as the agent left it. If it already
-   finished, skip this step.
+2. Never stop a running worker for a transfer. If the line has an agent id (`agent=` not `-`) and
+   that subagent is still running, the transfer is deferred until the work is reconciled (its report
+   processed and the id cleared): collect the progress below, tell the user the hand-off is deferred
+   for that reason, and stop without writes. If it already finished, proceed.
 
 3. Write `~/.local/state/run-day/handoff/<KEY>.md` (`mkdir -p` the directory), exactly this shape:
 
@@ -70,8 +71,8 @@ MR: <url or none>
 
 4. Create or append the run-state row as above if missing; otherwise update the line for `<key>`:
    `agent=-`, `needs_you=no`, `owner=external:<KEY>` and the resolved `worktree`. Leave every other
-   field (`class`, `mr`, `retries`, ...). For an existing `round=` id, stop a running review-round
-   subagent too and clear `round=-` before marking external.
+   field (`class`, `mr`, `retries`, ...). An existing running `round=` id defers the transfer the
+   same way (step 2); never stop it for the transfer.
 
    Withdraw the item's open decisions; the side session files its own cards from here on:
 

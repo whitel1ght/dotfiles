@@ -47,10 +47,11 @@ async function waitFor(what: string, ok: () => boolean, ms = 10000): Promise<voi
 }
 
 /** Full lifecycle: launch, wait for exit.json, return what the wrapper wrote. */
-async function runChild(opts: { task?: string; role?: Role } = {}) {
+async function runChild(opts: { task?: string; role?: Role; daily?: { date: string; segment: string } } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), "pi-sub-cwd-"));
   const meta = launch({
     role: opts.role ?? reader,
+    daily: opts.daily,
     model: "prov/model",
     label: "test launch",
     task: opts.task ?? "do the thing",
@@ -283,8 +284,16 @@ test("meta.json records the spawning process as parent_pid", async () => {
 test("quota failure retries once on the fallback model", async () => {
   const root = sandbox();
   process.env.FAKE_QUOTA_MODEL = "model";
+  const old = process.env.RUN_DAY_STATE_DIR;
+  process.env.RUN_DAY_STATE_DIR = root;
   try {
-    const { meta, exit, result } = await runChild();
+    const daily = { date: "2026-12-24", segment: "10000000-0000-0000-0000-000000000000" };
+    const { meta, exit, result } = await runChild({ daily, task: "SECRET" });
+    const raw = readFileSync(join(root, "pi-metrics", `${daily.date}.jsonl`), "utf8");
+    assert.doesNotMatch(raw, /SECRET|usage limit|Codex error|argv|content|sess-test/);
+    const rows = raw.trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(rows.map(r => [r.attempt, r.state ?? r.quota]),
+      [[1, "start"], [1, true], [1, "fallback"], [2, "start"], [2, false], [2, "done"]]);
     assert.equal(exit.how, "done");
     assert.equal(exit.code, 0);
     const updated = readMeta(meta.id);
@@ -294,6 +303,7 @@ test("quota failure retries once on the fallback model", async () => {
     assert.equal(argv[argv.indexOf("--provider") + 1], "opencode-go");
     assert.equal(argv[argv.indexOf("--model") + 1], "deepseek-v4.1-flash");
   } finally {
+    if (old === undefined) delete process.env.RUN_DAY_STATE_DIR; else process.env.RUN_DAY_STATE_DIR = old;
     cleanup(root);
   }
 });

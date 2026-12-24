@@ -55,6 +55,122 @@ This does not change global defaults or the quota fallback. The plan display is 
 Playbooks: `~/projects/dotfiles/pi/prompts/{run-day,handoff,pickup,report-back}.md`
 (symlinked to `~/.pi/agent/prompts/`).
 
+## Opt-in v2 mode
+
+Plain `/run-day` stays **v1** (the default); v2 is selected only by typed flags on a raw
+`/run-day` line — never by a model/provider choice, a flag in prose, or an
+extension-injected resume:
+
+- `/run-day --v2` — DeepSeek parent (`opencode-go/deepseek-v4.1-flash`, `v2Models` in
+  `models.ts`, independent of `pi/daily-models.json` so a missing file cannot quietly
+  select v1's Qwen defaults), Ember worker (`opencode-go/muse-ember-1.1`), bounded =
+  the DeepSeek parent. After fresh triage it waits for the literal typed reply
+  `go ahead`; nothing launches or starts the watcher before that.
+- `/run-day --v2 --dry` — local preview only: eligibility, routes, blockers, externally
+  owned keys and anticipated briefs from the current files. No claim, marker, state
+  write, watcher, agent, usage read or approval.
+- `/run-day --v1` — explicit rollback at a safe boundary (idle, after reconcile): stops
+  new v2 dispatches, closes the v2 measurement segment (`rollback`), and resumes the
+  same run state, watcher and diary under v1. No checkout/reset, new session, cursor
+  rewind, job relaunch or diary-format migration; a late v2 planner reply arriving in
+  v1 is ignored as stale. Mixed days are labelled `mixed_v1` by the metrics report.
+
+Mode is kept in `<date>.pi-mode` (Pi-only, mode 0600) beside `<date>.owner`: resume and
+`/daily-update` preserve the active mode for that owner/date, and ownership is
+revalidated on takeover — a marker for another session/date, a live watcher in another
+process, or a malformed marker fails closed instead of downgrading to v1. `/end-day`
+removes the marker and closes the segment. `daily:segment` bus events
+(`start|resume|end` + reason) carry the segment UUID into accounting; the same events
+are appended as `daily-segment` session entries.
+
+**Ownership/marker recovery.** A live foreign owner — marker pid alive, or a live
+watcher holding `watch.lock` — always blocks (resume that session). If a day
+session crashed, a new pi session may take over only when the old marker's pid
+is dead and no live watcher holds the lock: type `/run-day` in the new session
+(advisory: resume the original session id if you still have it); the prior
+marker is returned for reconciliation, its segment is ended (`switch`), the
+stale owner file is atomically replaced, and a fresh segment starts — the new
+session is never treated as a resume of the old segment. Malformed markers,
+owner/marker session mismatches and ambiguous state stay blocked: reconcile
+them manually (fix or remove the dated `.pi-mode`/`.owner` in the state dir)
+before retrying. If the `.pi-mode` file is missing while this session has an
+active segment, plain and extension resumes stay blocked (no automatic v1
+downgrade); type an explicit `/run-day --v1` or `/run-day --v2` to reconcile,
+which recreates the marker and clears the block.
+
+A synchronous `subagent` launch error (known not-launched, no job id) releases
+its reservation and any consultation created for that call (cap refunded) so
+the key/question is not wedged; launches that returned an id, or whose outcome
+is uncertain, stay fail-closed until reconciled. A planner wake whose head is
+not `done` (`failed`/`stopped`) is rejected, scrubbed and never stored or
+reused as advice.
+
+**Deterministic queue and wake guard (v2).** `reconcileQueue` (`queue.ts`) is a pure
+function over the full current plan, run state, provisional state, reservations,
+running/finished IDs and the live model pool — never a truncated prompt. It returns
+dispatches in plan order up to `max_agents` free slots (every route counts), with
+blocked reasons for external/disputed ownership, the priority lock, waits, needs-you,
+missing stage/approach/review-gate evidence, evidence already in the diary, and
+uncertain launches (`Reconcile …; do not retry`). The extension rechecks at launch and
+again when a result lands (`resultCurrent`): a completion whose key, revision or
+recorded ID no longer matches is stale and is never applied or relaunched. Duplicate
+tool callbacks record one dispatch; the same reservation survives a reload until the
+job's exit is reconciled. Routine watcher wakes that are exact duplicates, an unchanged
+idle queue, or an unchanged wait are suppressed and counted (`suppressed`) with no model
+turn; changed plans, inbox, due rechecks, matched obligations and health failures still
+wake. v1 keeps its existing wake behaviour.
+
+**Qwen planner advice (v2 only).** Qwen4 Max advises through the existing read-only
+`planner` role (`subagent` with role `planner`, model `qwen-token-plan-individual/qwen4-max`,
+label `advice:<key>`) — never a parent-model switch and never a silent paid-API fallback.
+It is armed explicitly per question with the typed `/daily-advice consult <KEY>
+<conflict|scope|design|diagnosis|user> <one question>`; an unarmed or background launch
+is refused/flagged, and externally owned items are excluded. One consultation in flight
+per question, unchanged advice reused for free, a cap of 10 consultations/day (counted
+consultations, not pi-sub's inner inference attempts; the count is per day and
+survives rollback/new segments while stale segment records are dropped), and a missing planner parks only
+that question. The packet is objective, constraints, verified excerpts fenced as data,
+failed options and the one question — no transcript or raw inbox. Advice whose evidence
+revision or owner changed in flight, from another segment, after rollback, or delivered
+by a fallback model is rejected/stale, never adopted as Qwen approval; `/daily-advice
+adopt|reject <KEY>` records the user's decision while the evidence is still current.
+
+**Claude handoff safeguards.** `/handoff <KEY>` before dispatch is the normal path; the
+user starts Claude Code themselves — v2 never auto-starts a session or stops a running
+worker to transfer ownership (a mid-flight transfer defers until the work is reconciled).
+`owner=external:<KEY>` items (including provisional reservations in
+`<date>.pre-run.md`) are excluded from dispatch, review rounds and advice; where
+provisional and regular ownership disagree the key stays blocked in both. `/report-back
+done` supplies evidence through the normal checked path; a handback returns eligibility
+only, never an automatic restart of work.
+
+**Accounting.** While a v2 segment is active the extension appends compact rows to
+`<state>/pi-metrics/<date>.jsonl` (0600, dir 0700) via pi-sub's `ledger.ts`: segment
+boundaries with a passive allowance snapshot (start, resume, pre/post-reset around a
+known window reset, end; Claude is never probed with a process call — its window reads
+`unknown` when unavailable), outcome counters (`dispatch`, `wake`, `suppressed`,
+`stale`, `consult`, `adopted`, `rejected`, `handoff`, …), responses, tool times, human
+wait spans and HTTP/quota errors. A failed usage source records an empty sample, never
+a fake zero, and never blocks the day. `bin/pi-day-metrics --v2 YYYY-MM-DD` prints the
+deterministic offline JSON report: segments/owners/resumes, outcome totals, child
+attempts by actual model (fallback attempts kept separate), allowance samples with
+reset identity (changes are never subtracted across a reset), coverage gaps (missing
+snapshots, unobserved/incomplete jobs, duplicates removed) and `actual_bill_usd: null`
+unless billing evidence exists — list-price equivalents are never added to subscription
+fees. `v2-replay.test.ts` drives the whole sequence against fixtures and checks the
+report totals against a hand-counted ledger.
+
+**Privacy and retention (known limits).** New telemetry carries counters, digests,
+window percentages and reset timestamps only — no prompts, transcripts, tool payloads,
+credentials or raw inbox (the replay scans for a fixture secret marker). Files are
+local to the state dir with restrictive modes; `ledger.ts` prunes `pi-metrics/*.jsonl`
+older than 31 days when a boundary is written, and the dated `.pi-mode` marker is
+pruned with the other per-date markers by `prune.ts`. Unknowns are shown, not hidden:
+account allowance deltas include concurrent sessions, planning/handoff cost outside a
+segment is out of scope unless linked, a lost usage source or child record is a coverage
+gap (unknown ≠ zero), and one day cannot prove monthly fit — the report's 20-day figure
+is a scenario, not a measurement.
+
 Env overrides, honoured by both harnesses: `RUN_DAY_STATE_DIR`, `WIKI_DIR`, `RUN_DAY_DATE`.
 
 Run one harness per day. Both write the same diary lines and the same run-state file; two

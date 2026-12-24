@@ -6,6 +6,7 @@ const execFileAsync = promisify(execFile);
 export interface UsageBar {
   label: string;
   usedPercent: number;
+  resetMs?: number;
   detail: string;
 }
 
@@ -150,7 +151,7 @@ export function parseOpenAiUsage(data: unknown, nowMs: number): ProviderSection 
     const resetAt = milliseconds(raw.reset_at);
     const after = num(raw.reset_after_seconds);
     const resetMs = resetAt ?? (after === undefined ? undefined : nowMs + after * 1000);
-    bars.push({ label: windowLabel(seconds, fallback), usedPercent: used, detail: barDetail(used, resetMs, nowMs) });
+    bars.push({ label: windowLabel(seconds, fallback), resetMs, usedPercent: used, detail: barDetail(used, resetMs, nowMs) });
   }
   const plan = isObject(data) ? str(data.plan_type) : undefined;
   return {
@@ -173,7 +174,7 @@ export function parseOpenCodeUsage(data: unknown, nowMs: number): ProviderSectio
     const used = num(entry?.percent);
     if (used === undefined) continue;
     const resetMs = milliseconds(entry?.resetsAt ?? entry?.resets_at);
-    bars.push({ label, usedPercent: used, detail: barDetail(used, resetMs, nowMs) });
+    bars.push({ label, resetMs, usedPercent: used, detail: barDetail(used, resetMs, nowMs) });
   }
   return { id: "opencode", name: "OpenCode Go", bars };
 }
@@ -217,13 +218,13 @@ export function parseQwenUsage(data: unknown, nowMs: number): ProviderSection {
     const windowType = str(raw.windowType);
     const label = windowType ? windowType[0].toUpperCase() + windowType.slice(1) : "Monthly";
     const resetMs = milliseconds(raw.resetAt);
-    bars.push({ label, usedPercent: used, detail: barDetail(used, resetMs, nowMs) });
+    bars.push({ label, resetMs, usedPercent: used, detail: barDetail(used, resetMs, nowMs) });
   }
   if (bars.length === 0 && isObject(plan.monthlyCredits)) {
     const used = num(plan.monthlyCredits.usedPct);
     if (used !== undefined) {
       const resetMs = milliseconds(plan.monthlyCredits.resetTime);
-      bars.push({ label: "Monthly", usedPercent: used, detail: barDetail(used, resetMs, nowMs) });
+      bars.push({ label: "Monthly", resetMs, usedPercent: used, detail: barDetail(used, resetMs, nowMs) });
     }
   }
   const metaParts: string[] = [];
@@ -305,10 +306,11 @@ function errorMessage(error: unknown): string {
 export async function loadUsage(
   overrides: Partial<UsageDeps> = {},
   onSection?: (section: ProviderSection) => void,
+  only?: readonly string[],
 ): Promise<ProviderSection[]> {
   const deps = { ...defaultDeps, ...overrides };
   return Promise.all(
-    PROVIDERS.map(async (provider) => {
+    PROVIDERS.filter(provider => !only || only.includes(provider.id)).map(async (provider) => {
       let section: ProviderSection;
       try {
         section = await provider.load(deps);

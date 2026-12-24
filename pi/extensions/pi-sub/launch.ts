@@ -21,6 +21,7 @@ export type LaunchOpts = {
   skills: string[];
   extras: string[];
   ownerSession: string;
+  daily?: import("./ledger.ts").Link;
   ownerPid: number;
   maxMinutes: number;
   /** Idle-flag threshold in minutes; 0 disables (the caller resolves defaults). */
@@ -156,7 +157,8 @@ export function launch(o: LaunchOpts): Meta {
   };
   // Written before the spawn: run.mjs reads it as soon as it starts.
   writeMeta(meta);
-  const child = spawn(process.execPath, [runMjs, dir], {
+  const link = o.daily ? [o.daily.date, o.daily.segment] : [];
+  const child = spawn(process.execPath, [runMjs, dir, ...link], {
     detached: true,
     stdio: "ignore",
     cwd: o.cwd,

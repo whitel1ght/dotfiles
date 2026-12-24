@@ -25,21 +25,21 @@ test("daily config defaults, overrides and errors", () => {
 
 test("run-day selects the configured session model and rejects unavailable models", async () => {
   const dir = mkdtempSync(join(tmpdir(), "daily-start-"));
-  const old = process.env.DOTFILES_DIR;
-  const sub = process.env.PI_SUBAGENT;
-  process.env.DOTFILES_DIR = dir;
-  process.env.PI_SUBAGENT = "1";
+  const old = { ...process.env };
+  Object.assign(process.env, { DOTFILES_DIR: dir, HOME: dir, PATH: dir, RUN_DAY_STATE_DIR: dir, WIKI_DIR: dir, DECISIONS_DIR: dir });
+  delete process.env.PI_SUBAGENT;
   mkdirSync(join(dir, "pi"));
   writeFileSync(join(dir, "pi", "daily-models.json"), JSON.stringify({ orchestrator: "p/main", worker: "p/child", bounded: "p/child", importantThinking: "medium" }));
   const handlers: Record<string, Function[]> = {};
   const changes: string[] = [];
   let allowModel = true;
-  const pi = { on: (name: string, fn: Function) => { (handlers[name] ??= []).push(fn); }, registerTool() {}, registerCommand() {}, appendEntry() {}, setModel: async (m: { id: string }) => { changes.push(m.id); return allowModel; }, setThinkingLevel: (s: string) => changes.push(s) };
+  const pi = { on: (name: string, fn: Function) => { (handlers[name] ??= []).push(fn); }, registerTool() {}, registerCommand() {}, registerEntryRenderer() {}, appendEntry() {}, events: { emit() {} }, setModel: async (m: { id: string }) => { changes.push(m.id); return allowModel; }, setThinkingLevel: (s: string) => changes.push(s) };
   const main = { provider: "p", id: "main" };
   const child = { provider: "p", id: "child" };
-  const ctx = { modelRegistry: { getAvailable: () => [main, child] }, scopedModels: [{ model: child }], model: main, ui: { notify() {} } };
+  const ctx = { sessionManager: { getSessionId: () => "test" }, isIdle: () => true, hasPendingMessages: () => false, modelRegistry: { getAvailable: () => [main, child] }, scopedModels: [{ model: child }], model: main, ui: { notify() {} } };
   try {
     daily(pi as never);
+    await handlers.session_start[0]({ reason: "startup" }, ctx);
     await handlers.input[0]({ text: "/run-day", source: "interactive" }, ctx);
     assert.deepEqual(changes, ["main"]);
     handlers.input[1]({ text: "/run-day", source: "interactive" }, ctx);
@@ -54,8 +54,9 @@ test("run-day selects the configured session model and rejects unavailable model
     assert.deepEqual(result, { action: "handled" });
     handlers.session_shutdown[0]();
   } finally {
-    if (old === undefined) delete process.env.DOTFILES_DIR; else process.env.DOTFILES_DIR = old;
-    if (sub === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = sub;
+    for (const key of ["DOTFILES_DIR", "HOME", "PATH", "RUN_DAY_STATE_DIR", "WIKI_DIR", "DECISIONS_DIR", "PI_SUBAGENT"]) {
+      if (old[key] === undefined) delete process.env[key]; else process.env[key] = old[key];
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });
