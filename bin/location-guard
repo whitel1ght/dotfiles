@@ -5,7 +5,8 @@ Blocks commands that read the proxy/SSH routing files (proxy/, proxyctl,
 sing-box, ~/.ssh/config, ~/.ssh/known_hosts), run local network/identity
 commands (ifconfig, networksetup, scutil --dns, ...), print the local timezone
 or locale (plain `date`, /etc/localtime, $TZ, AppleLocale), or reach an IP-echo
-host (2ip.ru, ipify.org, ...) that would answer with the home IP.
+host (2ip.ru, ipify.org, ...) that would answer with the home IP. `date` uses are
+matched anywhere, including behind sudo, env, quotes, or backticks.
 Exit 2 blocks with the reason on stderr; anything unreadable passes.
 
 This is a best-effort denylist, not a sandbox: the agent runs as you. An
@@ -58,15 +59,18 @@ ECHO_HOSTS = [
 ECHO = re.compile(
     r"(?<![\w-])(?:" + "|".join(h.replace(".", r"\.") for h in ECHO_HOSTS) + r")(?![\w.-])"
 )
-# `date` at a command start (also inside $(...)); plain date prints the local
-# zone offset. -u/--utc or an exact epoch form passes.
-DATE = re.compile(r"(?:^|[;&|(\n]|\$\()\s*(?:\S*/)?date(?=\s|$|[;&|)])")
-SEGMENT_END = re.compile(r"[|;&)\n]")
+# Every whole-word `date` mention is a candidate (even inside quotes); plain
+# date prints the local zone offset. -u/--utc or an exact epoch form passes.
+DATE = re.compile(r"\bdate\b")
+SEGMENT_END = re.compile(r"[|;&)\n\"'`]")
 UTC_FLAG = re.compile(r"-[A-Za-z]*u[A-Za-z]*")
 
 
 def date_reason(command: str) -> str | None:
     for m in DATE.finditer(command):
+        # Don't treat option names like `git log --date=short` as the command.
+        if m.start() > 0 and command[m.start() - 1] == "-":
+            continue
         rest = command[m.end():]
         end = SEGMENT_END.search(rest)
         args = rest[: end.start() if end else len(rest)].split()
