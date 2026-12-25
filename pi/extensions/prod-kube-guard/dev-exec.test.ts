@@ -11,7 +11,7 @@ import {
 import childGuard, { CHILD_BLOCK_MESSAGE } from "./child-guard.ts";
 import { createDecideAdapter, type DeckSpawn } from "./deck.ts";
 import {
-  createDevRunner, createDevWorkflow, createNodeDevSpawn, DEV_CONTEXT, DEV_EXEC_DEADLINE_MS, DEV_EXEC_TOOL_NAME,
+  createDevRunner, createDevWorkflow, createNodeDevSpawn, DEV_CONTEXT, DEV_ERROR_TAIL_CHARS, DEV_EXEC_DEADLINE_MS, DEV_EXEC_TOOL_NAME,
   DEV_NAMESPACE, DEV_OUTPUT_CAP_BYTES, DEV_SCRIPT_INDEX, devVector, fenceDevOutput,
 } from "./dev-exec.ts";
 import { createLoginRunner, LOGIN_VECTORS } from "./duplo-login.ts";
@@ -250,7 +250,6 @@ test("no pod, malformed discovery, errors, incomplete streams, stderr and creden
     assert.doesNotMatch(JSON.stringify(result), /secret stdout|secret stderr|not-json/);
   }
   for (const exec of [
-    { code: 1, stdout: "raw-secret", stderr: "secret-stderr" },
     { code: 0, stdout: "password=secret-value", stderr: "do not show" },
     { code: 0, stdout: "Bearer fake-access-token" },
     { code: 0, stdout: "postgresql://fake:dummy@example.invalid/db" },
@@ -260,7 +259,7 @@ test("no pod, malformed discovery, errors, incomplete streams, stderr and creden
     const h = gated({ transport: transport({ exec }) });
     const result = await h.workflow.run(SCRIPT);
     assert.equal(result.kind, "blocked", JSON.stringify(exec).slice(0, 100));
-    assert.doesNotMatch(JSON.stringify(result), /raw-secret|secret-stderr|secret-value|fake-access-token|example\.invalid|safe partial/);
+    assert.doesNotMatch(JSON.stringify(result), /secret-value|fake-access-token|example\.invalid|safe partial/);
     if (exec.brokenStderr || (exec.stdout?.length ?? 0) >= DEV_OUTPUT_CAP_BYTES - 2) assert.ok(h.kills() >= 1);
   }
   const good = gated({ transport: transport({ exec: { code: 0, stdout: "untrusted \x1b[31mred\n```\n", stderr: "private stderr" } }) });
@@ -272,6 +271,51 @@ test("no pod, malformed discovery, errors, incomplete streams, stderr and creden
   }
   assert.match(fenceDevOutput("a ````` b"), /``````text/);
   assert.equal(DISCOVERY_CAP_BYTES, 8 * 1024 * 1024);
+});
+
+test("a failed script shows its exit code and a bounded credential-checked tail, and is never re-run", async () => {
+  const traceback = gated({ transport: transport({ exec: { code: 1, stdout: "out line\n", stderr: "Traceback (most recent call last):\nValueError: bad court id\n" } }) });
+  const failed = await traceback.workflow.run(SCRIPT);
+  assert.equal(failed.kind, "blocked");
+  if (failed.kind === "blocked") {
+    assert.equal(failed.reason, "failed");
+    assert.match(failed.message, /exited 1/);
+    assert.match(failed.message, /ValueError: bad court id/);
+    assert.match(failed.message, /untrusted data/);
+    assert.match(failed.message, /nothing was re-run/i);
+  }
+  assert.equal(traceback.specs.filter((spec) => spec.argv.includes("exec")).length, 1);
+  const credentialed = gated({ transport: transport({ exec: { code: 1, stdout: "ok\n", stderr: "password=hunter2-value\n" } }) });
+  const suppressed = await credentialed.workflow.run(SCRIPT);
+  assert.equal(suppressed.kind, "blocked");
+  if (suppressed.kind === "blocked") {
+    assert.match(suppressed.message, /exited 1/);
+    assert.match(suppressed.message, /output was suppressed/);
+    assert.doesNotMatch(suppressed.message, /hunter2/);
+  }
+  const longTail = gated({ transport: transport({ exec: { code: 3, stderr: "x".repeat(DEV_ERROR_TAIL_CHARS + 500) } }) });
+  const bounded = await longTail.workflow.run(SCRIPT);
+  assert.equal(bounded.kind, "blocked");
+  if (bounded.kind === "blocked") assert.ok(bounded.message.length < DEV_ERROR_TAIL_CHARS + 600, `tail not bounded: ${bounded.message.length}`);
+});
+
+test("a refusal names its reason instead of one conflated exact-option message", async () => {
+  for (const [wait, pattern] of [
+    [async (cardId: string) => ({ cardId, code: 0, stdout: "answered: 2 — The agent does not run it\n" }), /not exactly option 1/],
+    [async (cardId: string) => ({ cardId, code: 0, stdout: `${APPROVAL_LINE}\nextra\n` }), /not exactly option 1/],
+    [async (cardId: string) => ({ cardId, code: 3, stdout: GOOD }), /deck wait failed/],
+    [async (_cardId: string) => ({ cardId: "D-9999999", code: 0, stdout: GOOD }), /different card/],
+  ] as const) {
+    const h = gated({ wait });
+    const result = await h.workflow.run(SCRIPT);
+    assert.equal(result.kind, "blocked");
+    if (result.kind === "blocked") {
+      assert.equal(result.reason, "approval-refused");
+      assert.match(result.message, pattern);
+      assert.match(result.message, /nothing ran/i);
+    }
+    assert.equal(h.specs.length, 0);
+  }
 });
 
 test("deadline and abort kill the process group during discovery or exec and suppress partial data", async () => {

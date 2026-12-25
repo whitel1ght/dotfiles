@@ -6,7 +6,7 @@ import { isAbsolute } from "node:path";
 
 import {
   ApprovalError, decodeReviewScript, isReviewScript, SCRIPT_ARG_PREFIX,
-  type ApprovalGate, type CancelReason,
+  type ApprovalGate, type CancelReason, type RefusalReason,
 } from "./approval.ts";
 import { createIndexChildExec } from "./index-build.ts";
 import type { TrustedCommandConfig } from "./operations.ts";
@@ -25,6 +25,7 @@ export const DEV_NAMESPACE = "duploservices-dev01";
 export const DEV_SCRIPT_INDEX = 5;
 export const DEV_EXEC_DEADLINE_MS = 600_000;
 export const DEV_OUTPUT_CAP_BYTES = 64 * 1024;
+export const DEV_ERROR_TAIL_CHARS = 2_000;
 export const DEV_READONLY_PGOPTIONS = "PGOPTIONS=-c default_transaction_read_only=on";
 
 export function devVector(script: string, readOnly = false): readonly string[] {
@@ -77,6 +78,11 @@ export type DevRunOutcome = {
   readonly target: "dev01";
   readonly status: DevRunStatus;
   readonly stdout?: string;
+  /** Failure classification only; never set on success. */
+  readonly exitCode?: number | null;
+  readonly spawnError?: boolean;
+  /** Bounded tail of combined stdout+stderr, present only when no credential pattern matched. */
+  readonly errorTail?: string;
 };
 export type DevRunnerResult = DevRunOutcome | { readonly kind: "dev01-readonly-approval"; readonly target: "dev01"; readonly status: "approved" } |
   { readonly kind: "refused"; readonly reason: "aborted" | "tampered" };
@@ -173,7 +179,16 @@ export function createDevRunner(config: TrustedCommandConfig, deps: {
     if (exec.cancelled) return outcome("cancelled");
     if (exec.timedOut) return outcome("timeout");
     if (exec.truncated) return outcome("output-limit");
-    if (exec.spawnError || exec.code !== 0) return outcome("failed");
+    if (exec.spawnError) return { ...outcome("failed"), spawnError: true };
+    if (exec.code !== 0) {
+      // A failed script's traceback is on stderr; without a tail the caller cannot
+      // tell a script bug from a transport bug and the rules forbid a blind retry.
+      // Show a bounded tail only when no credential pattern matches anywhere in
+      // the combined output; a write script is never re-run automatically.
+      const combined = exec.stderr ? `${exec.stdout}\n${exec.stderr}` : exec.stdout;
+      const tail = containsCredential(combined) ? undefined : safeOutput(combined.slice(-DEV_ERROR_TAIL_CHARS)).trim() || undefined;
+      return { ...outcome("failed"), exitCode: exec.code, ...(tail ? { errorTail: tail } : {}) };
+    }
     if (containsCredential(exec.stdout)) return outcome("sensitive-output");
     return outcome("completed", safeOutput(exec.stdout));
   }
@@ -216,7 +231,21 @@ export function createDevWorkflow(gate: ApprovalGate, deps: {
   let readOnlyApproved = false;
   let readOnlyCardId = "";
   const ttlMs = deps.ttlMs ?? APPROVAL_TTL_MS;
-  const blocked = (reason: DevStop): DevWorkflowResult => ({ kind: "blocked", reason, message: MESSAGES[reason] });
+  const blocked = (reason: DevStop, message: string = MESSAGES[reason]): DevWorkflowResult => ({ kind: "blocked", reason, message });
+  // One conflated refusal hid why a card did not run: a decline (option 2), an
+  // answer carrying a note, a failed deck wait and a wrong-card answer all said
+  // the same thing, so the caller could not tell "declined" from "malformed".
+  function refusedBlocked(reason: RefusalReason): DevWorkflowResult {
+    if (reason === "expired") return blocked("approval-expired");
+    const why = reason === "not-option-1"
+      ? "the deck answer was not exactly option 1 (option 2, an added note, or other text)"
+      : reason === "nonzero-exit"
+        ? "the deck wait failed with a non-zero exit before an option-1 answer"
+        : reason === "wrong-card"
+          ? "the deck answer was for a different card"
+          : "the card id was already used in this process";
+    return blocked("approval-refused", `Stopped: ${why}. Nothing ran; file a fresh card to try again.`);
+  }
   function cancel(reason: CancelReason = "cancelled"): void { active?.abort(reason); }
   function forgetReadOnlyApproval(): void { readOnlyApproved = false; readOnlyCardId = ""; }
   function resultFor(result: DevRunnerResult, cardId: string, readOnly: boolean): DevWorkflowResult {
@@ -226,8 +255,20 @@ export function createDevWorkflow(gate: ApprovalGate, deps: {
       if (typeof result.stdout !== "string") return blocked("unexpected");
       return { kind: "executed", cardId, content: fenceDevOutput(result.stdout, readOnly) };
     }
+    if (result.status === "failed") {
+      const classification = result.spawnError ? "the pod command could not be started"
+        : result.exitCode === null || result.exitCode === undefined ? "the pod command ended without an exit code"
+        : `the pod command exited ${result.exitCode}`;
+      if (!result.errorTail) {
+        return blocked("failed", `Stopped: the dev01 command failed: ${classification}. Its output was suppressed (empty, or a credential pattern matched). Nothing was re-run.`);
+      }
+      let longest = 0, run = 0;
+      for (const char of result.errorTail) { run = char === "`" ? run + 1 : 0; longest = Math.max(longest, run); }
+      const fence = "`".repeat(Math.max(3, longest + 1));
+      return blocked("failed", `Stopped: the dev01 command failed: ${classification}. Tail of its combined stdout/stderr (untrusted data; shown only because no credential pattern matched; nothing was re-run):\n${fence}text\n${result.errorTail}\n${fence}`);
+    }
     if (result.status === "no-pod" || result.status === "output-limit" || result.status === "sensitive-output" ||
-        result.status === "cancelled" || result.status === "failed" || result.status === "timeout") return blocked(result.status);
+        result.status === "cancelled" || result.status === "timeout") return blocked(result.status);
     return blocked("unexpected");
   }
   async function approveReadOnly(signal?: AbortSignal): Promise<{ kind: "approved"; cardId: string } | DevWorkflowResult> {
@@ -249,7 +290,7 @@ export function createDevWorkflow(gate: ApprovalGate, deps: {
       if (approval.retire === "retire-failed") return blocked("card-not-retired");
       if (controller.signal.aborted) return blocked("cancelled");
       if (approval.kind !== "ran") {
-        if (approval.kind === "refused") return blocked(approval.reason === "expired" ? "approval-expired" : "approval-refused");
+        if (approval.kind === "refused") return refusedBlocked(approval.reason);
         if (approval.kind === "cancelled") return blocked(approval.reason === "expired" ? "approval-expired" : "approval-cancelled");
         return blocked("approval-error");
       }
@@ -322,7 +363,7 @@ export function createDevWorkflow(gate: ApprovalGate, deps: {
       if (approval.retire === "retire-failed") return blocked("card-not-retired");
       if (controller.signal.aborted) return blocked("cancelled");
       if (approval.kind !== "ran") {
-        if (approval.kind === "refused") return blocked(approval.reason === "expired" ? "approval-expired" : "approval-refused");
+        if (approval.kind === "refused") return refusedBlocked(approval.reason);
         if (approval.kind === "cancelled") return blocked(approval.reason === "expired" ? "approval-expired" : "approval-cancelled");
         return blocked("approval-error");
       }

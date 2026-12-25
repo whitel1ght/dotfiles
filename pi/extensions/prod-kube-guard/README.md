@@ -106,11 +106,16 @@ normal call; `readOnly: true` is for scripts that only read.
    and kills the local process group on timeout, cancellation or overflow. Cancellation
    after launch cannot guarantee that remote work has stopped or undo writes already made.
 5. Only a fully captured exit-0 run returns stdout, fenced and labelled untrusted dev01
-   output. Stderr, raw errors, partial output and recognizable credential forms are
-   suppressed. Credential detection is heuristic, **not a guarantee**: scripts must not
-   print secrets. Denial, expiry, cancellation, no ready pod or failure stops the request;
-   do not retry through bash or a child. The lexical shell guard remains unchanged and
-   still blocks the dev01 exec shape from a model shell.
+   output. A failed run returns its classification (spawn failure, no exit code, or exit
+   N) and, when no recognizable credential form matches anywhere in the combined
+   stdout/stderr, a bounded 2,000-character tail of that combined output (so a Python
+   traceback is diagnosable); otherwise the output stays suppressed. A failed run is
+   never re-run automatically — a write script could otherwise execute twice. Credential
+   detection is heuristic, **not a guarantee**: scripts must not print secrets. A refused
+   card names its reason (not exactly option 1, deck wait failed, wrong card, duplicate
+   card) instead of one conflated message. Denial, expiry, cancellation, no ready pod or
+   failure stops the request; do not retry through bash or a child. The lexical shell
+   guard remains unchanged and still blocks the dev01 exec shape from a model shell.
 
 The tool has only fake-backed offline coverage; no real dev01 sign-in, kubectl, pod or
 DB has been exercised. It is not landed or live.

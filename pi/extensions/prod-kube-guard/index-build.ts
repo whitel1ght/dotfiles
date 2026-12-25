@@ -335,6 +335,8 @@ export type IndexChildExec = (req: {
 export type ChildExecResult = {
   readonly code: number | null;
   readonly stdout: string;
+  /** Captured only so a caller may show a bounded, credential-checked tail on failure. */
+  readonly stderr: string;
   readonly truncated: boolean;
   readonly timedOut: boolean;
   readonly cancelled: boolean;
@@ -344,6 +346,7 @@ export type ChildExecResult = {
 const EMPTY_EXEC: ChildExecResult = {
   code: null,
   stdout: "",
+  stderr: "",
   truncated: false,
   timedOut: false,
   cancelled: false,
@@ -456,6 +459,7 @@ export function createIndexChildExec(
         finish({
           code: exit.code,
           stdout: stdout.text,
+          stderr: stderr.text,
           truncated: stdout.truncated || stderr.truncated,
           timedOut: false,
           cancelled: false,
