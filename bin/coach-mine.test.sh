@@ -45,6 +45,7 @@ pm() { jq -cn --arg ts "$1" --argjson m "$2" '{type:"message", timestamp:$ts, me
   us 2026-10-14T07:20:00.000Z "new rule: always run the linter before every commit"
   us 2026-10-15T07:20:00.000Z "New rule: always run the linter before every commit!"
   us 2026-10-15T07:25:00.000Z "new rule: keep every commit message under seventy two characters wide"
+  us 2026-10-15T13:00:00.000Z "never deploy on friday afternoon under any circumstances"
   us 2026-10-14T07:21:00.000Z "never ever push to main without asking me first"
   us 2026-10-13T07:21:00.000Z "rebase the branch onto main and push it for review"
   us 2026-09-20T07:22:00.000Z "rebase the branch onto main and push it for review"
@@ -84,6 +85,7 @@ cat >"$FW/directions.md" <<'EOT'
 |---|---|---|---|---|---|
 | D-007 | Always run the linter before every commit | global | 2026-09-01 | claude | active |
 | D-008 | keep every commit message under seventy two characters wide | global | 2026-09-02 | claude | active |
+| D-009 | never deploy on friday afternoon under any circumstances | global | 2026-09-03 | claude — through: 2000-01-01 | active |
 EOT
 
 OUT=$(mine --date $D); RC=$?
@@ -114,6 +116,7 @@ assert_eq "yes" "$(yn "$g" '.samples|any(test("restates D-007"))')" "and notes t
 assert_eq "0" "$(jq '[.groups[]|select(.sig|test("push to main"))]|length' <<<"$OUT")" "a rule said once is not a group"
 g=$(jq -c '[.groups[]|select(.kind=="restated")|select(.samples[0]|test("seventy two"))]|.[0]' <<<"$OUT")
 assert_eq "1|high|yes" "$(f "$g" '[.count,.confidence,(.samples|any(test("restates D-008")))|tostring]|join("|")' | sed 's/true/yes/')" "a rule said once on the date that matches a standing direction is a group"
+assert_eq "0" "$(jq '[.groups[]|select(.sig|test("deploy on friday"))]|length' <<<"$OUT")" "an expired one-time direction is not an active restated match"
 
 echo "coach-mine — secret"
 g=$(jq -c '[.groups[]|select(.kind=="secret")|select(.evidence[0]|test("leak.md"))]|.[0]' <<<"$OUT")

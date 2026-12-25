@@ -319,11 +319,19 @@ def norm_rule(t):
 def directions():
     path = os.path.join(os.environ.get("FRICTION_WIKI", os.path.join(HOME, "wiki/work/friction")), "directions.md")
     rows = []
+    today = datetime.date.today().isoformat()
     try:
         with open(path, errors="replace") as fh:
             for line in fh:
                 c = [x.strip() for x in line.split("|")]
                 if len(c) > 6 and re.fullmatch(r"D-\d+", c[1]) and c[6] == "active":
+                    m = re.search(r"(?:^| — )through: (\S+)$", c[5])
+                    if m and re.fullmatch(r"\d{4}-\d{2}-\d{2}", m.group(1)):
+                        try:
+                            if datetime.date.fromisoformat(m.group(1)).isoformat() < today:
+                                continue
+                        except ValueError:
+                            pass
                     rows.append((c[1], norm_rule(c[2])))
     except OSError:
         pass

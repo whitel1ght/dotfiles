@@ -66,6 +66,16 @@ written.
   brief of work not yet dispatched, and a marker the user ticked themselves wins over the run state.
   Name the change in one line and continue. The one addition that is yours is the sprint fill
   (step 11 item 4), named in one line when it happens.
+- Before yielding, compare visible markers with current run state, agent notes, outstanding jobs,
+  decisions and inbox evidence. Report drift and the specific correction needed; re-read the line
+  before any correction, preserve the user's text and order, and never overwrite a user edit or
+  infer a cancellation. If evidence or ownership is uncertain, leave the marker unchanged. Before
+  yielding, run `day-agent drift <run-state-file>`; exit 1 means visible markers disagree with
+  tracking — reconcile.
+- Before yielding, recheck eligibility and capacity against the current plan and jobs; dispatch eligible
+  work in plan order if capacity permits, unless the user explicitly paused it. Otherwise state the
+  specific idle reason. User edits invalidate stale pending actions and decisions: re-read and
+  re-evaluate before acting on them, without inferring cancellation of running work or decisions.
 
 ## Write rules
 
@@ -135,15 +145,6 @@ written.
   item's key) instead of asking them to type it.
 - Each `bash` call is a new shell: set the variables a block uses (`T=$(date +%F)`, …) in that same
   call, or write literal values. Nothing set in an earlier call is still there.
-- Batch independent work: when a turn needs several reads, status checks or shell commands
-  that do not depend on each other, make them as multiple tool calls in the same assistant
-  message (Pi runs sibling calls concurrently) or combine them into one bash call. Do not
-  spend separate turns on independent checks. Keep dependent steps and edits to the same
-  file sequential; sibling calls run concurrently, so keep mutating calls sequential unless
-  the harness queues them.
-- Unknown CLI syntax: when a CLI tool or command's syntax is unknown, pair the call with a
-  local probe (`--help`, its skill or its docs) in the same turn instead of guessing and
-  retrying blindly.
 - On a wake (inbox message, agent completion, GitLab/Jira event), use the filenames and
   content carried in the wake packet; open the full inbox or result file only when the packet
   shows its truncation marker (`[+N chars: <filename>]` for inbox, `… (truncated)` for a
@@ -153,6 +154,10 @@ written.
   only consumed ranges, batch all ranges into one compress call, and never fold mid-step or
   to tidy up at the end of a turn; on a routine nudge leave the live range alone or fold only
   the consumed whole.
+
+Before triage, inbox processing or any diary edit, check for `~/wiki/diary/.agent/<date>.md` for today.
+`day-agent` exiting 3 means an old-format day. Only on a day with no agent file (including exit 3), read and follow
+`~/projects/dotfiles/claude/daily/templates/run-day-legacy.md` instead of the agent-file instructions below.
 
 ## 0. Start or resume
 
@@ -269,8 +274,8 @@ Record the priorities the user named (in the opening message or later) as the ru
 `priority:` header (step 2): their keys, comma-separated. While any of them is open, the priority
 lock (step 11) holds all other work.
 
-Get what you need for each auto item from the plan line (the ticket key), the repo from `day-agent mrs` or the run state's `mr=` (no agent file: from the
-MR links on the plan line), and `jira-issue <KEY>` (summary, status, assignee, description). If an item needs code work and you cannot tell the repo, class it `wait` and
+Get what you need for each auto item from the plan line (the ticket key), the repo from `day-agent mrs` or the run state's `mr=`,
+ and `jira-issue <KEY>` (summary, status, assignee, description). If an item needs code work and you cannot tell the repo, class it `wait` and
 file a decision (step 9) asking which one; the answer queues it as `auto`.
 
 Triage classifies; it does not re-plan. A line the user wrote keeps its content and its place, and a
@@ -279,6 +284,11 @@ row that disagrees with it says why in one line instead of changing the plan.
 Then wait for the user's go-ahead or edits.
 
 ## 2. Dispatch
+
+**Daily-action guard.** In a bash command that dispatches or acts on a plan item, put
+`# daily-action <KEY>` on its own line (add ` <D-n>` when acting on a decision card).
+For a D-n run `decide show <D-n>` alone first. The queue guard only checks marked daily-action lines
+and `decide add --key`; other bash is unguarded.
 
 First, only when the run state does not exist yet, create it (or promote provisional state as in step 0, preserving its external rows) and seed the watcher cursor at once,
 so the first watcher tick does not replay events from earlier today (a missing cursor means "since
@@ -299,6 +309,9 @@ If `changes-since` exits non-zero, tell the user in one line and carry on. Then 
 `priority:` is the priority lock's header (step 11): the keys the user named as today's priorities,
 comma-separated, `-` when none. Write the named keys at creation; the user naming priorities later
 updates the line.
+
+`pause:` is `pause: all|<keys>`, enforced at dispatch: `pause: all` pauses every item,
+`pause: <keys>` (comma-separated keys) pauses those items; no line or `-` pauses nothing.
 
 At most `max_agents` agents at once, ticket, review, review-round and fix agents included (pi's
 background dock shows them; `max_agents` is the run state's header and every dispatch path reads
@@ -376,7 +389,7 @@ has an `agent=<id>`:
    `stage` when the implementation agent is recorded. These fields are optional and ignored by the
    run-state reader.
 
-7. Set the diary line's marker to `[/]` (old format, no agent file: then run `~/.local/bin/diary-links ~/wiki/diary/$(date +%F).md`).
+7. Set the diary line's marker to `[/]`.
 8. End the turn. A `[pi-sub]` wake-up starts the next one when the agent finishes, fails, is
    stopped, or goes quiet for 10 minutes — it carries the result tail and path (open `result.md`
    only on `… (truncated)`); never wait, sleep or poll for it.
@@ -400,10 +413,9 @@ verdict line, counts and the whole review file, options `The agent posts it` (`T
 `glab api --method POST "projects/<urlencoded path>/merge_requests/<iid>/notes" -F "body=@<review file>"`,
 and for approve
 `glab api --method POST "projects/<urlencoded path>/merge_requests/<iid>/approve" -f sha=<reviewed sha>`
-(GitLab refuses when the author pushed since the review: the item goes back as a re-review); run `day-agent note <key> done "review posted"` (`"review posted, approved"`), tick `[X]` (old format: `· review posted` suffix,
-`· review posted, approved`), `needs_you=no`, apply the `memory:` block. On change: apply the note
+(GitLab refuses when the author pushed since the review: the item goes back as a re-review); run `day-agent note <key> done "review posted"` (`"review posted, approved"`), tick `[X]`, `needs_you=no`, apply the `memory:` block. On change: apply the note
 or send a fresh worker with the note, then a new decision. On post nothing:
-`day-agent note <key> done "review not posted, user's call"`, then `[X]` (old format: `· note: review not posted, user's call` suffix). Then Keep busy (step 11).
+`day-agent note <key> done "review not posted, user's call"`, then `[X]`. Then Keep busy (step 11).
 
 **When an approach agent reports** (and its id is still the item's `agent=`, otherwise ignore it,
 step 3): read the report and save it to `~/.local/state/run-day/scratch/approach-<key>.md`; set
@@ -442,10 +454,8 @@ An agent's report is a claim, not evidence. Before any `[X]`:
 All good: run `day-agent mr <key> <repo>!<iid> <url>`, apply the report's `memory:` block (step 4),
 and set `mr=` and `agent=-` on the run-state line. If the MR is still a draft (`.draft` in the MR
 call above), the line is not done: a draft means unfinished work, and this work is finished. Mark
-it `[/]`, run `day-agent note <key> progress "finished, shipping"` (old format:
-`· progress: finished, shipping`), and run the ship step below. Otherwise run
-`day-agent note <key> done "<evidence: merged <sha> (repo!iid), or why>"` and tick `[X]` (old
-format: with the MR suffix and link of the Markers rule). Either way, run Keep busy (step 11).
+it `[/]`, run `day-agent note <key> progress "finished, shipping"`, and run the ship step below. Otherwise run
+`day-agent note <key> done "<evidence: merged <sha> (repo!iid), or why>"` and tick `[X]`. Either way, run Keep busy (step 11).
 
 **Browser/UI verification before shipping.** A finished draft MR with browser-visible changes
 (dashboard/admin) is not ready for the ship step until a browser pass in the user's Chrome
@@ -490,12 +500,12 @@ follow it on that MR. It may run `mr-ship` for this MR, nothing else outside its
 A ticket has one top-level line on the plan, and never a second for a key already on the plan
 (put the new action on its line, or as a new child under it). Indented `  - [ ]` children under
 it are the ticket's steps. The tick guard and panel read only the parent, so the parent line keeps
-its own marker and evidence, and you keep the children true as well (2026-11-05, D-407): when a
+its own marker, and you keep the children true as well (2026-11-05, D-407): when a
 step is done, whoever did it (an agent's report, a posted reply or description, a merge, an
 answered decision, the user's word, or a check showing it already happened), tick that child
-`[X]` in the same turn you mark the parent (old format: with ` · <evidence>`; new format: the evidence
+`[X]` in the same turn you mark the parent (the evidence
 goes to the agent file, children are not guarded). A child that turns out not to apply gets `[>]`
-(old format: with `· note: <why>`; new format: `day-agent note <key> note "<why>"`). Never leave a done step unticked: start-day carries every
+(`day-agent note <key> note "<why>"`). Never leave a done step unticked: start-day carries every
 unticked child into tomorrow's plan.
 
 Markers: `[ ]` not started · `[/]` in progress · `[X]` done (an older `[x]` counts too) ·
@@ -510,20 +520,11 @@ kind one of `progress done note blocked with-you handed-back carried dismissed d
 <repo>!<iid> <url>`), where `<key>` is the line's `<!-- pN -->` id when it has one, else its
 lowercase ticket key. The plan line only changes its marker and its few words (what is next, for
 example `[/] ecfx-17482 N1 next`), stays under 100 characters, and carries no ` · `, no
-`[↗]` and no `[label]: url` definition. Edit one line at a time. To tick a top-level line, first run
+`[↗]` and no `[label]: url` definition. Use `day-agent mark <KEY> '<marker>' '<exact existing top-level line>'` for marker changes: exit 2 means stale, ambiguous or refused — re-read, never force; exit 3 means a legacy day — follow `run-day-legacy.md`. Edit only a line's few words with the Edit tool, one line at a time. To tick a top-level line, first run
 `day-agent note <key> done "<evidence: merged <sha> (repo!iid), deployed <tag>, or why it is done
 without a merge>"`, then write `[X]`: the `daily` extension refuses a top-level `[X]` with no `done`
 entry in that key's section — that refusal is correct, add the evidence, do not work around it. A
 `me` item you tick on the user's word gets the evidence `the user said: <what>`.
-`day-agent` exiting 3 means an old-format day, so use the old suffix rule instead.
-On a day with no agent file (`~/wiki/diary/.agent/<date>.md` missing) the old suffix rules apply
-instead, as follows. Old format: evidence goes after the first ` · ` on the line: an MR link,
-`merged`, or `note: <why>`; e.g. `· MR dashboard!2240  [↗][dashboard!2240]` or
-`· blocked: <reason>`. Links are trailing refs: the label stays plain text, the `[↗]` ref ends the
-line, and the URL sits once in a `[<repo>!<iid>]: <url>` definition just above
-`<!-- start-day:end -->`. An inline `[<repo>!<iid>](<url>)` is fine too: `diary-links` converts it.
-After every diary edit run `diary-links` (no output when fine). The old guard refuses a bare `[X]`
-too; a `me` item you tick on the user's word gets `· note: <what the user said>`.
 
 **Post-deploy verification contract.** When a change will be verified after deploy, at plan-step close file an obligation with `~/.local/bin/obligation add --key <KEY> --action "verify: measure <what, read how>; expected <what counts>; window <when/hours>; after <deploy evidence>" --owner run-day --trigger check:deployed --check-by <YYYY-MM-DD>`.
 `--check-by` is the first moment the measure is valid: the window's end, or the next morning for an off-peak measurement.
@@ -533,7 +534,7 @@ Deploy and any prod read still go through a decision card; the contract only rec
 Failed or wrong work: one retry with the configured complex model and complex thinking level
 (the same level again if it already ran with it): a fresh `worker` in the same
 worktree whose brief quotes the failure and names the earlier result file; `retries=1`,
-`agent=<new id>`. Second failure → `[!]` (new format: `day-agent note <key> blocked "<reason>"`; old format: `· blocked: <reason>`), `needs_you=yes` and `agent=-`
+`agent=<new id>`. Second failure → `[!]` (`day-agent note <key> blocked "<reason>"`), `needs_you=yes` and `agent=-`
 in the run state. The extension notifies the user when `needs_you` flips; you do not send anything
 yourself. Then run Keep busy (step 11).
 
@@ -643,8 +644,7 @@ reply, no acknowledgement and no decision, ever, also when the digest marks it a
    decision is still open: withdraw and close the old decision first. Then come back to step 5,
    which files a new decision for the revised reply.
    no → push and post nothing, leave the commits in the worktree, `needs_you=no`. Set the item `[!]`
-   and run `day-agent note <key> note "review round declined by user"` only if the user says to
-   (old format: a `· note: review round declined by user` suffix).
+   and run `day-agent note <key> note "review round declined by user"` only if the user says to.
 
 ## 6. Other events
 
@@ -707,7 +707,7 @@ Then:
 - `[daily-recheck] <N> item(s) due for a recheck: ...` (from the watcher, once per date, before the idle nudge): re-derive only the listed items: check the MR, the ticket, the inbox or the person named, then drop `waiting=` and `check=` or set the next `check`; do not re-derive any other item.
 - `[daily-event:info] ...` lines: no action. Mention them only if the user asks what changed.
 - Parking an item: record why in `waiting=` and, when the watcher cannot observe it (`decision`, `external-session`, `human-response`, `scheduled`, `release`), the date to look again in `check=YYYY-MM-DD`. Observable waits (`approval`, `merge`, `pipeline`) need no `check`: the event wake names them. Do not poll an item whose `check` is later than today; drop both fields when it resumes.
-- GitLab or Jira unavailable (5xx, timeout, connection refused; not 401/403/404) → no retry. Park the item with `waiting=scheduled`, `check=` tomorrow and `day-agent note <key> blocked "<service> down"`, run `wait-for <service> --detach --key <KEY>` (no-op if one is waiting) and move on. A sub-agent that hits it reports back; park its item the same way and set its `agent=` or `round=` to `-` (step 3). An item parked this way whose `wait-for` lock (`~/.local/state/wait-for/<service>.lock`, a pid that is a running `wait-for`) is gone was given up on: treat it as `gave up` (`needs_you=yes`, `day-agent note <key> blocked "<service> down"`; old format: `· blocked: <service> down`).
+- GitLab or Jira unavailable (5xx, timeout, connection refused; not 401/403/404) → no retry. Park the item with `waiting=scheduled`, `check=` tomorrow and `day-agent note <key> blocked "<service> down"`, run `wait-for <service> --detach --key <KEY>` (no-op if one is waiting) and move on. A sub-agent that hits it reports back; park its item the same way and set its `agent=` or `round=` to `-` (step 3). An item parked this way whose `wait-for` lock (`~/.local/state/wait-for/<service>.lock`, a pid that is a running `wait-for`) is gone was given up on: treat it as `gave up` (`needs_you=yes`, `day-agent note <key> blocked "<service> down"`).
 - `inbox: N new` → step 7.
 - `[daily-idle] no agent running: …` → step 11.
 - `[daily-plan] <N> new plan line…` (between turns, once per line with no run-state line) → step 11.
@@ -749,8 +749,7 @@ block. `decision` and `clarify` messages also carry `decision: D-<n>` and have n
    `handback`). Never downgrade an `[X]`.
 3. Apply by kind. On a new-format day (the agent file exists) every note, MR link and piece of
    evidence goes to the agent file and the plan line only changes its marker and its few words
-   (step 3); on a day with no agent file the old suffix rules of step 3 apply, as the old-format
-   lines below say. The *summary clip* is the summary's first sentence, ≤100 chars, ` · `→` - `.
+   (step 3). The *summary clip* is the summary's first sentence, ≤100 chars, ` · `→` - `.
    `<key>` is the line's `<!-- pN -->` id when it has one, else its lowercase ticket key (step 3).
    When the message has an `mr`, run `day-agent mr <key> <repo>!<iid> <url>` (new format) and the run-state `mr=` becomes `<group>/<repo>!<iid>` (from the url,
    as in step 5). A key with no run-state line (a `me` item, or one added later): skip every
@@ -760,22 +759,18 @@ block. `decision` and `clarify` messages also carry `decision: D-<n>` and have n
      what cannot be checked (no worktree, no MR) to the user as unverified. Passes or cannot run:
      run `day-agent note <key> done "<evidence: merged <sha> (repo!iid), or the summary clip>"`
      first, then tick `[X]`, leaving the few words as they are (the evidence lives in the agent
-     file). Old format: `[X]` with
-     `· MR <repo>!<iid>  [↗][<repo>!<iid>]` when `mr` is set, else `· note: <summary clip>`
-     (replacing any `· with you:` / `· progress:` suffix). Either way `owner=main`,
+     file). Set `owner=main`,
      `needs_you=no`. A check fails: no tick, keep `[/]`, `needs_you=yes`, tell the user what
      failed (no agent to retry).
    - `progress` → `[/]` and `day-agent note <key> progress "<summary clip>"` (`day-agent note <key>
      with-you "<KEY>"` while the owner is external); the few words may change to what is next;
-     `owner` stays. Old format: a `· progress:` suffix with the summary clip (after the with-you
-     suffix when the owner is external). A line already `[X]` is left entirely as it is.
+     `owner` stays. A line already `[X]` is left entirely as it is.
    - `handback` → only from an external owner with this evidence, and only while no provisional/regular ownership conflict blocks the key (blocked disputed keys stay blocked; tell the user): `owner=main`, `agent=-`, `needs_you=no`, marker `[ ]`,
-     `day-agent note <key> handed-back "<summary clip>"` (old format: suffix
-     `· handed back: <summary clip>`); tell the user it was re-queued. It goes back into the dispatch
+     `day-agent note <key> handed-back "<summary clip>"`; tell the user it was re-queued. It goes back into the dispatch
      queue (step 2) in plan order; when dispatched, refill the brief and append the message body
      as `## Hand-back note`. If `test -d <worktree>` fails, take the branch from the hand-off note
      or the MR's `source_branch` and `wt add <repo> <KEY> <branch>`; no branch found → `[!]` with `day-agent note <key> blocked "worktree is gone and the branch was
-     not found"` (old format: `· blocked: …` on the line), `needs_you=yes`, tell the user.
+     not found"`, `needs_you=yes`, tell the user.
      A `handback` for a key not on the plan, or with an empty key: tell the user, apply only its
      memory block.
    - `decision` and `clarify` make no diary change and no Unplanned line, whatever the key.
@@ -790,7 +785,7 @@ block. `decision` and `clarify` messages also carry `decision: D-<n>` and have n
    - `clarify` → answer with `decide reply <id> "<answer>"` (look it up first: code, MR, ticket;
      a cheap `researcher` subagent may help). Nothing in the thread but `<id>: answered your
      question`.
-   - `service` ending `gave up` → every item parked on that outage (`waiting=scheduled` and the agent-file note `blocked "<service> down"`; old state files: `waiting=<service>`) loses `waiting=` and `check=`, gets `needs_you=yes`, `[!]` and `day-agent note <key> blocked "<service> down"` (old format: `· blocked: <service> down` on the diary line); no resume. Otherwise every item parked on that outage loses `waiting=` and `check=` and resumes where it stopped (re-dispatch into its worktree, or redo the failed check), with no diary line change. No Unplanned line, no memory block; `mv` to `inbox/done/$T/`.
+   - `service` ending `gave up` → every item parked on that outage (`waiting=scheduled` and the agent-file note `blocked "<service> down"`) loses `waiting=` and `check=`, gets `needs_you=yes`, `[!]` and `day-agent note <key> blocked "<service> down"`; no resume. Otherwise every item parked on that outage loses `waiting=` and `check=` and resumes where it stopped (re-dispatch into its worktree, or redo the failed check), with no diary line change. No Unplanned line, no memory block; `mv` to `inbox/done/$T/`.
    - `offplan`, or `done` / `progress` for a key not on the plan or an empty key → one line
      under `**Unplanned**`, the last group, immediately above `<!-- start-day:end -->`; when the
      group does not exist yet, create it in the same edit (oldText `<!-- start-day:end -->`):
@@ -809,15 +804,11 @@ block. `decision` and `clarify` messages also carry `decision: D-<n>` and have n
      <done|progress> "<evidence: merged <sha> (repo!iid), or the summary clip>"`, written before an
      `[X]` (the key is the `pN` id for a keyless line). No run-state line. The same key already has an
      Unplanned line: update it instead. An `offplan` whose key is on the plan means the plan changed
-     after it was written: treat it as `progress`. Old format: the line is
-     `- [X] <key> <summary clip, 80 chars> · <evidence>`, the evidence is `MR <repo>!<iid>
-     [↗][<repo>!<iid>]` when `mr` is set, else `note: <summary clip>`, and the link definition sits
-     above `<!-- start-day:end -->`.
+     after it was written: treat it as `progress`.
    - A second message for the same key is handled in file order, each in full: the later marker and
      evidence win, except never downgrade `[X]`; both memory blocks are applied.
 4. Apply the memory block (step 4; not for `service`, `decision` or `clarify`), then `mv` the file to
-   `inbox/done/$T/` (today's date, not the message's). Old format (no agent file): run `diary-links`
-   before the `mv`.
+   `inbox/done/$T/` (today's date, not the message's).
 
 Only file it after steps 3 and 4 both succeeded. On failure, leave the file in place and tell the user —
 never retry in a loop. When the queue is empty, print one line per message: file name, what
@@ -945,8 +936,7 @@ state's header), fill the free slots in this order:
 2. Open children, in plan order, under every open item whatever its class. First tick each child
    that is already done (check its MR, pipeline, Slack or Jira state and the item's agent
    section, `day-agent show <key>`, where progress notes live;
-   exit 1 means no notes yet, not an error; old format: the parent's `· progress:`
-   suffix; step 3). Then, for each child still open: unless it is a merge in the UI or direct
+   exit 1 means no notes yet, not an error; step 3). Then, for each child still open: unless it is a merge in the UI or direct
    communication with a teammate, an agent works it (draft a reply, a description or a follow-up
    ticket, fix code, run a check, prepare and run a deploy or release step), dispatched as step 2,
    the brief naming that child as the task. A child that changes no code needs no worktree and no
@@ -981,9 +971,7 @@ jt --list -u
    name. Take as many as there are free slots. For each: add
    `- [ ] <key> <summary>` under a `**From the sprint**` group (create it after the last group,
    above the end marker `<!-- start-day:end -->`), run `day-agent note <key> note "sprint: yours"`
-   (or `unassigned`) (old format: a `(sprint: yours|unassigned)` suffix on the line, and the group
-   goes above the `[<repo>!<iid>]: <url>` definitions), track it `class=auto`, and dispatch it as
-   step 2.
+   (or `unassigned`), track it `class=auto`, and dispatch it as step 2.
    - An unassigned ticket is not the user's yet: add `## Not yours yet` to its brief with
      `Commit locally; do not push and do not open an MR.`, and file a decision (step 9):
      `Take <KEY> from the sprint?` with options `The agent takes it` (assigns it in Jira; the agent
@@ -994,11 +982,10 @@ jt --list -u
      and start a fresh `worker` in its
      worktree to push and open the Draft MR. On `Leave it` (the user's word, so a dismissal): stop
      the agent, run `day-agent note <key> dismissed "the user chose Leave it: left in the sprint"`
-     and mark the line `[-]` (old format: `[>]` with a `· note: left in the sprint` suffix).
+     and mark the line `[-]`.
      Its report before `Take it` (also from the Wake check): run step 3's diff and test checks
      without the MR and pipeline parts, since there is none yet. Passing: `agent=-`, the line `[/]` and
-     `day-agent note <key> progress "ready locally, waiting on Take it"` (old format: a
-     `· ready locally, waiting on Take it` suffix; no tick, no retry); the fresh worker after
+     `day-agent note <key> progress "ready locally, waiting on Take it"` (no tick, no retry); the fresh worker after
      `Take it` pushes and opens the Draft MR, and its report gets the full step 3.
    - `jt` fails: say so in one line and try again at the next Keep busy.
 5. Nothing in steps 1-4: Finish (step 8), naming what each step found empty.

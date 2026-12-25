@@ -85,6 +85,7 @@ for agent in "$DIR"/../pi/agents/*.md; do
 done
 
 for brief in "$DIR"/daily/templates/*.md; do
+  case "$brief" in */run-day-legacy.md) continue ;; esac
   doc=$(tr '\n' ' ' < "$brief" | tr -s ' ')
   has "$doc" "Batch independent tool calls" "$(basename "$brief"): brief carries the batching rule"
   has "$doc" "Unknown CLI syntax" "$(basename "$brief"): brief carries the unknown-CLI probe rule"
@@ -116,6 +117,8 @@ has "$duplo" "line for me to type in this session after answering" "Claude auto 
 
 echo "CLAUDE.md — mockups are proposals, Chrome is the browser (insights 2026-11-11)"
 evidence=$(section "$MD" "Evidence")
+has "$evidence" "verify the authoritative outcome, not merely an attempt" "completion claims require verified outcomes"
+has "$evidence" "uncertainty or failure when it cannot be verified" "unverified outcomes are reported"
 has "$evidence" "A mockup or design is a proposal, not a decision" "mockup details are not decisions"
 has "$evidence" "under open questions, with whose mockup it is" "they are listed with their source"
 browser=$(section "$MD" "Browser")

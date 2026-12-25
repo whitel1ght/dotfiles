@@ -61,7 +61,7 @@ if [ -x "$FRICTION_LEDGER_BIN" ]; then
   [ -z "$directions" ] || dir_text="
 
 ## Standing directions
-Rules the user gave in earlier sessions, active until retired. Follow them.
+Rules the user gave in earlier sessions. Follow them.
 $directions"
 fi
 

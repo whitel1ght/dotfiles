@@ -85,6 +85,17 @@ For one period with `from`, `to`, `id`, `level`:
 
    > Write the `<level>` review `<id>` (<from> to <to>) for the user's own retrospective. Read `~/wiki/AGENTS.md` and `~/wiki/work/_templates/review-<level>.md` first and follow the template's section headings and order. Do not write frontmatter, a title or a Numbers section: the parent session adds them. Read these inputs: <paths>. The numbers are already written in `<R>/numbers-<id>.md`: do not state any count that is not in that file or in the inputs you can count directly. Output only these sections, with these exact `## ` headings, in this order: **Shipped** (MRs as markdown links, `[repo!iid](url)`, only those in the `done_mr_links` or `merged_mrs` of the stats below), **Per project** (one short paragraph each for ecfx, epicmax, personal where there is anything), **Decisions** (one line each; every line links its decision file or is omitted), **Carry-over & time sinks** (items deferred two or more times, and where time went, from the stats below), **Brag bullets** (3 to 7, impact-phrased: what changed for whom). Every MR link anywhere in the file must appear in the `daily-stats` output below or in a decision or log file you were given: never construct a link. When there are no inputs at all, still write every section, each as `Nothing this period.`; do not ask or stop. Plain, specific, no filler; every claim traceable to an input. Never write anything under `~/wiki`. Write the result to `<R>/review-<id>.md` and reply with only that path. Repeat-deferred items and MR links from `daily-stats`: <the `repeat_deferred`, `done_mr_links` and `merged_mrs` fields of STATS>.
 
+   **Month only**, before assembly, this session runs `~/projects/dotfiles/bin/pi-insights <id>`
+   (resolved calendar month, not its week children). Add `### Pi daily Insights` under Carry-over
+   & time sinks in the scratchpad draft. Give observed dates vs calendar days, split sessions,
+   gaps and exclusions. Separate human intervention candidates from automation and injected events;
+   neither repeated prompts nor errors prove corrections. Cross-check sequences (e.g. consecutive
+   failures vs next-result success) against dated logs, decisions and weekly outcomes. Call friction
+   recurring only on at least two distinct dates. Rank supported **keep / cut / add / enforce**
+   proposals by impact and recurrence, citing dates, counts with denominators, counterevidence,
+   confidence and a concrete next-month check. No keyword verdicts or quotas. If unavailable or
+   unsupported, state the gap instead. Never copy transcript text or arguments or change rules.
+
 4. On the wake-up, assemble and check. The review's shape is fixed by
    `~/wiki/work/_templates/review-<level>.md` (plan-wiki Task 3): frontmatter, then
    `# {{period}} review`, then `## Numbers`, then the five sections. This session fills the
@@ -128,4 +139,4 @@ When a regenerated review is identical to the committed one, nothing to commit i
 and go on.
 
 If `qmd` fails, say so in one line and still commit. Print the path of the requested
-review and its Brag bullets.
+review and its Brag bullets. For a requested month also show Pi daily Insights.

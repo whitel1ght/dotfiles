@@ -414,6 +414,21 @@ test("directions: injects the rendered rules, cached until the file changes", ()
   directionsCleanup(root);
 });
 
+test("directions: refreshes at local midnight without a file change", () => {
+  const { root, file, counter } = directionsSandbox('#!/bin/sh\necho x >> "$COUNTER"\necho "- rule"\n');
+  writeFileSync(file, "x");
+  mock.timers.enable({ apis: ["Date"], now: new Date(2026, 10, 11, 23, 59) });
+  try {
+    directionsSection();
+    mock.timers.tick(120_000);
+    directionsSection();
+    assert.equal(calls(counter), 2);
+  } finally {
+    mock.timers.reset();
+    directionsCleanup(root);
+  }
+});
+
 test("directions: missing file, missing script or failing script inject nothing", () => {
   const { root, file, bin } = directionsSandbox("#!/bin/sh\necho '- r'\n");
   assert.equal(directionsSection(), null, "no directions file");

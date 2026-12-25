@@ -81,6 +81,8 @@ Global instructions applied across all projects. Keep this short — project-lev
 - Before saying something does not exist, check every path it could come in by (e.g. the
   legacy Vue 2 → Segment → Mixpanel path, not only the current one).
 - Label unverified claims as hypotheses. Fact-check an analysis draft before presenting it.
+- Before claiming completion, verify the authoritative outcome, not merely an attempt; report
+  uncertainty or failure when it cannot be verified.
 - A mockup or design is a proposal, not a decision: in a plan, contract or summary, list what
   comes only from a mockup under open questions, with whose mockup it is, until someone
   confirms it.

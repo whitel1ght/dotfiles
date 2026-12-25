@@ -10,12 +10,13 @@ export type Route = "ticket" | "approach" | "review" | "round" | "child";
 export type Reservation = { call: string; key: string; route: Route; revision: string; id?: string; recorded?: boolean; rework?: boolean };
 export type QueueInput = {
   today: string; diary: string; state: string; provisional: string; notes?: string;
+  mode?: "v1" | "v2"; observedPlan?: string;
   reservations?: Reservation[]; running?: { id: string; label: string }[]; finished?: string[];
   approved: boolean; pool: string[]; gates?: string[]; approaches?: Record<string, string>; models?: DailyModels;
 };
 type Candidate = {
   key: string; route: Route; label: string; role: "worker" | "researcher"; model: string | undefined;
-  revision: string; blocked: string; reason: string; run: Row | undefined; text: string;
+  revision: string; blocked: string; reason: string; actionBlock: string; aliases: string[]; run: Row | undefined; text: string;
 };
 export type Queue = ReturnType<typeof reconcileQueue>;
 
@@ -131,11 +132,14 @@ export function reconcileQueue(input: QueueInput) {
   const all = [...runs, ...pre];
   const external = new Set(all.filter(r => r.owner?.startsWith("external:")).flatMap(r => [r.key, r.owner.slice(9).toLowerCase()]));
   const header = (name: string) => {
-    const lines = state.split("\n").filter(l => l.startsWith(name + ":"));
-    return lines.length === 1 ? lines[0].slice(name.length + 1).trim().toLowerCase() : "";
+    const re = new RegExp(`^[ \\t]*${name}:`, "i");
+    const lines = state.split("\n").filter(l => re.test(l));
+    return lines.length === 1 ? lines[0].replace(re, "").trim().toLowerCase() : "";
   };
   const capRaw = header("max_agents");
   const cap = /^\d+$/.test(capRaw) ? Number(capRaw) : NaN;
+  const pauseRaw = /^[ \t]*pause:/im.test(state) ? header("pause") : "-";
+  const paused = pauseRaw === "-" ? [] : pauseRaw.split(",").map(k => k.trim());
   const priorityRaw = header("priority");
   const priority = priorityRaw === "-" ? [] : priorityRaw.split(",").map(k => k.trim());
   const plan = items.map(item => {
@@ -143,7 +147,8 @@ export function reconcileQueue(input: QueueInput) {
     const mrs = mrKeysOf(item.line);
     const [mr] = mrs;
     const reviewKey = mr ? mr.replaceAll("-", "").replace("!", "-").toLowerCase() : "";
-    const aliases = [...new Set([ticket, itemKey(item), ticket ? "" : reviewKey, ticket ? "" : mr].filter(Boolean))];
+    const review = !ticket || /^review\b/i.test(item.text) || runs.some(r => r.key === reviewKey && r.cls === "review");
+    const aliases = [...new Set([ticket, itemKey(item), review ? reviewKey : "", review ? mr : ""].filter(Boolean))];
     const matches = runs.filter(r => aliases.includes(r.key));
     const key = matches[0]?.key || aliases[0] || `#${item.index + 1}`;
     return { item, aliases, key, matches, open: " /!".includes(item.marker) };
@@ -174,6 +179,8 @@ export function reconcileQueue(input: QueueInput) {
   else if (!state || !input.approved || /^triage[=:]/m.test(state)) error = "triage/go-ahead required";
   else if (stateHeader !== `# run-day ${today}` || !Number.isSafeInteger(cap) || cap < 1 ||
     !priorityValid || priority.some(k => !plan.some(p => p.aliases.includes(k)))) error = "check date, max_agents or priority";
+  else if (pauseRaw !== "all" && paused.some(k => !keyPattern.test(k) || !plan.some(p => p.aliases.includes(k))))
+    error = "check pause header";
   else if (stateRows.malformed || preRows.malformed || stateRows.duplicateKey || preRows.duplicateKey ||
     !stateRows.parsed.every(r => r.valid) || !preRows.parsed.every(r => r.valid) ||
     pre.some(r => !r.owner.startsWith("external:")) || provisional && !pre.length ||
@@ -182,7 +189,7 @@ export function reconcileQueue(input: QueueInput) {
   let unclassified = false;
   const candidates: Candidate[] = plan.map(({ item, aliases, key, matches, open }) => {
     const [run] = matches;
-    const route = routeFor(run);
+    const route = input.mode === "v1" && run?.cls === "steps" ? "child" : routeFor(run);
     const role: Candidate["role"] = route === "approach" ? "researcher" : "worker";
     const label = key.toUpperCase() + (route === "approach" ? "-approach" : "");
     const model = resolveModels(models, pool)[dispatchRole(route, run)];
@@ -191,40 +198,48 @@ export function reconcileQueue(input: QueueInput) {
     const side = aliases.some(k => external.has(k));
     const ambiguous = matches.length > 1 || plan.some(p => p.item !== item && p.aliases.some(k => aliases.includes(k)));
     const reason = side ? (run?.owner === "main" ? "reservation conflict" : "external") : ambiguous ? "ambiguous key" :
-      !open ? "closed" : !aliases.length ? "assign pN" : !run ? "triage" : run.owner !== "main" ? "ownership" : "";
+      !open ? "closed" : !aliases.length ? "assign pN" : !run ? "triage" : run.owner !== "main" ? "ownership" :
+      pauseRaw === "all" || paused.some(k => aliases.includes(k)) || run.waiting === "paused" ? "paused" :
+      locked && !priority.some(k => aliases.includes(k)) ? "priority lock" : "";
     const held = reservations.some(h => aliases.includes(h.key));
     const running = input.running?.some(r => aliases.some(k => [k, `${k}-approach`].includes(r.label?.toLowerCase() ?? "")));
     const latest = aliases.map(k => notes.get(k)?.filter(e => e.kind !== "mr").at(-1)?.kind ?? "").filter(Boolean);
-    const evidence = latest.some(kind => ["done", "dismissed", "blocked", "with-you"].includes(kind));
+    const evidence = latest.some(kind => ["done", "dismissed", "deferred", "blocked", "with-you"].includes(kind));
+    const changed = input.observedPlan !== undefined && (!input.observedPlan.split("\n").includes(item.line) ||
+      childrenOf(input.observedPlan, item.line) !== children);
+    // A decision may itself clear needs_you or waiting=decision. Neither is permission to launch.
+    const actionBlock = reason || error || (changed ? "plan changed; read today's full plan and reconcile the brief and pending decisions" :
+      item.marker === "!" ? "blocked" : evidence ? "reconcile diary evidence" :
+      run.waiting && run.waiting !== "decision" || run.check && run.waiting !== "decision" ? "waiting" : "");
     const parent = /^(?:[a-z]+-\d+\s+)?(?:merge|ship|deploy|release)\b/i.test(item.text);
-    let blocked = reason || error;
+    let blocked = actionBlock;
+    if (blocked === "waiting" || !blocked && (run.waiting || run.check))
+      blocked = `waiting ${[run.waiting, run.check].filter(Boolean).join(" ")}`;
     if (!blocked) {
-      if (locked && !priority.some(k => aliases.includes(k))) blocked = "priority lock";
-      else if (run.agent || run.round || held || running) blocked = "outstanding";
-      else if (run.waiting || run.check) blocked = `waiting ${[run.waiting, run.check].filter(Boolean).join(" ")}`;
+      if (run.agent || run.round || held || running) blocked = "outstanding";
       else if (run.needsYou) blocked = "needs user";
-      else if (item.marker === "!") blocked = "blocked";
-      else if (parent) blocked = "parent only; check release rules";
-      else if (evidence) blocked = "reconcile diary evidence";
+      else if (parent && route !== "child") blocked = "parent only; check release rules";
+      else if (input.mode === "v1" && route === "review") blocked = "";
+      else if (input.mode === "v1" && route === "ticket" && !run.stage && run.cls === "auto" && !openChild(children)) blocked = "";
       else blocked = stageBlock(run, route, item.marker === "/", children, input.gates);
     }
     if (!blocked && unclassified) blocked = "triage earlier line";
-    if (!blocked && !model) blocked = "no live worker";
+    if (!blocked && !model && input.mode !== "v1") blocked = "no live worker";
     if (open && !side && (!run || ambiguous || blocked === "classify simple or approach")) unclassified = true;
-    return { key, route, label, role, model, revision, blocked, reason, run, text: item.text };
+    return { key, route, label, role, model, revision, blocked, reason, actionBlock, aliases, run, text: item.text };
   });
   // Keep busy order: queued items in plan order, then open children in plan order.
   const ordered = candidates.filter(c => !c.blocked).sort((a, b) => Number(a.route === "child") - Number(b.route === "child"));
   const eligible = ordered.slice(0, free);
   const settled = (c: Candidate) => {
-    if (["closed", "external", "priority lock"].includes(c.blocked)) return true;
+    if (["closed", "external", "paused", "priority lock"].includes(c.blocked)) return true;
     if (!c.blocked.startsWith("waiting ") || !c.run || !waits.has(c.run.waiting)) return false;
     const checkOk = c.run.check === "" || validDate(c.run.check);
     if (!checkOk) return false;
     return observableWaits.has(c.run.waiting) || c.run.check !== "";
   };
   const idle = !error && !due.length && !occupied.size && !openChild(block ?? "") && candidates.every(c => c.reason !== "reservation conflict" && settled(c));
-  return { error, candidates, eligible, reservations, due, free, idle, external: [...external].sort(), occupied: occupied.size };
+  return { error, candidates, eligible, reservations, due, free, idle, external: [...external].sort(), occupied: occupied.size, pauseAll: pauseRaw === "all" };
 }
 
 export function queueText(q: Queue, dry = false) {
@@ -244,6 +259,6 @@ export function queueText(q: Queue, dry = false) {
 export function resultCurrent(q: Queue, id: string) {
   if (typeof id !== "string" || !/^[\w-]+$/.test(id) || q.error) return false;
   const hold = q.reservations.find(h => h.id === id);
-  return q.candidates.some(c => !c.reason && c.run && (c.run.agent === id || c.run.round === id) &&
+  return q.candidates.some(c => !c.actionBlock && c.run && !c.run.needsYou && !c.run.waiting && (c.run.agent === id || c.run.round === id) &&
     (!hold || hold.key === c.key && hold.revision === c.revision && c.run[hold.route === "round" ? "round" : "agent"] === id));
 }

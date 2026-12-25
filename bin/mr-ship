@@ -101,7 +101,35 @@ if [ "$dry" -eq 1 ]; then
     echo "${cmd[*]}"
     exit 0
 fi
-"${cmd[@]}" || exit
+endpoint="projects/${repo//\//%2F}/merge_requests/$iid"
+before="$(glab api "$endpoint")" || { echo "mr-ship: cannot read authoritative state of $repo!$iid; no update made" >&2; exit 1; }
+if ! jq -e --arg iid "$iid" --arg me "$me" '
+    (.iid | tostring) == $iid and (.project_id | type == "number" and . > 0) and
+    .state == "opened" and .author.username == $me and
+    (.sha | type == "string" and test("^[0-9a-f]{40}$"))
+' <<<"$before" >/dev/null; then
+    echo "mr-ship: authoritative state of $repo!$iid is invalid or changed; no update made" >&2; exit 1
+fi
+head="$(jq -r .sha <<<"$before")"
+project_id="$(jq -r .project_id <<<"$before")"
+"${cmd[@]}"
+status=$?
+if [ "$status" -ne 0 ]; then
+    echo "mr-ship: update failed; $repo!$iid may be partially changed, not verified; Jira not moved" >&2; exit "$status"
+fi
+if ! after="$(glab api "$endpoint")"; then
+    echo "mr-ship: cannot verify $repo!$iid after update; it may be partially changed; Jira not moved" >&2; exit 1
+fi
+if ! jq -e --arg iid "$iid" --arg project "$project_id" --arg me "$me" --arg head "$head" --arg reviewers "$REVIEWERS" '
+    (.iid | tostring) == $iid and (.project_id | tostring) == $project and
+    .state == "opened" and .draft == false and .author.username == $me and .sha == $head and
+    ([.assignees[]?.username] | index($me) != null) and
+    ([.reviewers[]?.username] as $actual | ($reviewers | split(",")) | all(. as $r | $actual | index($r) != null))
+' <<<"$after" >/dev/null; then
+    echo "mr-ship: verification failed for $repo!$iid after update; it may be partially changed; Jira not moved" >&2; exit 1
+fi
+view="$after"
+echo "mr-ship: verified $repo!$iid ready at $head, assigned to $me with all reviewers requested"
 
 # The MR is ready, so its ticket is In MR (ticket-move: only my own, only forward). Jira
 # failing does not fail the ship; sync-tickets catches the miss at end of day.

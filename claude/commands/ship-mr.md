@@ -45,6 +45,8 @@ Only when no finding is left unfixed and all checks are green:
 an MR that is merged, closed or not yours, and one whose review from step 2 is not recorded or
 whose reviewed commit has left the MR's history. Fixes pushed on top are fine; a rewritten history
 needs step 2 again. Reading the diff yourself is not a review, and `--no-review` is the user's alone.
+After the update it verifies remote state, the unchanged head, assignment and all reviewers before
+moving Jira. On failure it may have partially changed the MR: report the error and do not retry blindly.
 
 A dependency is never a reason to stay in draft. Before `mr-ship`, when the MR waits on another
 MR, a deploy or a release, put one line at the top of its description:
@@ -62,4 +64,5 @@ report.
 ## 6. Report
 
 Per MR: link, findings fixed (count by severity), checks run and result, pushed head SHA,
-and either "shipped" or "left in draft: <the unfinished work>".
+and either "shipped" only after `mr-ship` verifies success, "left in draft: <the unfinished work>"
+when known, or "ship unverified: <error; MR may be partially changed>" on update or verification failure.

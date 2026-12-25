@@ -10,7 +10,7 @@ import { queueText, reconcileQueue, resultCurrent, validReservation, type Reserv
 import { assessHandoff, cancelAdvice, decideAdvice, deliverAdvice, emptyAdvice, parseConsultTask, requestConsult, validAdviceState, CONSULT_CAP, type AdviceState } from "./advice.ts";
 import { listAgents, readExit, stateDir } from "../pi-sub/state.ts";
 import { agentPath, itemKey } from "./mod/agentfile.ts";
-import { extractBlock, parseItems } from "./mod/diary.ts";
+import { extractBlock, mrKeysOf, parseItems, ticketKey } from "./mod/diary.ts";
 import { applyEdit, checkTicks, denyMessage, isTodaysDiary } from "./mod/guard.ts";
 import type { OnBlock } from "./mod/guard.ts";
 import { messageFiles } from "./mod/inbox.ts";
@@ -229,11 +229,11 @@ function readApproaches(p: Paths) {
   return out;
 }
 
-function readQueue(p: Paths, session: string, pool: string[], reservations: Reservation[], approved: boolean, gates: string[], models: DailyModels) {
+function readQueue(p: Paths, session: string, pool: string[], reservations: Reservation[], approved: boolean, gates: string[], models: DailyModels, mode: DayMode = "v2", observedPlan?: string) {
   const agents = listAgents().filter(m => m.owner_session === session);
   return reconcileQueue({ today: p.today, diary: readIfExists(p.diary), state: readIfExists(p.runState),
     provisional: readIfExists(join(p.stateDir, `${p.today}.pre-run.md`)), notes: readIfExists(agentPath(p.diary)),
-    pool, reservations, approved, gates, approaches: readApproaches(p), models,
+    pool, reservations, approved, gates, approaches: readApproaches(p), models, mode, observedPlan,
     running: agents.filter(m => !readExit(m.id)).map(m => ({ id: m.id, label: m.label })),
     finished: reservations.flatMap(h => h.id && readExit(h.id) ? [h.id] : []) });
 }
@@ -330,14 +330,15 @@ let directionsCache: { key: string; text: string } | null = null;
 
 /**
  * The standing directions friction-ledger renders from ~/wiki/work/friction/directions.md,
- * cached until the file's mtime changes. A missing file or script, or a failing one,
+ * cached until the file's mtime or local date changes. A missing file or script, or a failing one,
  * is no section and never an error.
  */
 export function directionsSection(): string | null {
   const file = join(process.env.FRICTION_WIKI ?? join(homedir(), "wiki/work/friction"), "directions.md");
   let key: string;
   try {
-    key = `${file}:${statSync(file).mtimeMs}`;
+    const now = new Date();
+    key = `${file}:${statSync(file).mtimeMs}:${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
   } catch {
     directionsCache = null;
     return null;
@@ -359,7 +360,7 @@ export function directionsSection(): string | null {
     directionsCache = {
       key,
       text: text
-        ? `## Standing directions\nRules the user gave in earlier sessions, active until retired. Follow them.\n${text}`
+        ? `## Standing directions\nRules the user gave in earlier sessions. Follow them.\n${text}`
         : "",
     };
   }
@@ -823,6 +824,8 @@ export default function daily(pi: ExtensionAPI) {
     catch { ui?.notify?.("Daily outcome not recorded", "warning"); }
   };
   let reservations: Reservation[] = [];
+  let observedPlan = "";
+  const shown = new Map<string, { key: string; revision: string; card: string }>();
   let approved = false;
   let advice: AdviceState = emptyAdvice();
   const pendingConsult = new Map<string, string>(); // toolCallId -> cacheKey
@@ -834,11 +837,12 @@ export default function daily(pi: ExtensionAPI) {
   const pendingReviewGates = new Map<string, string>(); // toolCallId -> MR gate consumed at launch
   const pendingVerified = new Map<string, string[]>(); // toolCallId -> guarded diary tick keys
   const saveQueue = () => {
-    if (active?.mode !== "v2") return;
+    if (!active) return;
     pi.appendEntry("daily-queue", { date: active.date, session, segment: active.segment, approved, reservations });
   };
-  const queue = (pool: string[] = []) => {
-    const q = readQueue(paths(), session, pool, reservations, approved, [...gates], config);
+  const queue = (pool: string[] = [], checkPlan = false) => {
+    const q = readQueue(paths(), session, pool, reservations, active?.mode === "v1" || approved, [...gates], config,
+      active?.mode, checkPlan ? observedPlan : undefined);
     if (JSON.stringify(q.reservations) !== JSON.stringify(reservations)) {
       reservations = q.reservations;
       saveQueue();
@@ -864,7 +868,8 @@ export default function daily(pi: ExtensionAPI) {
   const configure = async (ctx: ExtensionContext, mode: DayMode, prior: DayControl | undefined) => {
     if (selecting) throw new Error("Profile selection in progress");
     const p = paths();
-    const restored = mode === "v2" ? readSavedQueue(ctx, p.today, session) : undefined;
+    const restored = readSavedQueue(ctx, p.today, session);
+    const plan = extractBlock(readIfExists(p.diary)) ?? "";
     const next = loadDailyModels(join(dotfilesTop(), "pi", "daily-models.json"), mode === "v2" ? v2Defaults : defaults);
     const model = ctx.modelRegistry.getAvailable().find((m) => `${m.provider}/${m.id}` === next.orchestrator);
     if (!model) throw new Error(`orchestrator ${next.orchestrator} is unavailable or unauthenticated`);
@@ -899,10 +904,11 @@ export default function daily(pi: ExtensionAPI) {
     gates.clear();
     pendingReviewGates.clear();
     pendingVerified.clear();
+    observedPlan = plan;
+    shown.clear();
+    // Jobs survive profile switches. Only advice and approval are segment-specific.
+    reservations = restored?.reservations ?? [];
     if (mode === "v2") {
-      // Intentionally keep reservations across segments: a job launched before rollback may
-      // still be running, so it stays fail-closed until reconciled. Only advice records are segmented.
-      reservations = restored?.reservations ?? [];
       approved = !!restored && restored.segment === control.segment && restored.approved;
       saveQueue();
       const savedAdvice = readSavedAdvice(ctx, p.today, session);
@@ -1297,7 +1303,16 @@ export default function daily(pi: ExtensionAPI) {
   });
 
   pi.on("tool_result", (event) => {
-    if (active?.mode !== "v2") { pendingVerified.clear(); return; }
+    if (!active) { pendingVerified.clear(); return; }
+    const resultPath = String((event.input as { path?: unknown })?.path ?? "");
+    const resolvedResultPath = resultPath.startsWith("~/") ? join(process.env.HOME ?? "", resultPath.slice(2)) : resultPath;
+    if (!event.isError && event.toolName === "read" && isTodaysDiary(resolvedResultPath, active.date)) {
+      // Only a complete plan actually returned by read acknowledges a changed brief.
+      const block = extractBlock(event.content.flatMap(c => c.type === "text" ? [c.text] : []).join("\n"));
+      if (block && block === extractBlock(readIfExists(paths().diary))) observedPlan = block;
+    }
+    if (!event.isError && ["edit", "write"].includes(event.toolName) && isTodaysDiary(resolvedResultPath, active.date))
+      observedPlan = extractBlock(readIfExists(paths().diary)) ?? "";
     if (event.toolCallId && pendingVerified.has(event.toolCallId)) {
       const keys = pendingVerified.get(event.toolCallId)!;
       pendingVerified.delete(event.toolCallId);
@@ -1308,6 +1323,19 @@ export default function daily(pi: ExtensionAPI) {
     }
     if (event.toolName === "bash") {
       const gate = /^(?:[^\s]*\/)?review-gate\s+([\w./-]+)\s+(\d+)$/.exec(String(event.input?.command ?? "").trim());
+      const show = /^(?:[^\s]*\/)?decide\s+show\s+(D-\d+)$/.exec(String(event.input?.command ?? "").trim());
+      if (show) {
+        const id = show[1];
+        shown.delete(id);
+        if (event.isError) return;
+        const card = readCard(id).trim();
+        const key = /^key: ([\w-]+)$/m.exec(card.split("\n---")[0])?.[1].toLowerCase();
+        if (!key || !/^status: answered$/m.test(card.split("\n---")[0])) return;
+        const candidate = queue([], true).candidates.find(c => c.aliases.includes(key));
+        if (!candidate || candidate.actionBlock || !event.content.some(c => c.type === "text" && c.text.trim() === card))
+          return { content: [{ type: "text" as const, text: `${id}: reconcile before acting (${candidate?.actionBlock || "unverified card or plan key"}). No cancellation inferred.` }], isError: true };
+        shown.set(id, { key, revision: candidate.revision, card });
+      }
       if (gate) {
         const mr = `${gate[1]}!${gate[2]}`;
         if (event.isError) gates.delete(mr); else gates.add(mr);
@@ -1364,6 +1392,7 @@ export default function daily(pi: ExtensionAPI) {
   pi.on("message_end", event => {
     const m = event.message;
     if (m.role !== "custom" || m.customType !== "pi-sub" || typeof m.content !== "string") return;
+    if (!active) return;
     // Planner advice: validated even after a rollback to v1, where late advice is ignored.
     const advicePart = (part: string): string | undefined => {
       const label = /·\s*advice:([\w-]+)/.exec(part)?.[1].toLowerCase();
@@ -1389,7 +1418,11 @@ export default function daily(pi: ExtensionAPI) {
       }
       if (active?.mode !== "v2") return stale("late advice after v1 rollback");
       let candidate;
-      try { candidate = queue().candidates.find(c => c.key === record.taskKey); } catch { candidate = undefined; }
+      try {
+        current();
+        const q = queue();
+        if (!q.error) candidate = q.candidates.find(c => c.key === record.taskKey && !c.reason);
+      } catch { candidate = undefined; }
       const delivered = deliverAdvice(advice, { cacheKey: record.cacheKey, advice: part, model, planner: config.planner,
         evidenceRevision: candidate?.revision ?? "", owner: candidate?.run?.owner ?? "", segment: active.segment, mode: active.mode });
       advice = delivered.state;
@@ -1397,7 +1430,7 @@ export default function daily(pi: ExtensionAPI) {
       if (delivered.action !== "delivered") { outcome(delivered.action === "rejected" ? "rejected" : "stale"); return stale(delivered.reason); }
       return part;
     };
-    if (active?.mode !== "v2") {
+    if (active.mode === "v1" && !reservations.length) {
       const content = m.content.split(/\n\n(?=\[pi-sub\] #)/).map(part => advicePart(part) ?? part).join("\n\n");
       return content !== m.content ? { message: { ...m, content } } : undefined;
     }
@@ -1406,7 +1439,7 @@ export default function daily(pi: ExtensionAPI) {
       const advised = advicePart(part);
       if (advised !== undefined) return advised;
       const id = /\nresult: .*\/([\w-]+)\/result\.md[ \t]+activity: .*\/events\.jsonl(?:\r?\n)?$/.exec(part)?.[1];
-      if (!id) return part;
+      if (!id || active?.mode === "v1" && !reservations.some(h => h.id === id)) return part;
       try {
         current();
         if (resultCurrent(queue(), id)) return part;
@@ -1426,7 +1459,43 @@ export default function daily(pi: ExtensionAPI) {
       (["edit", "write"].includes(event.toolName) &&
         (targetPath === p.runState || targetPath === join(p.stateDir, `${active.date}.pre-run.md`)))))
       return { block: true, reason: "Wait for the user's triage go ahead" };
-    if ((active || reloadError || selectionFailed || missingMarker) && (event.toolName === "subagent" || event.toolName === "subagent_stop" || active?.mode === "v2" && event.toolName === "subagent_result")) {
+    if (active && event.toolName === "bash") {
+      const command = String(event.input.command ?? "").trim();
+      const lines = command.split("\n").map(line => line.trim());
+      const markers = lines.filter(line => line.startsWith("# daily-action"));
+      const actions = markers.map(line => /^# daily-action[ \t]+([\w-]+)(?:[ \t]+(D-\d+))?[ \t]*$/.exec(line));
+      if (actions.some(action => !action)) return { block: true, reason: "Use # daily-action KEY [D-n] on its own line" };
+      const adds = lines.map(line => /^(?:[^\s]*\/)?decide\s+add\s+--key[=\s]+["']?([\w-]+)["']?(?=\s|$)/.exec(line)
+      ).filter((match): match is RegExpExecArray => !!match);
+      for (const action of actions) {
+        if (!action) continue;
+        const key = action[1].toLowerCase();
+        const id = action[2];
+        try {
+          current();
+          const candidate = queue([], true).candidates.find(c => c.aliases.includes(key));
+          if (reconcile || selecting || !candidate || candidate.actionBlock)
+            return { block: true, reason: `${key}: ${candidate?.actionBlock || "reconcile plan and ownership"}; do not act or infer cancellation` };
+          if (id) {
+            const pending = shown.get(id);
+            if (!pending || !candidate.aliases.includes(pending.key) || pending.revision !== candidate.revision || pending.card !== readCard(id).trim())
+              return { block: true, reason: `Stale or unverified decision; reconcile with decide show ${id} before acting` };
+          }
+        } catch (error) { return { block: true, reason: String(error) }; }
+      }
+      for (const add of adds) {
+        const key = add[1].toLowerCase();
+        try {
+          current();
+          const candidate = queue([], true).candidates.find(c => c.aliases.includes(key));
+          if (reconcile || selecting || !candidate || candidate.actionBlock)
+            return { block: true, reason: `${key}: ${candidate?.actionBlock || "reconcile plan and ownership"}; do not act or infer cancellation` };
+        } catch (error) { return { block: true, reason: String(error) }; }
+      }
+    }
+    const resultId = (event.input as { id?: string })?.id;
+    const guardedResult = event.toolName === "subagent_result" && (active?.mode === "v2" || active && reservations.some(h => h.id && h.id === resultId));
+    if ((active || reloadError || selectionFailed || missingMarker) && (event.toolName === "subagent" || event.toolName === "subagent_stop" || guardedResult)) {
       if (reconcile || selecting) return { block: true, reason: "Reconcile the profile switch before changing jobs" };
       try {
         const consultInput = event.input as Record<string, string>;
@@ -1475,33 +1544,63 @@ export default function daily(pi: ExtensionAPI) {
           if (["blocked", "flagged"].includes(consulted.action)) outcome("rejected");
           return { block: true, reason: consulted.reason };
         }
-        if (current()?.mode === "v2" && event.toolName !== "subagent_stop") {
-          const q = queue(liveModels(ctx));
+        const control = current();
+        if (control && event.toolName !== "subagent_stop") {
           const input = event.input as Record<string, string>;
+          const legacy = control.mode === "v1";
+          const label = input.label?.toLowerCase() ?? "";
+          let q: ReturnType<typeof queue>;
+          if (legacy && event.toolName === "subagent") {
+            q = queue([], true);
+            const base = label.replace(/-approach$/, "");
+            const seenBefore = parseItems(`<!-- start-day:start -->\n${observedPlan}\n<!-- start-day:end -->`).some(item => {
+              const ticket = ticketKey(item.text);
+              const key = itemKey(item).toLowerCase();
+              const [mr] = mrKeysOf(item.line);
+              const reviewKey = mr ? mr.replaceAll("-", "").replace("!", "-").toLowerCase() : "";
+              return [ticket, key, reviewKey, mr].some(alias => alias === label || alias === base);
+            });
+            const live = q.candidates.some(c => c.aliases.includes(label) || c.aliases.includes(base) ||
+              c.label.toLowerCase() === label || c.label.toLowerCase() === base);
+            const known = seenBefore || live;
+            // Unkeyed read-only v1 research and unrelated work are not daily execution —
+            // but a malformed queue or pause:all stops everything, matching v2.
+            if (!known) {
+              if (q.error || q.pauseAll)
+                return { block: true, reason: q.error || "pause: all — no dispatch while the day is paused" };
+              return;
+            }
+            if (!live && seenBefore)
+              return { block: true, reason: `Use the first eligible label and role. plan changed; ${base} is no longer on today's plan; reconcile before acting` };
+            if (input.role !== "worker" && !/^(?:p\d+|[\w-]+-\d+)(?:-approach)?$/.test(label)) return;
+          } else {
+            q = queue(legacy ? [] : liveModels(ctx), event.toolName === "subagent");
+          }
           if (event.toolName === "subagent_result") {
             if (resultCurrent(q, input.id)) return;
             outcome("stale");
             return { block: true, reason: "Stale result; reconcile current ownership, revision and IDs" };
           }
-          if (!watch.holdsLock() || !active?.watching ||
+          if (!legacy && (!watch.holdsLock() || !active?.watching ||
             `${ctx.model?.provider}/${ctx.model?.id}` !== config.orchestrator ||
-            !ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === config.orchestrator))
+            !ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === config.orchestrator)))
             return { block: true, reason: "Check v2 watcher, ownership and parent model" };
           const next = q.eligible[0];
-          if (!next || next.label.toLowerCase() !== input.label?.toLowerCase() || next.role !== input.role ||
-            next.model !== input.model?.replace(/:high$/, "") || !event.toolCallId || reservations.some(h => h.call === event.toolCallId))
-            return { block: true, reason: `Use the first eligible label, role and live model. ${queueText(q)}` };
+          const approach = legacy && next?.route === "ticket" && !next.run?.stage && label === `${next.key}-approach` && input.role === "researcher";
+          if (!next || (!approach && (next.label.toLowerCase() !== label || next.role !== input.role)) ||
+            (!legacy && next.model !== input.model?.replace(/:high$/, "")) || !event.toolCallId || reservations.some(h => h.call === event.toolCallId))
+            return { block: true, reason: `Use the first eligible label and role. ${legacy ? q.error || q.candidates.find(c => c.aliases.includes(label.replace(/-approach$/, "")) || c.label.toLowerCase() === label)?.blocked || `Next: ${next?.label ?? "none"}` : queueText(q)}` };
           if (next.run?.stage === "approved") {
             const approach = readIfExists(join(paths().stateDir, "scratch", `approach-${next.key}.md`)).trim();
             if (!approach || !input.task?.includes(approach)) return { block: true, reason: "Missing approved approach in brief" };
           }
-          if (next.route === "review") {
+          if (!legacy && next.route === "review") {
             const gate = next.run.mrs[0];
             gates.delete(gate);
             pendingReviewGates.set(event.toolCallId, gate);
           }
           const rework = next.run?.stage === "retry" || (next.run?.retries ?? 0) > 0;
-          reservations = [...reservations, { call: event.toolCallId, key: next.key, route: next.route, revision: next.revision, ...(rework ? { rework: true } : {}) }];
+          reservations = [...reservations, { call: event.toolCallId, key: next.key, route: approach ? "approach" : next.route, revision: next.revision, ...(rework ? { rework: true } : {}) }];
           saveQueue();
         }
       } catch (error) { return { block: true, reason: String(error) }; }

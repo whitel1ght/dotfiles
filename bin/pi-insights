@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Read-only evidence for /review month. No transcript excerpts or tool arguments leave this process."""
+import argparse
+from collections import Counter, defaultdict
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+
+BIN = Path(__file__).resolve().parent
+coach = runpy.run_path(str(BIN / 'coach-mine'))
+metrics = runpy.run_path(str(BIN / 'pi-day-metrics'))
+period = runpy.run_path(str(BIN.parent / 'claude/daily/scripts/review-period'))
+START = re.compile(r'^\s*(?:#\s+)?/(?:daily:)?run-day(?=\s|$)')
+TOOLS = ('bash', 'read', 'edit', 'write', 'grep', 'find', 'ls', 'subagent', 'ask_user')
+
+
+def candidate(row, msg, body):
+    blocks = metrics['objects'](msg.get('content'))
+    if any(b.get('type') == 'text' and not isinstance(b.get('text'), str) for b in blocks):
+        return False
+    if not body.strip() or not coach['human'](row, msg) or coach['WORKER'].match(body):
+        return False
+    # Keep short corrections and non-English input; coach-mine's is_ack drops both.
+    words = coach['words'](body)
+    return bool(set(words) - coach['ACK_WORDS']) if words else any(c.isalpha() for c in body)
+
+
+def scan(path, dates, days, owners, prompts, seen, gaps):
+    rows = metrics['ledger_records'](path, gaps)
+    header = next(rows, {})
+    owner = header.get('id')
+    if header.get('type') != 'session' or not isinstance(owner, str) or not owner:
+        gaps['missing_headers'] += 1
+        return
+    active = None
+    failed = None
+    for row in rows:
+        kind = row.get('type')
+        if kind == 'custom' and row.get('customType') == 'daily-segment':
+            data = metrics['obj'](row.get('data'))
+            active = failed = None
+            if (data.get('session') == owner and data.get('version') == 1
+                    and data.get('action') in ('start', 'resume') and data.get('date') in dates):
+                active = data['date']
+                days[active]  # retain markers without replies as gaps
+            continue
+        if kind not in ('message', 'custom_message'):
+            continue
+        msg = metrics['obj'](row.get('message')) if kind == 'message' else row
+        role = msg.get('role') if kind == 'message' else 'custom'
+        if role not in ('assistant', 'toolResult', 'user', 'custom'):
+            continue
+        stamp = metrics['moment'](msg.get('timestamp')) or metrics['moment'](row.get('timestamp'))
+        if not stamp:
+            if active:
+                gaps['untimed_entries'] += 1
+            continue
+        date = stamp.astimezone().date().isoformat()
+        if date not in dates:
+            continue
+        body = metrics['text'](msg.get('content')) if role == 'user' else ''
+        # Legacy fallback only for actual command headings, not mentions or inherited fork history.
+        if (START.match(body) and not header.get('parentSession') and not re.search(r'--dry\b', body[:100])
+                and all(o.get('source') in (None, 'interactive', 'user', 'human') and not o.get('isInjected')
+                        and not o.get('injected') and not o.get('isSidechain') for o in (row, msg))):
+            active = date
+            failed = None
+            days[active]
+            continue
+        if date != active:
+            if row.get('customType') == 'daily-event':
+                gaps['unlinked_daily_events'] += 1
+            continue
+        identity = msg.get('toolCallId') if role == 'toolResult' else row.get('id')
+        if not isinstance(identity, str) or not identity:
+            gaps['weak_identity'] += 1
+            identity = coach['digest'](msg)
+        key = (owner, role, identity, None if role == 'toolResult' else stamp)
+        if key in seen:
+            gaps['duplicates_removed'] += 1
+            continue
+        seen.add(key)
+        counts = days[date]
+        if role == 'assistant':
+            owners[date].add(owner)
+            counts['assistant_calls'] += 1
+            if msg.get('stopReason') in ('error', 'aborted'):
+                counts['model_interruptions'] += 1
+                failed = 'model'
+            elif failed == 'model':
+                if msg.get('stopReason') in ('stop', 'toolUse'):
+                    counts['model_resumed'] += 1
+                failed = None
+        elif role == 'toolResult':
+            name = msg.get('toolName')
+            tool = name if name in TOOLS else 'other'
+            counts[tool + '_results'] += 1
+            if msg.get('isError') is True:
+                counts[tool + '_errors'] += 1
+                if failed == tool and tool != 'other':
+                    counts[tool + '_consecutive_errors'] += 1
+                failed = tool
+            else:
+                if failed == tool and tool != 'other' and msg.get('isError') is False:
+                    counts[tool + '_next_result_ok'] += 1
+                failed = None
+        else:
+            if role == 'custom':
+                counts['injected_events'] += 1
+            elif candidate(row, msg, body):
+                counts['human_candidates'] += 1
+                if failed:
+                    counts['candidate_after_' + failed + '_failure'] += 1
+                prompts[coach['digest'](' '.join(body.casefold().split()))][date] += 1
+            else:
+                counts['excluded_user_entries'] += 1
+            failed = None
+
+
+def report(month, sessions):
+    dates = [f'{month["id"]}-{n:02d}' for n in range(1, month['to'].day + 1)]
+    days, owners = defaultdict(Counter), defaultdict(set)
+    prompts, gaps, seen = defaultdict(Counter), Counter(), set()
+    if not sessions.is_dir():
+        gaps['missing_sessions_directory'] += 1
+    for path in sorted(sessions.rglob('*.jsonl')):
+        scan(path, dates, days, owners, prompts, seen, gaps)
+    observed = {d: days[d] for d in dates if owners[d]}
+    for d, counts in observed.items():
+        counts['sessions'] = len(owners[d])
+    repeat_groups = []
+    for group in prompts.values():
+        matches = group.keys() & observed.keys()
+        if len(matches) >= 2:
+            repeat_groups.append({d: group[d] for d in sorted(matches)})
+    return {'month': month['id'], 'calendar_days': len(dates), 'observed_days': len(observed),
+            'repeated_human_candidates_by_date': repeat_groups,
+            'unobserved_dates': [d for d in dates if d not in observed],
+            'markers_without_assistant': sorted(days.keys() - observed.keys()), 'scan_gaps': gaps,
+            'scope': 'Local dates with assistant activity after same-day /run-day or owned segment. '
+                     'Unmarked continuations, legacy forks and pre-marker work unknown. Scan gaps across archive. '
+                     'Unobserved dates may be days off. Counts are observations, not causes.',
+            'interpretation': 'Human candidates exclude detected automation, commands and short acknowledgements; '
+                              'not confirmed corrections. Repeats match normalized full prompts across dates. '
+                              'After failure means before another result or input; next_result_ok means same tool, '
+                              'not necessarily same task. Injected events are not human input.',
+            'by_date': observed}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('month', nargs='?', help='YYYY-MM (default: previous local calendar month)')
+    args = parser.parse_args()
+    if args.month:
+        try:
+            first = dt.date.fromisoformat(args.month + '-01')
+            if first.isoformat()[:-3] != args.month:
+                raise ValueError
+            month = period['month'](first.year, first.month)
+        except ValueError:
+            parser.error('expected YYYY-MM')
+    else:
+        month = period['default_period']('month', period['today']())
+    sessions = Path(os.environ.get('PI_SESSIONS_DIR', Path.home() / '.pi/agent/sessions'))
+    print(json.dumps(report(month, sessions), sort_keys=True))
+
+
+if __name__ == '__main__':
+    main()

@@ -178,6 +178,89 @@ assert_eq "0" "$rc" "a lock 60 s old is broken"
 assert_eq "- 09:12 note: after stale" "$(tail -n 1 "$AGENT")" "and the note is written"
 assert_eq "no" "$([ -e "$AGENT.lock" ] && echo yes || echo no)" "and the lock is released after"
 
+echo "day-agent - guarded markers and read-only drift"
+reset
+PLAN="$DIARY/$DATE.md"
+STATE="$SANDBOX/state.md"
+line='- [ ] ECFX-123 user text $1 & /'
+other='- [ ] check ECFX-123 <!-- p3 -->'
+printf 'π\n%s\n<!-- start-day:start -->\n%s\n  - [ ] ECFX-123 child\n%s\n<!-- start-day:end -->\nprivate' "$line" "$line" "$other" > "$PLAN"
+printf '# run-day %s\n- ecfx-123 | agent=job\nnotes:\n' "$DATE" > "$STATE"
+cp "$PLAN" "$SANDBOX/original"
+run mark ecfx-123 '[/]' "$line"; assert_eq 3 "$?" 'legacy mark refuses without initializing notes'
+out=$(run drift "$STATE"); assert_eq 1 "$?" 'legacy active work still checked'
+assert_contains "$out" 'ecfx-123: visible [ ], active work suggests [/]' 'drift names key, visible and expected'
+assert_eq no "$([ -e "$DIARY/.agent" ] && echo yes || echo no)" 'legacy drift creates nothing'
+run init
+run mark ecfx-123 '[X]' "$line"; assert_eq 2 "$?" 'done needs separate evidence'
+run mark p3 '[-]' "$other"; assert_eq 2 "$?" 'dismissal needs user evidence'
+run mark p3 '[?]' "$other"; assert_eq 2 "$?" 'reject unknown marker'
+run mark ecfx-123 '[/]' "$line stale"; assert_eq 2 "$?" 'same key but changed text refused'
+run mark ecfx-123 '[/]' "$other"; assert_eq 2 "$?" 'comment id takes precedence'
+cmp -s "$PLAN" "$SANDBOX/original"; assert_eq 0 "$?" 'refusals and drift preserve every byte'
+chmod 400 "$PLAN"
+run mark ecfx-123 '[/]' "$line"; assert_eq 2 "$?" 'cannot replace a read-only diary'
+chmod 600 "$PLAN"
+run mark ECFX-123 '[/]' "$line"; assert_eq 0 "$?" 'start by normalized key'
+assert_eq '-rw-------' "$(ls -l "$PLAN" | cut -c1-10)" 'private mode retained'
+ln "$PLAN" "$SANDBOX/hardlink"
+run mark ecfx-123 '[!]' "${line/\[ \]/[\/]}"; assert_eq 2 "$?" 'refuses a multiply linked diary'
+rm "$SANDBOX/hardlink"
+mv "$PLAN" "$SANDBOX/realplan"
+ln -s "$SANDBOX/realplan" "$PLAN"
+run mark ecfx-123 '[!]' "${line/\[ \]/[\/]}"; assert_eq 2 "$?" 'refuses a symlinked diary'
+rm "$PLAN"
+mv "$SANDBOX/realplan" "$PLAN"
+run mark ecfx-123 '[!]' "$line"; assert_eq 2 "$?" 'stale marker refused'
+run drift "$STATE"; assert_eq 0 "$?" 'active marker matches'
+printf '# run-day %s\nnotes:\n' "$DATE" > "$STATE"
+out=$(run drift "$STATE"); assert_eq 1 "$?" 'visible progress without tracking flagged'
+assert_contains "$out" 'no active tracking' 'missing tracking is not an inferred cancellation'
+run note ecfx-123 done 'verified'
+run note ecfx-123 note 'context'
+run note p3 dismissed 'the user said: drop it'
+cp "$AGENT" "$SANDBOX/notes"
+printf '# run-day %s\n- ecfx-123 | agent=-\nnotes:\n' "$DATE" > "$STATE"
+out=$(run drift "$STATE"); assert_eq 1 "$?" 'note drift exits 1'
+assert_contains "$out" 'ecfx-123: visible [/], done suggests [X]' 'neutral note does not erase evidence'
+assert_contains "$out" 'p3: visible [ ], dismissed suggests [-]' 'dismissal drift'
+run mark p3 '[X]' "$other"; assert_eq 2 "$?" 'other ticket evidence does not count'
+run mark p3 '[-]' "$other"; assert_eq 0 "$?" 'dismiss with evidence'
+run mark ecfx-123 '[x]' "${line/\[ \]/[\/]}"; assert_eq 0 "$?" 'lowercase done with evidence'
+run drift "$STATE"; assert_eq 0 "$?" 'current markers including lowercase done'
+printf 'π\n%s\n<!-- start-day:start -->\n- [x] ECFX-123 user text $1 & /\n  - [ ] ECFX-123 child\n- [-] check ECFX-123 <!-- p3 -->\n<!-- start-day:end -->\nprivate' "$line" > "$SANDBOX/expected"
+cmp -s "$PLAN" "$SANDBOX/expected"; assert_eq 0 "$?" 'only parent marker bytes change; order, child, private text and EOF preserved'
+cmp -s "$AGENT" "$SANDBOX/notes"; assert_eq 0 "$?" 'marker operations leave notes alone'
+run mark p3 '[/]' '- [-] check ECFX-123 <!-- p3 -->'; assert_eq 2 "$?" 'never reopen a dismissal'
+printf '# run-day %s\n- ecfx-123 | round=job\n- p3 | owner=external:p3\nnotes:\n' "$DATE" > "$STATE"
+out=$(run drift "$STATE"); assert_eq 1 "$?" 'run state conflicts with closed markers'
+assert_contains "$out" 'ecfx-123: visible [x]' 'round drift'
+assert_contains "$out" 'p3: visible [-]' 'external drift'
+cmp -s "$PLAN" "$SANDBOX/expected"; assert_eq 0 "$?" 'never repair drift automatically'
+fresh
+printf '<!-- start-day:start -->\n%s\n<!-- start-day:end -->\n' "$other" > "$PLAN"
+printf '# run-day %s\n- p3 | owner=external:ECFX-123\nnotes:\n' "$DATE" > "$STATE"
+run note p3 with-you 'ECFX-123'
+out=$(run drift "$STATE"); assert_eq 1 "$?" 'with-you drift'
+assert_contains "$out" 'p3: visible [ ], with-you suggests [/]' 'with-you suggests in progress'
+run mark p3 '[/]' "$other"; assert_eq 0 "$?" 'with-you progress marker'
+run drift "$STATE"; assert_eq 0 "$?" 'external in-progress current'
+fresh
+printf '<!-- start-day:start -->\n%s\n%s\n<!-- start-day:end -->\n' "$line" "$other" > "$PLAN"
+printf '# run-day %s\n- ecfx-123 | needs_you=yes\nnotes:\n' "$DATE" > "$STATE"
+run note p3 deferred '2026-11-09 later'
+out=$(run drift "$STATE"); assert_eq 1 "$?" 'pending and deferred tracking'
+assert_contains "$out" 'decision pending suggests [!]' 'decision drift'
+assert_contains "$out" 'deferred suggests [>]' 'deferred drift'
+run mark ecfx-123 '[!]' "$line"; assert_eq 0 "$?" 'blocked marker'
+run mark p3 '[>]' "$other"; assert_eq 0 "$?" 'deferred marker'
+run drift "$STATE"; assert_eq 0 "$?" 'blocked and deferred current'
+printf '<!-- start-day:start -->\n%s\n- [!] ECFX-123 duplicate\n<!-- start-day:end -->\n' "$line" > "$PLAN"
+run mark ecfx-123 '[>]' "$line"; assert_eq 2 "$?" 'duplicate key refused even with unique text'
+printf '<!-- start-day:start -->\n%s\n' "$line" > "$PLAN"
+run mark ecfx-123 '[>]' "$line"; assert_eq 2 "$?" 'broken block refused'
+run drift "$STATE"; assert_eq 2 "$?" 'invalid plan cannot pass drift'
+
 echo "day-agent - usage"
 run >/dev/null; assert_eq "2" "$?" "no arguments exit 2"
 assert_contains "$(errs)" "usage" "and print usage to stderr"

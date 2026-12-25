@@ -8,6 +8,8 @@
 #   day-agent show [KEY]                print the file, or one section (exit 1 when missing)
 #   day-agent mrs                       print key<TAB>repo!iid<TAB>url for every mr line
 #   day-agent id                        print the next free p<N>
+#   day-agent mark KEY '[X]' 'EXACT OLD LINE'   change one top-level marker, never the text
+#   day-agent drift RUN_STATE.md        read-only; 1 for mismatches, 2 for invalid input
 #
 # note and mr exit 3 when the file is missing: that day is old format.
 # KEY is a ticket key (ecfx-123), a comment id (p3), or an earlier day's keyless
@@ -47,7 +49,7 @@ lock() {
 }
 
 usage() {
-  echo "usage: day-agent path | init | note KEY KIND TEXT | mr KEY REPO!IID URL | show [KEY] | mrs | id" >&2
+  echo "usage: day-agent path | init | note KEY KIND TEXT | mr KEY REPO!IID URL | show [KEY] | mrs | id | mark KEY MARKER OLD_LINE | drift RUN_STATE.md" >&2
   exit 2
 }
 bad() { echo "day-agent: $*" >&2; exit 2; }
@@ -90,6 +92,22 @@ insert() {
 cmd="${1:-}"
 [ $# -gt 0 ] && shift
 case "$cmd" in
+  mark|drift)
+    [[ "$DATE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || bad "invalid date"
+    script=$(realpath "$0")
+    helper="${script%/*}/day-marker.mjs"
+    diary="$DIARY_DIR/$DATE.md"
+    if [ "$cmd" = drift ]; then
+      [ $# -eq 1 ] || usage
+      exec node "$helper" drift "$diary" "$1"
+    fi
+    [ $# -eq 3 ] || usage
+    key=$(norm_key "$1")
+    [ ! -L "$FILE" ] && [ ! -L "$DIARY_DIR/.agent" ] || bad "unsafe agent file"
+    [ -f "$FILE" ] || { echo "day-agent: no agent file for $DATE (old-format day)" >&2; exit 3; }
+    lock
+    node "$helper" mark "$diary" "$key" "$2" "$3"
+    ;;
   path) [ $# -eq 0 ] || usage; echo "$FILE" ;;
   init) [ $# -eq 0 ] || usage; init ;;
   note)

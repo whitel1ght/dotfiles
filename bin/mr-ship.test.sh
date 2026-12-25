@@ -21,25 +21,38 @@ cat > "$STUBS/glab" <<'STUB'
 case "$1 $2" in
     "api user") echo '{"username":"whitel1ght"}' ;;
     "mr view") printf '{"state":"%s","draft":true,"source_branch":"dmitry/ECFX-77_fix","title":"Fix","author":{"username":"%s"}}\n' "${MR_STATE:-opened}" "${MR_AUTHOR:-whitel1ght}" ;;
-    "api projects/"*)
+    "api projects/"*"/commits?"*)
         printf '%s\n' "$2" >> "$MR_COMMITS_LOG"
         [ -z "${MR_COMMITS_FAIL:-}" ] || exit 1
         # --paginate prints one array per page
         for c in $MR_COMMITS; do printf '[{"id":"%s"}]\n' "$c"; done
         ;;
+    "api projects/"*)
+        iid="${2##*/}"
+        assignees='[{"username":"whitel1ght"}]'
+        reviewers='[{"username":"adam.warbington"},{"username":"bkeeling"},{"username":"smtsuchi"},{"username":"ejjung"},{"username":"levisiebensecfx"}]'
+        if [ -f "$MR_UPDATED" ]; then
+            [ "${POST_FAIL:-0}" = 0 ] || exit 1
+            [ "${POST_BAD_JSON:-0}" = 0 ] || { echo '{'; exit; }
+            printf '{"iid":%s,"project_id":%s,"state":"%s","draft":%s,"sha":"%s","author":{"username":"whitel1ght"},"assignees":%s,"reviewers":%s,"source_branch":"dmitry/ECFX-77_fix","title":"Fix"}\n' "${POST_IID:-$iid}" "${POST_PROJECT:-42}" "${POST_STATE:-opened}" "${POST_DRAFT:-false}" "${POST_SHA:-$FIX}" "${POST_ASSIGNEES:-$assignees}" "${POST_REVIEWERS:-$reviewers}"
+        else
+            [ "${PRE_FAIL:-0}" = 0 ] || exit 1
+            printf '{"iid":%s,"project_id":42,"state":"opened","sha":"%s","author":{"username":"whitel1ght"}}\n' "${PRE_IID:-$iid}" "$FIX"
+        fi ;;
+    "mr update") printf '%s\n' "$*" >> "$MR_LOG"; touch "$MR_UPDATED"; [ "${UPDATE_FAIL:-0}" = 0 ] ;;
     *) printf '%s\n' "$*" >> "$MR_LOG" ;;
 esac
 STUB
 chmod +x "$STUBS/glab"
 SHA=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 FIX=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-export MR_LOG="$LOG" MR_COMMITS_LOG="$SANDBOX/commits.log" MR_SHIP_STATE="$SANDBOX/state" MR_COMMITS="$FIX $SHA"
+export MR_LOG="$LOG" MR_COMMITS_LOG="$SANDBOX/commits.log" MR_SHIP_STATE="$SANDBOX/state" MR_COMMITS="$FIX $SHA" MR_UPDATED="$SANDBOX/updated" FIX
 # ticket-move is a stub that records its arguments; the real one would reach Jira.
 TM_LOG="$SANDBOX/ticket-move.log"
 printf '#!/bin/bash\necho "$*" >> "%s"\n' "$TM_LOG" > "$STUBS/ticket-move"
 chmod +x "$STUBS/ticket-move"
 export MR_SHIP_TICKET_MOVE="$STUBS/ticket-move"
-ship() { : > "$LOG"; PATH="$STUBS:$PATH" "$SCRIPT" "$@" 2>"$SANDBOX/err"; }
+ship() { : > "$LOG"; rm -f "$MR_UPDATED"; PATH="$STUBS:$PATH" "$SCRIPT" "$@" 2>"$SANDBOX/err"; }
 EXPECT="mr update 7 -R ecfx/ecfx-dashboard --ready --assignee +whitel1ght --reviewer +adam.warbington,+bkeeling,+smtsuchi,+ejjung,+levisiebensecfx"
 REVIEW="$SANDBOX/review.md"
 printf '# Local review\n\nPanel: security\nHead SHA: %s\n' "$SHA" > "$REVIEW"
@@ -91,6 +104,28 @@ ship --reviewed dashboard 9 "$SHA" "$REVIEW"; ship ecfx/ecfx-dashboard 9; assert
 printf 'Panel: security\nHead SHA: %s\n' "$FIX" > "$SANDBOX/second.md"
 ship --reviewed ecfx/ecfx-dashboard 7 "$FIX" "$SANDBOX/second.md"
 MR_COMMITS="$FIX" ship ecfx/ecfx-dashboard 7; assert_eq 0 "$?" "a new review replaces the old one"
+
+echo "verification failures"
+for scenario in POST_FAIL POST_BAD_JSON POST_IID POST_PROJECT POST_STATE POST_DRAFT POST_SHA POST_ASSIGNEES POST_REVIEWERS UPDATE_FAIL; do
+    : > "$TM_LOG"
+    case "$scenario" in
+        POST_FAIL|POST_BAD_JSON|UPDATE_FAIL) value=1 ;;
+        POST_IID|POST_PROJECT) value=99 ;;
+        POST_STATE) value=closed ;;
+        POST_DRAFT) value=true ;;
+        POST_SHA) value="$SHA" ;;
+        POST_ASSIGNEES|POST_REVIEWERS) value='[]' ;;
+    esac
+    export "$scenario=$value"
+    ship ecfx/ecfx-dashboard 7; assert_eq 1 "$?" "$scenario refuses shipment"
+    unset "$scenario"
+    assert_eq "" "$(cat "$TM_LOG")" "$scenario does not move ticket"
+    errs "may be partially changed" "$scenario reports possible partial mutation"
+done
+: > "$TM_LOG"
+PRE_FAIL=1 ship ecfx/ecfx-dashboard 7; assert_eq 1 "$?" "unreadable initial state refuses"
+no_update "unreadable initial state makes no update"
+assert_eq "" "$(cat "$TM_LOG")" "unreadable initial state does not move ticket"
 
 echo "mr-ship"
 : > "$TM_LOG"

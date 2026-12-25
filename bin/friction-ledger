@@ -19,7 +19,7 @@
 #                               [--rung R --proposal-file F]
 #   friction-ledger add-tool --sig tool:NAME --proposal-file F --date D
 #   friction-ledger ingest FILE --date D [--batch APPLY_JSON]
-#   friction-ledger directions add --rule R|--rule-file F [--scope S] [--quote Q] [--harness H] [--date D] [--same-as D-NNN]
+#   friction-ledger directions add --rule R|--rule-file F [--scope S] [--quote Q] [--harness H] [--date D] [--through D] [--same-as D-NNN]
 #   friction-ledger directions retire D-NNN [--reason R]
 #   friction-ledger directions promote D-NNN --fix SHA
 #   friction-ledger directions render [--scope S]
@@ -71,7 +71,10 @@
 #         (else exit 2, nothing added; ingest rejects such a reply whole, and coach-offer's
 #         `direction` turns such a `Scope:` line into global). add skips a rule already active (same words, ignoring case
 #         and punctuation) or flagged --same-as, and prints the id either way; retire and
-#         promote change the status (retired / promoted: no longer injected); render prints
+#         promote change the status (retired / promoted: no longer injected); --through D
+#         gives an explicit last active day in the source cell ("— through: D"), hiding the
+#         active row after that day while keeping its history; a malformed marker stays
+#         active and the flag rejects an invalid date. render prints
 #         the active rules as a list of at most 2 KB, oldest global first folded into an
 #         "N more" line, or nothing when there are none. apply also passes `user_signals`
 #         from the miner output through.
@@ -769,7 +772,7 @@ cmd_diary() {
   done
   mine="$(load_mine "$date_" "$mine_file" 2>/dev/null || echo '{"groups":[]}')"
 
-  jq -rn --arg date "$date_" --slurpfile mine <(printf '%s' "$mine") --slurpfile rows <(printf '%s' "$rows") --slurpfile dirs <(dir_rows | jq -c .) '
+  jq -rn --arg date "$date_" --slurpfile mine <(printf '%s' "$mine") --slurpfile rows <(printf '%s' "$rows") --slurpfile dirs <(dir_active_rows "$date_") '
     def short: gsub("\\s+"; " ") | if length > 60 then .[0:57] + "..." else . end;
     [$rows[] | select(.last == $date)] as $seen
     | [$seen[] | select(.first == $date)] as $new
@@ -1401,6 +1404,12 @@ dir_tsv() {
   awk -F'|' '/^\| *D-[0-9]+ *\|/ { for (i = 2; i <= 7; i++) gsub(/^ +| +$/, "", $i); print $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 }' "$(dir_file)"
 }
 dir_rows() { dir_tsv | jq -Rc 'split("\t") | {id: .[0], rule: .[1], scope: .[2], since: .[3], source: .[4], status: .[5]}'; }
+dir_active_rows() {
+  dir_rows | jq -c --arg today "$1" '
+    def valid: test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") and (try (strptime("%Y-%m-%d") | mktime | strftime("%Y-%m-%d")) catch "") == .;
+    select(.status == "active") | (.source | capture("(?:^| — )through: (?<date>[^ ]+)$")?.date // "") as $end
+    | select(($end | valid | not) or $end >= $today)'
+}
 
 dir_set_status() { # id status suffix
   local f tmp; f="$(dir_file)"; tmp="$(mktemp "$(dir_file).XXXXXX")"
@@ -1410,7 +1419,7 @@ dir_set_status() { # id status suffix
 }
 
 cmd_dir_add() {
-  local rule="" scope=global quote="" harness="" date_="" same="" has_rule=0 rule_file=""
+  local rule="" scope=global quote="" harness="" date_="" same="" through="" has_rule=0 rule_file=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --rule) need "$@"; rule="$2"; has_rule=1; shift ;;
@@ -1420,6 +1429,7 @@ cmd_dir_add() {
       --harness) need "$@"; harness="$2"; shift ;;
       --date) need "$@"; date_="$2"; shift ;;
       --same-as) need "$@"; same="$2"; shift ;;
+      --through) need "$@"; through="$2"; shift ;;
       *) die "directions add: unknown option $1" ;;
     esac
     shift
@@ -1432,17 +1442,21 @@ cmd_dir_add() {
   [ -n "$(cell "$rule")" ] || die "directions add needs --rule or --rule-file"
   [ -n "$date_" ] || date_="$(date +%F)"
   valid_date "$date_"
+  if [ -n "$through" ]; then
+    jq -ne --arg d "$through" '$d | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$") and (try (strptime("%Y-%m-%d") | mktime | strftime("%Y-%m-%d")) catch "") == .' >/dev/null || die "--through must be a valid YYYY-MM-DD"
+  fi
   rule="$(cell "$rule")"; scope="$(cell "${scope:-global}")"; [ -n "$scope" ] || scope=global
   if ! [[ "$scope" =~ $SCOPE_RE ]]; then echo "friction-ledger: directions add: bad --scope (letters, digits and :._/- only, at most 60): $scope" >&2; exit 2; fi
-  local id n existing
+  local id n existing r
+  existing="$(dir_active_rows "$(date +%F)")"
   if [ -n "$same" ]; then
-    [ -n "$(dir_tsv | awk -F'\t' -v i="$same" '$1 == i && $6 == "active"')" ] && { echo "$same"; return; }
+    [ -z "$(jq -r --arg id "$same" 'select(.id == $id) | .id' <<<"$existing")" ] || { echo "$same"; return; }
   fi
   n="$(norm "$rule")"
   if [ -n "$n" ]; then
-    while IFS=$'\t' read -r id r _ _ _ st; do
-      [ "$st" = active ] && [ "$(norm "$r")" = "$n" ] && { echo "$id"; return; }
-    done < <(dir_tsv)
+    while IFS=$'\t' read -r id r; do
+      [ "$(norm "$r")" = "$n" ] && { echo "$id"; return; }
+    done < <(jq -r '[.id, .rule] | @tsv' <<<"$existing")
   fi
   local next=1 num
   while IFS=$'\t' read -r id _; do num=$((10#${id#D-})); [ "$num" -lt "$next" ] || next=$((num + 1)); done < <(dir_tsv)
@@ -1452,6 +1466,7 @@ cmd_dir_add() {
   local src; src="$(cell "$quote" | cut -c1-160)"
   [ -z "$src" ] || src="\"$src\""
   [ -z "$harness" ] || src="${src:+$src }($(cell "$harness"))"
+  [ -z "$through" ] || src="${src:+$src — }through: $through"
   printf '| %s | %s | %s | %s | %s | active |\n' "$id" "$rule" "$scope" "$date_" "$src" >>"$(dir_file)"
   echo "$id"
 }
@@ -1489,7 +1504,7 @@ cmd_dir_render() {
     esac
     shift
   done
-  dir_rows | jq -rn --arg scope "$scope" --argjson cap 2048 '
+  dir_active_rows "$(date +%F)" | jq -rn --arg scope "$scope" --argjson cap 2048 '
     def text($a; $n): ($a | map("- \(.rule)" + (if .scope == "global" then "" else " [\(.scope)]" end)) | join("\n"))
       + (if $n > 0 then (if ($a | length) > 0 then "\n" else "" end) + "- \($n) more in ~/wiki/work/friction/directions.md" else "" end);
     def fit($a; $n):
