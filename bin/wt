@@ -15,7 +15,8 @@
 #                                   two attempts of WT_FETCH_TIMEOUT seconds
 #                                   (20); if origin stays unreachable, the
 #                                   worktree is built from the last fetched
-#                                   refs, with a warning
+#                                   refs, with a warning; not so for a repo
+#                                   with submodules, which need origin
 #   wt move <worktree> [name]       move an existing worktree into the layout
 #   wt ls                           every worktree of every repo in ~/projects,
 #                                   out-of-place ones marked
@@ -105,15 +106,20 @@ add_at() { # clone name branch
     fi
     from="$base"
   fi
-  [ -z "$stale" ] || git -C "$clone" rev-parse -q --verify "$from^{commit}" >/dev/null || die "$failed"
+  if [ -n "$stale" ]; then
+    git -C "$clone" rev-parse -q --verify "$from^{commit}" >/dev/null || die "$failed"
+    # submodule init would have to clone from the same host
+    ! git -C "$clone" cat-file -e "$from:.gitmodules" 2>/dev/null \
+      || die "origin is unreachable and the submodules of $from need it; no worktree created"
+  fi
   # the fetch takes a while: someone else may have made $dest meanwhile
   [ ! -e "$dest" ] || die "$dest already exists"
-  mkdir -p "$(dirname "$dest")"
-  # a killed add can leave $dest registered with no directory; clear that one only
-  # (git refuses when it is locked)
+  # Registered with no directory: a killed add, or a worktree moved by plain mv, whose
+  # git data clearing would delete. Left to the user.
   if git -C "$clone" worktree list --porcelain | grep -xF "worktree $dest" >/dev/null; then
-    git -C "$clone" worktree remove "$dest" || die "$dest is still registered; no worktree created"
+    die "$dest is registered but its directory is missing; no worktree created. Only if that worktree was not moved elsewhere, run: git -C $(printf '%q worktree remove %q' "$clone" "$dest")"
   fi
+  mkdir -p "$(dirname "$dest")"
   if [ -z "$new" ]; then
     git -C "$clone" worktree add -q "$dest" "$branch"
   else

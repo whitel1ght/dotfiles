@@ -93,7 +93,7 @@ if [ "\$3" = fetch ]; then
     n=\$(( \$(wc -l < "$SANDBOX/attempts") ))
     plan=(\$SHIM_PLAN)
     case "\${plan[\$((n - 1))]:-\${plan[\${#plan[@]} - 1]}}" in
-        hang) sleep 4; exit 1 ;;
+        hang) sleep 20; exit 1 ;;
         closed) echo "Connection closed by 172.65.251.78 port 22" >&2
                 echo "fatal: Could not read from remote repository." >&2; exit 128 ;;
         auth) echo "git@gitlab.com: Permission denied (publickey)." >&2
@@ -104,11 +104,12 @@ fi
 exec "$REAL_GIT" "\$@"
 EOF
 chmod +x "$SANDBOX/shim/git"
-# shimmed <plan> <wt args>: stdout in $out, stderr in $err, exit in $rc, fetches in $tries
+# shimmed <plan> <wt args>: stdout in $out, stderr in $err, exit in $rc, fetches in $tries.
+# SHIM_LIMIT raises the 1 s fetch limit where a real fetch has to finish within it.
 shimmed() {
     local plan="$1"; shift
     : > "$SANDBOX/attempts"
-    out="$(PATH="$SANDBOX/shim:$PATH" SHIM_PLAN="$plan" WT_FETCH_TIMEOUT=1 wtc "$@" 2>"$SANDBOX/err")"; rc=$?
+    out="$(PATH="$SANDBOX/shim:$PATH" SHIM_PLAN="$plan" WT_FETCH_TIMEOUT="${SHIM_LIMIT:-1}" wtc "$@" 2>"$SANDBOX/err")"; rc=$?
     err="$(<"$SANDBOX/err")"
     tries=$(( $(wc -l < "$SANDBOX/attempts") ))
 }
@@ -117,26 +118,39 @@ no_worktree() { # name label
         && pass "$2" || fail "$2" "a worktree was left or registered"
 }
 
-g -C "$SANDBOX/seed" commit -q --allow-empty -m "not fetched yet" && g -C "$SANDBOX/seed" push -q "$SANDBOX/remote.git" main
-known="$(git -C "$PROJ/app" rev-parse origin/main)"
-shimmed "hang" add app offline dmitry/offline
+# Only a repo without submodules can be built offline: plain has none, app has one.
+g init -q -b main "$SANDBOX/plain-seed" && g -C "$SANDBOX/plain-seed" commit -q --allow-empty -m init
+g clone -q --bare "$SANDBOX/plain-seed" "$SANDBOX/plain.git"
+g clone -q "$SANDBOX/plain.git" "$PROJ/plain" 2>/dev/null
+g -C "$SANDBOX/plain-seed" commit -q --allow-empty -m "not fetched yet" && g -C "$SANDBOX/plain-seed" push -q "$SANDBOX/plain.git" main
+known="$(git -C "$PROJ/plain" rev-parse origin/main)"
+shimmed "hang" add plain offline dmitry/offline
 assert_eq 0 "$rc" "two timeouts fall back to the fetched refs"
 assert_eq 2 "$tries" "after exactly two attempts"
-assert_eq "$WT/app/offline" "$out" "fallback prints only the path on stdout"
+assert_eq "$WT/plain/offline" "$out" "fallback prints only the path on stdout"
 assert_contains "$err" "fetch from origin timed out after 1s" "timeout identifies fetch and origin"
 assert_contains "$err" "origin was unreachable" "fallback warns"
-assert_contains "$err" "$(git -C "$PROJ/app" rev-parse --short "$known")" "warning names the base commit"
+assert_contains "$err" "$(git -C "$PROJ/plain" rev-parse --short "$known")" "warning names the base commit"
 assert_contains "$err" "git fetch" "warning says to fetch and rebase"
-assert_eq "$known" "$(git -C "$WT/app/offline" rev-parse HEAD 2>/dev/null)" "fallback branches from the last fetched default branch"
-assert_ok "fallback worktree is usable" git -C "$WT/app/offline" status
-assert_ok "fallback initialises submodules" test -f "$WT/app/offline/lib/sub/.git"
+assert_eq "$known" "$(git -C "$WT/plain/offline" rev-parse HEAD 2>/dev/null)" "fallback branches from the last fetched default branch"
+assert_ok "fallback worktree is usable" git -C "$WT/plain/offline" status
 
-shimmed "closed" add app closed dmitry/closed
+shimmed "closed" add plain closed dmitry/closed
 assert_eq "0 2" "$rc $tries" "a closed connection is retried, then falls back"
 assert_contains "$err" "Connection closed by" "git's stderr is shown"
 assert_contains "$err" "origin was unreachable" "closed connection warns"
 
-shimmed "hang ok" add app second-try dmitry/second-try
+before="$(git -C "$PROJ/app" worktree list --porcelain)"
+for plan in hang closed; do
+    shimmed "$plan" add app nosubs dmitry/nosubs
+    assert_eq "1 2" "$rc $tries" "$plan: no fallback for a repo with submodules"
+    assert_contains "$err" "origin is unreachable" "$plan: says origin is unreachable"
+    assert_contains "$err" "submodules" "$plan: says the submodules need it"
+    no_worktree nosubs "$plan: no directory or registration"
+    assert_eq "" "$(git -C "$PROJ/app" branch --list dmitry/nosubs)" "$plan: no branch"
+done
+
+SHIM_LIMIT=5 shimmed "hang ok" add app second-try dmitry/second-try
 assert_eq "0 2" "$rc $tries" "a timeout then a successful retry"
 case "$err" in *"origin was unreachable"*) fail "no warning when the retry works" "$err" ;; *) pass "no warning when the retry works" ;; esac
 assert_eq "$(git -C "$SANDBOX/seed" rev-parse main)" "$(git -C "$WT/app/second-try" rev-parse HEAD 2>/dev/null)" "the retry's fetch is used"
@@ -151,7 +165,7 @@ shimmed "hang auth" add app denied dmitry/denied
 assert_eq "1 2" "$rc $tries" "an authentication failure on the retry dies too"
 no_worktree denied "and leaves no worktree"
 
-git clone -q "$SANDBOX/remote.git" "$PROJ/nobase" 2>/dev/null
+git clone -q "$SANDBOX/plain.git" "$PROJ/nobase" 2>/dev/null
 git -C "$PROJ/nobase" remote set-head origin -d
 shimmed "closed" add nobase x dmitry/x
 assert_eq 1 "$rc" "no fetched base ref: dies"
@@ -159,26 +173,27 @@ assert_contains "$err" "no worktree created" "and says so"
 assert_ok "no fetched base ref: no worktree" test ! -e "$WT/nobase/x"
 
 echo preserve > "$WT/app/ABC-1/keep"
-SHIM_APPEAR="$WT/app/raced" shimmed "appear" add app raced dmitry/raced
+SHIM_LIMIT=10 SHIM_APPEAR="$WT/app/raced" shimmed "appear" add app raced dmitry/raced
 assert_eq 1 "$rc" "a destination that appears during the fetch stops the add"
 assert_contains "$err" "already exists" "and says why"
 assert_eq "theirs" "$(ls "$WT/app/raced")" "and is left untouched"
 assert_eq "preserve" "$(<"$WT/app/ABC-1/keep")" "existing worktree is untouched"
 
+# A registration with no directory may be a worktree moved by plain mv: never cleared.
 run add app gone dmitry/gone >/dev/null
-run add app other-gone dmitry/other-gone >/dev/null
-rm -rf "$WT/app/gone" "$WT/app/other-gone"
-out="$(run add app gone dmitry/gone)"; rc=$?
-assert_eq "0 $WT/app/gone" "$rc $out" "recovers a registration whose directory is missing"
-assert_eq "dmitry/gone" "$(git -C "$WT/app/gone" branch --show-current 2>/dev/null)" "on the same branch"
-assert_contains "$(git -C "$PROJ/app" worktree list --porcelain)" "worktree $WT/app/other-gone" "and clears no other registration"
-git -C "$PROJ/app" worktree lock "$WT/app/gone" && rm -rf "$WT/app/gone"
-out="$(run add app gone dmitry/gone)"; rc=$?
-[ "$rc" -ne 0 ] && pass "a locked registration is not cleared" || fail "a locked registration is not cleared" "$out"
-assert_contains "$(git -C "$PROJ/app" worktree list --porcelain)" "worktree $WT/app/gone" "and stays registered"
+mv "$WT/app/gone" "$SANDBOX/moved-away"
+admin="$(sed 's/^gitdir: //' "$SANDBOX/moved-away/.git")"
+out="$(run add app gone dmitry/gone-new)"; rc=$?
+assert_eq 1 "$rc" "refuses a registration whose directory is missing"
+assert_contains "$out" "git -C $PROJ/app worktree remove $WT/app/gone" "names the command that clears it"
+assert_contains "$out" "not moved" "and when not to run it"
+assert_contains "$(git -C "$PROJ/app" worktree list --porcelain)" "worktree $WT/app/gone" "the registration stays"
+assert_ok "and so does its admin directory" test -f "$admin/HEAD"
+assert_eq "" "$(git -C "$PROJ/app" branch --list dmitry/gone-new)" "and no branch is made"
+assert_ok "and nothing is created" test ! -e "$WT/app/gone"
 
-shimmed "hang" hook-create <<<"$(printf '{"name":"hook-timeout","cwd":"%s"}' "$PROJ/app")"
-[ "$rc" -eq 0 ] && [ "$out" = "$WT/app/hook-timeout" ] && [[ "$err" == *"origin was unreachable"* ]] \
+shimmed "hang" hook-create <<<"$(printf '{"name":"hook-timeout","cwd":"%s"}' "$PROJ/plain")"
+[ "$rc" -eq 0 ] && [ "$out" = "$WT/plain/hook-timeout" ] && [[ "$err" == *"origin was unreachable"* ]] \
     && pass "headless hook fetch is bounded and falls back" || fail "headless hook fetch is bounded and falls back" "exit $rc: $out $err"
 
 echo "wt move"
