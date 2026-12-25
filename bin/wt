@@ -48,7 +48,25 @@ add_at() { # clone name branch
   local dest="$WORKTREES_DIR/$(basename "$clone")/$name"
   [ -d "$clone/.git" ] || die "no clone at $clone"
   [ ! -e "$dest" ] || die "$dest already exists"
-  git -C "$clone" fetch -q origin
+  local limit="${WT_FETCH_TIMEOUT:-60}" rc=0
+  [[ "$limit" =~ ^[1-9][0-9]*$ ]] && [ "${#limit}" -le 5 ] || die "WT_FETCH_TIMEOUT must be 1-99999 seconds"
+  # The process-group watchdog follows the existing changes-since timeout pattern.
+  perl -e '
+    my $limit = shift;
+    my $pid = fork // exit 127;
+    if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 }
+    my $kill = sub { kill "KILL", -$pid; kill "KILL", $pid; waitpid $pid, 0 };
+    $SIG{ALRM} = sub { $kill->(); print STDERR "wt: fetch from origin timed out after ${limit}s; check connectivity or authentication, then retry wt add manually\n"; exit 124 };
+    for my $sig (qw(INT TERM HUP)) {
+      my $code = $sig eq "INT" ? 130 : $sig eq "TERM" ? 143 : 129;
+      $SIG{$sig} = sub { $kill->(); exit $code };
+    }
+    alarm $limit;
+    waitpid $pid, 0;
+    alarm 0;
+    exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+  ' "$limit" git -C "$clone" fetch -q origin || rc=$?
+  [ "$rc" -eq 0 ] || die "fetch from origin failed (exit $rc); no worktree created"
   mkdir -p "$(dirname "$dest")"
   if git -C "$clone" show-ref -q --verify "refs/heads/$branch" \
     || git -C "$clone" show-ref -q --verify "refs/remotes/origin/$branch"; then

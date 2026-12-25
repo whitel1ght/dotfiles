@@ -63,6 +63,26 @@ g -C "$SANDBOX/seed" commit -q --allow-empty -m "upstream" && g -C "$SANDBOX/see
 run add app ABC-8 dmitry/ABC-8 >/dev/null
 assert_eq "$(git -C "$PROJ/app" rev-parse origin/main)" "$(git -C "$WT/app/ABC-8" rev-parse HEAD)" "a local default branch only behind origin: origin's, just fetched"
 
+echo "wt fetch timeout"
+REAL_GIT="$(command -v git)"
+mkdir -p "$SANDBOX/shim"
+printf '#!/bin/bash\nif [ "$3" = fetch ]; then sleep 4; exit 1; fi\nexec "%s" "$@"\n' "$REAL_GIT" > "$SANDBOX/shim/git"
+chmod +x "$SANDBOX/shim/git"
+echo preserve > "$WT/app/ABC-1/keep"
+before="$(git -C "$PROJ/app" worktree list --porcelain)"
+start=$(date +%s)
+out="$(PATH="$SANDBOX/shim:$PATH" WT_FETCH_TIMEOUT=1 run add app timeout-test 2>&1)"; rc=$?
+elapsed=$(( $(date +%s) - start ))
+[ "$rc" -ne 0 ] && [ "$elapsed" -lt 3 ] && pass "fetch timeout fails promptly" || fail "fetch timeout fails promptly" "exit $rc after ${elapsed}s"
+assert_contains "$out" "fetch from origin timed out" "timeout identifies fetch and origin"
+assert_contains "$out" "retry" "timeout suggests a manual retry"
+assert_ok "timeout leaves no destination" test ! -e "$WT/app/timeout-test"
+assert_eq "$before" "$(git -C "$PROJ/app" worktree list --porcelain)" "timeout registers no worktree"
+assert_eq "preserve" "$(<"$WT/app/ABC-1/keep")" "existing worktree is untouched"
+out="$(WT_FETCH_TIMEOUT=1 run add app timeout-test)"; rc=$?
+assert_eq 0 "$rc" "manual retry succeeds after fetch recovers"
+assert_eq "$WT/app/timeout-test" "$out" "retry creates the requested worktree"
+
 echo "wt move"
 g -C "$PROJ/app" worktree add -q -b dmitry/ABC-3_stray "$PROJ/app-3" origin/main 2>/dev/null
 g -C "$PROJ/app-3" submodule update -q --init 2>/dev/null
