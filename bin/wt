@@ -49,9 +49,14 @@ add_at() { # clone name branch
   [ -d "$clone/.git" ] || die "no clone at $clone"
   [ ! -e "$dest" ] || die "$dest already exists"
   local limit="${WT_FETCH_TIMEOUT:-60}" rc=0
-  [[ "$limit" =~ ^[1-9][0-9]*$ ]] && [ "${#limit}" -le 5 ] || die "WT_FETCH_TIMEOUT must be 1-99999 seconds"
-  # The process-group watchdog follows the existing changes-since timeout pattern.
-  perl -e '
+  # Git and SSH can prompt through /dev/tty even with all standard streams
+  # redirected. Never move Git to another process group when it can open it.
+  if perl -e 'open(my $tty, "<", "/dev/tty") or open($tty, ">", "/dev/tty") or exit 1' 2>/dev/null; then
+    git -C "$clone" fetch -q origin || rc=$?
+  else
+    [[ "$limit" =~ ^[1-9][0-9]*$ ]] && [ "${#limit}" -le 5 ] || die "WT_FETCH_TIMEOUT must be 1-99999 seconds"
+    # The process-group watchdog follows the existing changes-since timeout pattern.
+    perl -e '
     my $limit = shift;
     my $pid = fork // exit 127;
     if (!$pid) { setpgrp(0, 0); exec @ARGV; exit 127 }
@@ -65,7 +70,8 @@ add_at() { # clone name branch
     waitpid $pid, 0;
     alarm 0;
     exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
-  ' "$limit" git -C "$clone" fetch -q origin || rc=$?
+    ' "$limit" git -C "$clone" fetch -q origin || rc=$?
+  fi
   [ "$rc" -eq 0 ] || die "fetch from origin failed (exit $rc); no worktree created"
   mkdir -p "$(dirname "$dest")"
   if git -C "$clone" show-ref -q --verify "refs/heads/$branch" \

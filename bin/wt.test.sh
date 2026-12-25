@@ -2,6 +2,12 @@
 # Tests for bin/wt. Every repo, remote and worktree is a throwaway in a sandbox.
 set -uo pipefail
 
+# Headless cases must not inherit a developer's controlling terminal.
+if [ "${WT_TEST_DETACHED:-0}" != 1 ]; then
+    WT_TEST_DETACHED=1 python3 -c 'import os, sys; os.setsid(); os.execv("/bin/bash", ["bash", *sys.argv[1:]])' "$0"
+    exit $?
+fi
+
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$TEST_DIR/wt"
 PASS=0
@@ -15,6 +21,8 @@ assert_ok() { local l="$1"; shift; "$@" >/dev/null 2>&1 && pass "$l" || fail "$l
 
 SANDBOX="$(cd "$(mktemp -d)" && pwd -P)"
 trap 'rm -rf "$SANDBOX"' EXIT
+export HOME="$SANDBOX/home" JIRA_PROJECT=ECFX
+mkdir -p "$HOME"
 PROJ="$SANDBOX/projects"; WT="$PROJ/worktrees"; HIST="$SANDBOX/claude-projects"
 mkdir -p "$PROJ" "$HIST"
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=protocol.file.allow GIT_CONFIG_VALUE_0=always
@@ -56,12 +64,22 @@ assert_eq "$(git -C "$PROJ/app" rev-parse main)" "$(git -C "$WT/app/ABC-7" rev-p
 g -C "$PROJ/app" reset -q --hard origin/main
 out="$(run add app ECFX-9)"
 assert_eq "$WT/app/ECFX-9" "$out" "a ticket worktree still prints only its path"
-for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$TM_LOG" ] && break; sleep 0.2; done
+for _ in {1..50}; do [ -s "$TM_LOG" ] && break; sleep 0.2; done
 assert_eq "ECFX-9 In Progress --by wt" "$(cat "$TM_LOG" 2>/dev/null)" \
     "a worktree named for a ticket puts it In Progress, and no other name does"
 g -C "$SANDBOX/seed" commit -q --allow-empty -m "upstream" && g -C "$SANDBOX/seed" push -q "$SANDBOX/remote.git" main
 run add app ABC-8 dmitry/ABC-8 >/dev/null
 assert_eq "$(git -C "$PROJ/app" rev-parse origin/main)" "$(git -C "$WT/app/ABC-8" rev-parse HEAD)" "a local default branch only behind origin: origin's, just fetched"
+
+echo "wt interactive fetch"
+REAL_GIT="$(command -v git)"
+mkdir -p "$SANDBOX/tty-shim"
+printf '#!/bin/bash\nif [ "$3" = fetch ]; then read -r answer </dev/tty; [ "$answer" = secret ] || exit 1; sleep 2; fi\nexec "%s" "$@"\n' "$REAL_GIT" > "$SANDBOX/tty-shim/git"
+chmod +x "$SANDBOX/tty-shim/git"
+PROJECTS_DIR="$PROJ" WORKTREES_DIR="$WT" WT_TICKET_MOVE=0 PATH="$SANDBOX/tty-shim:$PATH" \
+    WT_FETCH_TIMEOUT=1 python3 "$TEST_DIR/wt-pty.test.py" "$SCRIPT" \
+    && pass "foreground tty fetch can prompt with redirected stdin and outlast timeout" \
+    || fail "foreground tty fetch can prompt with redirected stdin and outlast timeout" "PTY invocation failed"
 
 echo "wt fetch timeout"
 REAL_GIT="$(command -v git)"
@@ -82,6 +100,9 @@ assert_eq "preserve" "$(<"$WT/app/ABC-1/keep")" "existing worktree is untouched"
 out="$(WT_FETCH_TIMEOUT=1 run add app timeout-test)"; rc=$?
 assert_eq 0 "$rc" "manual retry succeeds after fetch recovers"
 assert_eq "$WT/app/timeout-test" "$out" "retry creates the requested worktree"
+out="$(printf '{"name":"hook-timeout","cwd":"%s"}' "$PROJ/app" | PATH="$SANDBOX/shim:$PATH" WT_FETCH_TIMEOUT=1 run hook-create)"; rc=$?
+[ "$rc" -ne 0 ] && [[ "$out" == *"fetch from origin timed out"* ]] && [ ! -e "$WT/app/hook-timeout" ] \
+    && pass "headless hook fetch is bounded" || fail "headless hook fetch is bounded" "exit $rc: $out"
 
 echo "wt move"
 g -C "$PROJ/app" worktree add -q -b dmitry/ABC-3_stray "$PROJ/app-3" origin/main 2>/dev/null
