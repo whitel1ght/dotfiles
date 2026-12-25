@@ -383,6 +383,25 @@ for doc in "$F" "$P"; do
 done
 has "$P" 'echo "priority: -"' "pi: creation writes the priority header"
 
+# F-251: one open priority key locks dispatch to that item; a notes line is not a header.
+QUEUE="$TEST_DIR/../../../pi/extensions/daily/queue.ts" node --input-type=module <<'NODE'
+import assert from 'node:assert/strict'
+import { pathToFileURL } from 'node:url'
+const base = pathToFileURL(process.env.QUEUE).href.replace(/queue\.ts$/, '')
+const { reconcileQueue } = await import(base + 'queue.ts')
+const { v2Defaults } = await import(base + 'models.ts')
+const plan = (...lines) => ['<!-- start-day:start -->', ...lines, '<!-- start-day:end -->'].join('\n')
+const row = key => `- ${key} | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main | stage=simple`
+const diary = plan('- [ ] ECFX-11 fix', '- [ ] ECFX-12 fix')
+const state = ['# run-day 2026-01-01', 'max_agents: 2', 'priority: ecfx-11', row('ecfx-11'), row('ecfx-12'), 'notes:', '  priority: ecfx-12'].join('\n')
+const q = reconcileQueue({ today: '2026-01-01', diary, state, provisional: '', approved: true, pool: [v2Defaults.worker, v2Defaults.bounded] })
+assert.equal(q.error, '')
+assert.deepEqual(q.eligible.map(c => c.label), ['ECFX-11'])
+assert.equal(q.candidates.find(c => c.key === 'ecfx-12').blocked, 'priority lock')
+NODE
+[ $? -eq 0 ] && pass "priority: one open key locks dispatch; a non-priority plan line is not dispatched" \
+  || fail "priority lock dispatch" "non-priority plan line was dispatched or the lock header was misread"
+
 echo "== reported commit check (F-367) =="
 commit_rule() { awk '/^[*][*]Reported commit check[.][*][*]/{f=1} f&&/^$/{exit} f' "$1" | tr '\n' ' ' | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'; }
 rule_a="$(commit_rule "$F")"

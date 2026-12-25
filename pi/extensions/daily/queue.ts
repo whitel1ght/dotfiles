@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { itemKey, parseAgent } from "./mod/agentfile.ts";
 import { extractBlock, mrKeysOf, parseItems, ticketKey } from "./mod/diary.ts";
-import { parseRunState } from "./mod/runstate.ts";
+import { parseRunState, runStateHeader } from "./mod/runstate.ts";
 import { recheckDue } from "./mod/waits.ts";
 import { REPORT_MARK } from "./mod/warm.ts";
 import { resolveModels, v2Defaults, type DailyModels } from "./models.ts";
@@ -131,16 +131,12 @@ export function reconcileQueue(input: QueueInput) {
   const runs = stateRows.parsed, pre = preRows.parsed;
   const all = [...runs, ...pre];
   const external = new Set(all.filter(r => r.owner?.startsWith("external:")).flatMap(r => [r.key, r.owner.slice(9).toLowerCase()]));
-  const header = (name: string) => {
-    const re = new RegExp(`^[ \\t]*${name}:`, "i");
-    const lines = state.split("\n").filter(l => re.test(l));
-    return lines.length === 1 ? lines[0].replace(re, "").trim().toLowerCase() : "";
-  };
-  const capRaw = header("max_agents");
+  const capRaw = runStateHeader(state, "max_agents") ?? "";
   const cap = /^\d+$/.test(capRaw) ? Number(capRaw) : NaN;
-  const pauseRaw = /^[ \t]*pause:/im.test(state) ? header("pause") : "-";
+  const pauseHeader = runStateHeader(state, "pause");
+  const pauseRaw = pauseHeader === null ? "-" : pauseHeader;
   const paused = pauseRaw === "-" ? [] : pauseRaw.split(",").map(k => k.trim());
-  const priorityRaw = header("priority");
+  const priorityRaw = runStateHeader(state, "priority") ?? "";
   const priority = priorityRaw === "-" ? [] : priorityRaw.split(",").map(k => k.trim());
   const plan = items.map(item => {
     const ticket = ticketKey(item.text);
