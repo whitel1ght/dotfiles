@@ -43,10 +43,11 @@ g -C "$PROJ/app" remote set-head origin -a >/dev/null
 TM_LOG="$SANDBOX/ticket-move.log"
 printf '#!/bin/bash\necho "$*" >> "%s"\n' "$TM_LOG" > "$SANDBOX/ticket-move"
 chmod +x "$SANDBOX/ticket-move"
-run() {
+wtc() {
     PROJECTS_DIR="$PROJ" WORKTREES_DIR="$WT" CLAUDE_PROJECTS="$HIST" WT_TICKET_MOVE="$SANDBOX/ticket-move" \
-    XDG_STATE_HOME="$SANDBOX/state" "$SCRIPT" "$@" 2>&1
+    XDG_STATE_HOME="$SANDBOX/state" "$SCRIPT" "$@"
 }
+run() { wtc "$@" 2>&1; }
 
 echo "wt add"
 out="$(run add app ABC-1 dmitry/ABC-1_new)"
@@ -84,25 +85,101 @@ PROJECTS_DIR="$PROJ" WORKTREES_DIR="$WT" WT_TICKET_MOVE=0 PATH="$SANDBOX/tty-shi
 echo "wt fetch timeout"
 REAL_GIT="$(command -v git)"
 mkdir -p "$SANDBOX/shim"
-printf '#!/bin/bash\nif [ "$3" = fetch ]; then sleep 4; exit 1; fi\nexec "%s" "$@"\n' "$REAL_GIT" > "$SANDBOX/shim/git"
+# SHIM_PLAN names what each fetch attempt does, in order; the last word repeats.
+cat > "$SANDBOX/shim/git" <<EOF
+#!/bin/bash
+if [ "\$3" = fetch ]; then
+    echo x >> "$SANDBOX/attempts"
+    n=\$(( \$(wc -l < "$SANDBOX/attempts") ))
+    plan=(\$SHIM_PLAN)
+    case "\${plan[\$((n - 1))]:-\${plan[\${#plan[@]} - 1]}}" in
+        hang) sleep 4; exit 1 ;;
+        closed) echo "Connection closed by 172.65.251.78 port 22" >&2
+                echo "fatal: Could not read from remote repository." >&2; exit 128 ;;
+        auth) echo "git@gitlab.com: Permission denied (publickey)." >&2
+              echo "fatal: Could not read from remote repository." >&2; exit 128 ;;
+        appear) mkdir -p "\$SHIM_APPEAR" && echo theirs > "\$SHIM_APPEAR/theirs" ;;
+    esac
+fi
+exec "$REAL_GIT" "\$@"
+EOF
 chmod +x "$SANDBOX/shim/git"
-echo preserve > "$WT/app/ABC-1/keep"
+# shimmed <plan> <wt args>: stdout in $out, stderr in $err, exit in $rc, fetches in $tries
+shimmed() {
+    local plan="$1"; shift
+    : > "$SANDBOX/attempts"
+    out="$(PATH="$SANDBOX/shim:$PATH" SHIM_PLAN="$plan" WT_FETCH_TIMEOUT=1 wtc "$@" 2>"$SANDBOX/err")"; rc=$?
+    err="$(<"$SANDBOX/err")"
+    tries=$(( $(wc -l < "$SANDBOX/attempts") ))
+}
+no_worktree() { # name label
+    [ ! -e "$WT/app/$1" ] && [ "$before" = "$(git -C "$PROJ/app" worktree list --porcelain)" ] \
+        && pass "$2" || fail "$2" "a worktree was left or registered"
+}
+
+g -C "$SANDBOX/seed" commit -q --allow-empty -m "not fetched yet" && g -C "$SANDBOX/seed" push -q "$SANDBOX/remote.git" main
+known="$(git -C "$PROJ/app" rev-parse origin/main)"
+shimmed "hang" add app offline dmitry/offline
+assert_eq 0 "$rc" "two timeouts fall back to the fetched refs"
+assert_eq 2 "$tries" "after exactly two attempts"
+assert_eq "$WT/app/offline" "$out" "fallback prints only the path on stdout"
+assert_contains "$err" "fetch from origin timed out after 1s" "timeout identifies fetch and origin"
+assert_contains "$err" "origin was unreachable" "fallback warns"
+assert_contains "$err" "$(git -C "$PROJ/app" rev-parse --short "$known")" "warning names the base commit"
+assert_contains "$err" "git fetch" "warning says to fetch and rebase"
+assert_eq "$known" "$(git -C "$WT/app/offline" rev-parse HEAD 2>/dev/null)" "fallback branches from the last fetched default branch"
+assert_ok "fallback worktree is usable" git -C "$WT/app/offline" status
+assert_ok "fallback initialises submodules" test -f "$WT/app/offline/lib/sub/.git"
+
+shimmed "closed" add app closed dmitry/closed
+assert_eq "0 2" "$rc $tries" "a closed connection is retried, then falls back"
+assert_contains "$err" "Connection closed by" "git's stderr is shown"
+assert_contains "$err" "origin was unreachable" "closed connection warns"
+
+shimmed "hang ok" add app second-try dmitry/second-try
+assert_eq "0 2" "$rc $tries" "a timeout then a successful retry"
+case "$err" in *"origin was unreachable"*) fail "no warning when the retry works" "$err" ;; *) pass "no warning when the retry works" ;; esac
+assert_eq "$(git -C "$SANDBOX/seed" rev-parse main)" "$(git -C "$WT/app/second-try" rev-parse HEAD 2>/dev/null)" "the retry's fetch is used"
+
 before="$(git -C "$PROJ/app" worktree list --porcelain)"
-start=$(date +%s)
-out="$(PATH="$SANDBOX/shim:$PATH" WT_FETCH_TIMEOUT=1 run add app timeout-test 2>&1)"; rc=$?
-elapsed=$(( $(date +%s) - start ))
-[ "$rc" -ne 0 ] && [ "$elapsed" -lt 3 ] && pass "fetch timeout fails promptly" || fail "fetch timeout fails promptly" "exit $rc after ${elapsed}s"
-assert_contains "$out" "fetch from origin timed out" "timeout identifies fetch and origin"
-assert_contains "$out" "retry" "timeout suggests a manual retry"
-assert_ok "timeout leaves no destination" test ! -e "$WT/app/timeout-test"
-assert_eq "$before" "$(git -C "$PROJ/app" worktree list --porcelain)" "timeout registers no worktree"
+shimmed "auth ok" add app denied dmitry/denied
+assert_eq "1 1" "$rc $tries" "an authentication failure dies after one attempt"
+assert_contains "$err" "no worktree created" "and says so"
+assert_contains "$err" "Permission denied" "with git's reason"
+no_worktree denied "authentication failure leaves no worktree"
+shimmed "hang auth" add app denied dmitry/denied
+assert_eq "1 2" "$rc $tries" "an authentication failure on the retry dies too"
+no_worktree denied "and leaves no worktree"
+
+git clone -q "$SANDBOX/remote.git" "$PROJ/nobase" 2>/dev/null
+git -C "$PROJ/nobase" remote set-head origin -d
+shimmed "closed" add nobase x dmitry/x
+assert_eq 1 "$rc" "no fetched base ref: dies"
+assert_contains "$err" "no worktree created" "and says so"
+assert_ok "no fetched base ref: no worktree" test ! -e "$WT/nobase/x"
+
+echo preserve > "$WT/app/ABC-1/keep"
+SHIM_APPEAR="$WT/app/raced" shimmed "appear" add app raced dmitry/raced
+assert_eq 1 "$rc" "a destination that appears during the fetch stops the add"
+assert_contains "$err" "already exists" "and says why"
+assert_eq "theirs" "$(ls "$WT/app/raced")" "and is left untouched"
 assert_eq "preserve" "$(<"$WT/app/ABC-1/keep")" "existing worktree is untouched"
-out="$(WT_FETCH_TIMEOUT=1 run add app timeout-test)"; rc=$?
-assert_eq 0 "$rc" "manual retry succeeds after fetch recovers"
-assert_eq "$WT/app/timeout-test" "$out" "retry creates the requested worktree"
-out="$(printf '{"name":"hook-timeout","cwd":"%s"}' "$PROJ/app" | PATH="$SANDBOX/shim:$PATH" WT_FETCH_TIMEOUT=1 run hook-create)"; rc=$?
-[ "$rc" -ne 0 ] && [[ "$out" == *"fetch from origin timed out"* ]] && [ ! -e "$WT/app/hook-timeout" ] \
-    && pass "headless hook fetch is bounded" || fail "headless hook fetch is bounded" "exit $rc: $out"
+
+run add app gone dmitry/gone >/dev/null
+run add app other-gone dmitry/other-gone >/dev/null
+rm -rf "$WT/app/gone" "$WT/app/other-gone"
+out="$(run add app gone dmitry/gone)"; rc=$?
+assert_eq "0 $WT/app/gone" "$rc $out" "recovers a registration whose directory is missing"
+assert_eq "dmitry/gone" "$(git -C "$WT/app/gone" branch --show-current 2>/dev/null)" "on the same branch"
+assert_contains "$(git -C "$PROJ/app" worktree list --porcelain)" "worktree $WT/app/other-gone" "and clears no other registration"
+git -C "$PROJ/app" worktree lock "$WT/app/gone" && rm -rf "$WT/app/gone"
+out="$(run add app gone dmitry/gone)"; rc=$?
+[ "$rc" -ne 0 ] && pass "a locked registration is not cleared" || fail "a locked registration is not cleared" "$out"
+assert_contains "$(git -C "$PROJ/app" worktree list --porcelain)" "worktree $WT/app/gone" "and stays registered"
+
+shimmed "hang" hook-create <<<"$(printf '{"name":"hook-timeout","cwd":"%s"}' "$PROJ/app")"
+[ "$rc" -eq 0 ] && [ "$out" = "$WT/app/hook-timeout" ] && [[ "$err" == *"origin was unreachable"* ]] \
+    && pass "headless hook fetch is bounded and falls back" || fail "headless hook fetch is bounded and falls back" "exit $rc: $out $err"
 
 echo "wt move"
 g -C "$PROJ/app" worktree add -q -b dmitry/ABC-3_stray "$PROJ/app-3" origin/main 2>/dev/null
