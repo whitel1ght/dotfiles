@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Read-only report of the coach fix queue: what broke, why, and how it was fixed.
+#
+#   friction-report
+#
+# Reads $COACH_STATE_DIR/queue/F-NNN.json and the ledger F-files ($FRICTION_WIKI), writes
+# $FRICTION_WIKI/reports/<today>.md and commits it with wiki-commit. Nothing else is written:
+# the queue, the ledger and the logs are only read, and log contents never reach the report
+# (their paths do). Invoked by checkout path (~/projects/dotfiles/bin/friction-report); not
+# linked onto PATH.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$(readlink "$0" || echo "$0")")" && pwd)"
+FRICTION_WIKI="${FRICTION_WIKI:-$HOME/wiki/work/friction}"
+COACH_STATE_DIR="${COACH_STATE_DIR:-$HOME/.local/state/coach}"
+WIKI_COMMIT="${WIKI_COMMIT:-$HERE/wiki-commit}"
+QUEUE="$COACH_STATE_DIR/queue"
+LOGS="$COACH_STATE_DIR/logs"
+DATE="$(date +%F)"
+REPORT="$FRICTION_WIKI/reports/$DATE.md"
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+case "${1:-}" in -h | --help | help) usage; exit 0 ;; "") ;; *) usage >&2; exit 2 ;; esac
+
+fm_get() { # file key
+  awk -v k="$2" 'NR == 1 && $0 != "---" { exit } NR > 1 && $0 == "---" { exit }
+    index($0, k ":") == 1 { v = substr($0, length(k) + 2); sub(/^ +/, "", v); print v; exit }' "$1"
+}
+section_get() { # file name
+  awk -v n="## $2" '$0 == n { on = 1; next } /^## / { on = 0 } on' "$1"
+}
+eli5() { # file label: the labeled line of the ## ELI5 block, empty when absent
+  section_get "$1" ELI5 | sed -n "s/^$2: //p" | head -1
+}
+qfile() { printf '%s/%s.json' "$QUEUE" "$1"; }
+qget() { jq -r --arg k "$2" 'if .[$k] == null then "" else .[$k] | tostring end' "$(qfile "$1")"; }
+entries() { # all queue files as one JSON array
+  local f
+  for f in "$QUEUE"/F-*.json; do
+    [ -f "$f" ] || continue
+    jq -c . "$f" 2>/dev/null || echo "friction-report: skipping unreadable $f" >&2
+  done | jq -s .
+}
+
+mkdir -p "$FRICTION_WIKI/reports"
+tmp="$(mktemp "$REPORT.XXXXXX")" || exit 1
+trap 'rm -f "$tmp"' EXIT
+{
+  echo "# Friction report — $DATE"
+  echo
+  all="$(entries)"
+  if [ "$(jq 'length' <<<"$all")" = 0 ]; then
+    echo "Nothing in the fix queue."
+  else
+    jq -r 'group_by(.state) | map("\(length) \(.[0].state)") | join(", ")' <<<"$all" |
+      sed 's/^/Queue: /; s/$/./'
+  fi
+  echo
+  echo "## Entries"
+  # landed first, then failed, held, and the jobs still in flight; oldest id within a state
+  for id in $(jq -r 'def rank: {landed: 0, failed: 1, held: 2, built: 3, running: 4, queued: 5}[.state] // 6;
+      sort_by(rank, .id) | .[].id' <<<"$all"); do
+    f="$FRICTION_WIKI/$id.md"
+    st="$(qget "$id" state)"
+    echo
+    echo "### $id · $st"
+    echo
+    if [ -f "$f" ]; then
+      what="$(eli5 "$f" 'What went wrong')"
+      if [ -n "$what" ]; then
+        echo "- What went wrong: $what"
+        echo "- Why: $(eli5 "$f" Why)"
+        echo "- Suggested fix: $(eli5 "$f" 'Suggested fix')"
+        echo "- Fixable: $(eli5 "$f" Fixable)"
+      else
+        # no ELI5 block yet: the proposal's first line says what the fix is for
+        echo "- What: $(section_get "$f" Proposal | awk 'NF { print; exit }' | cut -c1-200)"
+      fi
+    fi
+    fix="$(qget "$id" fix)"
+    [ -z "$fix" ] || echo "- Fix: $fix"
+    cmd="$(qget "$id" test_cmd)"
+    if [ -n "$cmd" ]; then
+      tested="$(qget "$id" tested)"
+      if [ -n "$tested" ]; then
+        echo "- Tests: \`$cmd\` — passed at $(git rev-parse --short "$tested" 2>/dev/null || echo "$tested")"
+      else
+        echo "- Tests: \`$cmd\` — not passed yet"
+      fi
+    fi
+    reason="$(qget "$id" reason)"
+    [ -z "$reason" ] || echo "- Reason: $reason"
+    echo "- Logs: job $LOGS/$id.job.log$([ -f "$LOGS/$id.land.log" ] && echo ", land $LOGS/$id.land.log")"
+  done
+  echo
+  echo "## Held safety items"
+  echo
+  held=0
+  for id in $(jq -r '.[] | select(.state == "held") | .id' <<<"$all"); do
+    echo "- $id (held): $(qget "$id" reason)"
+    held=1
+  done
+  # safety entries still waiting for the owner's yes, not in the queue at all
+  for f in "$FRICTION_WIKI"/F-*.md; do
+    [ -f "$f" ] || continue
+    id="$(basename "$f" .md)"
+    case "$(fm_get "$f" status)" in proposed | offered) ;; *) continue ;; esac
+    [ "$(fm_get "$f" safety)" = true ] || continue
+    [ ! -f "$(qfile "$id")" ] || continue
+    echo "- $id: safety change awaiting the owner's yes ($(section_get "$f" Proposal | awk 'NF { print; exit }' | cut -c1-120))"
+    held=1
+  done
+  [ "$held" = 1 ] || echo "None."
+} >"$tmp"
+mv "$tmp" "$REPORT"
+trap - EXIT
+"$WIKI_COMMIT" --by pi -m "friction report $DATE" -- "$REPORT"
+echo "$REPORT"
