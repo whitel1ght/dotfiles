@@ -1,0 +1,13 @@
+[Unit]
+Description=qBittorrent Flatpak (WebUI on :8080, behind the Mac's qbit-tunnel)
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/flatpak run org.qbittorrent.qBittorrent
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

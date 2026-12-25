@@ -71,6 +71,15 @@ otherwise once per start, and launchd restarts it either way. Copy that shape
 for another service: a free local port, a `*.localhost` name, and a
 `bin/<name>-tunnel` + `launchd/<name>-tunnel.plist` pair wired into install.sh.
 
+qBittorrent itself runs on the ThinkPad as a `systemd --user` unit
+(`thinkpad/qbittorrent.service`, Flatpak app, enabled under
+`default.target` so it comes back at desktop login after a reboot —
+before that unit existed, every reboot left :8080 dead until someone
+relaunched the app by hand). Install it on the ThinkPad with
+`install -m 644 thinkpad/qbittorrent.service ~/.config/systemd/user/ &&
+systemctl --user daemon-reload && systemctl --user enable --now qbittorrent`.
+Linger is off, so it starts at login, not before anyone logs in.
+
 Two gotchas found building it: a service that validates the `Host` header
 (qBittorrent does, the port included) accepts the name only because Caddy sits
 on :80 and the browser then sends no port — a raw `curl 127.0.0.1:8090` gets
