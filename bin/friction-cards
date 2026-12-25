@@ -54,7 +54,10 @@
 # Ledger text reaches the deck only through stdin (the card's context) or one quoted argument
 # (the question, one line); never through the shell's word splitting or eval.
 # FRICTIONS_BIN (default ~/.local/bin/frictions), FRICTION_LEDGER, COACH_FIX, FRICTION_WIKI,
-# COACH_STATE_DIR, COACH_HARNESS, COACH_PROMPT_CMD, COACH_REPOS_DIR can be overridden (the tests do).
+# COACH_STATE_DIR, COACH_HARNESS, COACH_PROMPT_CMD, COACH_REPOS_DIR, RUN_DAY_STATE, DIARY_DIR
+# can be overridden (the tests do). While a day session runs (its RUN_DAY_STATE/<today>.md
+# exists and the diary has no daily-report marker), sync files no new cards; it still closes
+# stale cards, and filing resumes once the marker exists.
 set -euo pipefail
 
 command -v jq >/dev/null 2>&1 || { echo "friction-cards: jq is required and was not found on PATH" >&2; exit 1; }
@@ -68,6 +71,8 @@ COACH_HARNESS="${COACH_HARNESS:-claude}"
 COACH_REPOS_DIR="${COACH_REPOS_DIR:-$HOME/projects}"
 COACH_STALE_GRACE="${COACH_STALE_GRACE:-30}"
 COACH_REPLY_MAX="${COACH_REPLY_MAX:-1800}"
+RUN_DAY_STATE="${RUN_DAY_STATE:-$HOME/.local/state/run-day}"
+DIARY_DIR="${DIARY_DIR:-$HOME/wiki/diary}"
 SELF="$HERE/friction-cards"
 LOG="$COACH_STATE_DIR/logs/cards.log"
 REPLIES="$COACH_STATE_DIR/replies"
@@ -77,6 +82,12 @@ HELD=""
 die() { echo "friction-cards: $*" >&2; exit 1; }
 need() { [ $# -ge 2 ] || die "$1 needs a value"; }
 one_line() { tr '\n\r\t' '   ' <<<"$1" | sed 's/  */ /g; s/^ //; s/ $//'; }
+
+# a day session is running: its run-state file exists and the diary has no daily-report marker yet
+day_running() {
+  local d; d="$(date +%F)"
+  [ -f "$RUN_DAY_STATE/$d.md" ] && ! grep -qF '<!-- daily-report:start -->' "$DIARY_DIR/$d.md" 2>/dev/null
+}
 
 lock() { # name [tries, 0.2 s apart; default 150]; a dead holder's lock is taken over
   local d="$COACH_STATE_DIR/.$1.lock" i=0 pid
@@ -113,6 +124,12 @@ card_context() { # item JSON on stdin -> the card's markdown
     def asked: (.discussion | sub("^[0-9-]+: you asked: "; "") | split(" · coach: ")) as $p
       | "**You asked:** \($p[0])" + (if ($p | length) > 1 then "\n\n**Answer:** \($p[1:] | join(" · coach: "))" else "" end);
     def keeps: "## What keeps happening\n\nSeen \(.count) times on \(.days) days.\n\n" + (.evidence | bullets);
+    def plain: (.eli5 // {}) as $e
+      | [ (if ($e.what_went_wrong // "") != "" then "What went wrong: \($e.what_went_wrong)" else empty end),
+          (if ($e.why // "") != "" then "Why: \($e.why)" else empty end),
+          (if ($e.suggested_fix // "") != "" then "Suggested fix: \($e.suggested_fix)" else empty end),
+          (if ($e.fixable // "") != "" then "Fixable: \($e.fixable)" else empty end) ]
+      | if length > 0 then "## In plain words\n\n" + join("\n") else empty end;
     if .card == "landed" then
       [ (if .reason != "" then "**Note:** \(.reason)" else empty end),
         "## What landed\n\n\(.proposal_summary)\n\nTo undo it: `git revert \(.fix)`" ]
@@ -123,6 +140,7 @@ card_context() { # item JSON on stdin -> the card's markdown
         (if .reason != "" then "**Note:** \(.reason)" else empty end),
         (if .discussion != "" then asked else empty end),
         keeps,
+        plain,
         (if .diagnosis != "" then "## Why\n\n\(.diagnosis)" else empty end),
         "## The fix" + (if .rung != "" then " (\(.rung))" else "" end) + "\n\n"
           + (if (.change | length) > 0 then "Before → after:\n\n" + (.change | bullets) else .proposal end),
@@ -188,16 +206,20 @@ sync_locked() { # date; the caller holds the cards lock
     "$FRICTIONS_BIN" close "$id" >/dev/null && echo "closed $id for $(jq -r .key <<<"$row") (entry is ${st:-gone})"
   done < <(jq -c '.[] | select(.key | test("^F-[0-9]+$"))' <<<"$open")
   open="$("$FRICTIONS_BIN" list --json)"
-  while IFS= read -r item; do
-    id="$(jq -r .id <<<"$item")"
-    jq -e --arg k "$id" 'any(.[]; .key == $k)' <<<"$open" >/dev/null && continue
-    file_card "$item" "$date_" 0 || true
-  done < <(jq -c '.file[]' <<<"$cards")
-  while IFS= read -r item; do
-    id="$(jq -r .id <<<"$item")"
-    jq -e --arg k "$id" 'any(.[]; .key == $k)' <<<"$open" >/dev/null && continue
-    file_card "$item" "$date_" 1 || true
-  done < <(jq -c '.results[]' <<<"$cards")
+  # while a day session runs, file no new cards; closing stale cards above still happens,
+  # and filing resumes once the diary's daily-report marker exists
+  if ! day_running; then
+    while IFS= read -r item; do
+      id="$(jq -r .id <<<"$item")"
+      jq -e --arg k "$id" 'any(.[]; .key == $k)' <<<"$open" >/dev/null && continue
+      file_card "$item" "$date_" 0 || true
+    done < <(jq -c '.file[]' <<<"$cards")
+    while IFS= read -r item; do
+      id="$(jq -r .id <<<"$item")"
+      jq -e --arg k "$id" 'any(.[]; .key == $k)' <<<"$open" >/dev/null && continue
+      file_card "$item" "$date_" 1 || true
+    done < <(jq -c '.results[]' <<<"$cards")
+  fi
 }
 
 # --badge is the tmux status bar: only cards that need an answer. A notice stays in the deck, so the

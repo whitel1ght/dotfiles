@@ -143,6 +143,9 @@ def bashdiag($cmd):
       | select(tonumber <= 255)] | first) as $code
   | ([$lines[] | bashline] | last // "\($cmd | bashfamily) failed")
     + (if $code != null then " (exit code \($code))" else "" end);
+# recovery: a tool failed then succeeded; identity is the bash family for bash, else the tool name
+def toolkey($name; $cmd): ($name | ascii_downcase) as $n | if $n == "bash" then "bash:\($cmd | bashfamily)" else $n end;
+def errlabel($name; $cmd; $x): if ($name | ascii_downcase) == "bash" then ($x | bashdiag($cmd)) else "\($name) error" end;
 # quoted strings blanked, so a ; & | or newline inside one is not a statement separator
 def unq: gsub("'"'"'[^'"'"']*'"'"'|\"([^\"\\\\]|\\\\.)*\""; "Q");
 def ourtool: any(unq | splits("[;&|\\n]+");
@@ -219,14 +222,20 @@ if ! $live && [ -d "$PI_SUB_STATE_DIR" ]; then
     [ -f "$d/events.jsonl" ] && jq -cR --arg f "$d/events.jsonl" "$DEF"'
       (fromjson? // empty) | select(.type == "auto_retry_start") |
       rec("pi-sub"; "retry"; "auto retry: \(.errorMessage // "unknown")"; ""; "\($f):\(input_line_number)"; "high")' "$d/events.jsonl" | emit
+    # retried then finished cleanly: a recovery, with the retry event and the done exit as evidence
+    if [ -f "$d/exit.json" ] && [ -f "$d/events.jsonl" ] && jq -e '.how == "done"' "$d/exit.json" >/dev/null 2>&1; then
+      rline="$(grep -n 'auto_retry_start' "$d/events.jsonl" | head -1 | cut -d: -f1)"
+      [ -n "$rline" ] && jq -cn --arg f "$d/exit.json" --arg ef "$d/events.jsonl" --argjson n "$rline" "$DEF"'
+        rec("pi-sub"; "recovery"; "agent recovered after auto retry"; ""; "\($ef):\($n), \($f):1"; "high")' | emit
+    fi
   done < <(find "$PI_SUB_STATE_DIR" -maxdepth 2 -name meta.json 2>/dev/null | while IFS= read -r m; do
     jq -r --arg date "$date_" "$DEF"'select((.started_at // "") | length > 0 and ldate == $date) | input_filename | sub("/meta.json$"; "")' "$m" 2>/dev/null
   done)
 fi
 
 claude_prog="$DEF"'
-foreach inputs as $e ({f: null, tools: {}, lastq: false, atext: "", int: false, pint: false};
-  (if .f != $e._file then {f: $e._file, tools: {}, lastq: false, atext: "", int: false, pint: false} else . end)
+foreach inputs as $e ({f: null, tools: {}, lasterr: {}, recov: [], lastq: false, atext: "", int: false, pint: false};
+  (if .f != $e._file then {f: $e._file, tools: {}, lasterr: {}, recov: [], lastq: false, atext: "", int: false, pint: false} else . end)
   | ($e | if .type == "user" and (.isMeta | not) then
       (.message.content | if type == "string" then . elif all(.[]; .type != "tool_result") then text else null end) else null end) as $px
   | ($e | [.message.content | arrays | .[] | select(.type == "tool_result" and .is_error == true) | (.content | text) | select(test("doesn.t want to proceed"; "i"))] | length > 0) as $den
@@ -239,7 +248,23 @@ foreach inputs as $e ({f: null, tools: {}, lastq: false, atext: "", int: false, 
       {key: .id, value: {name, cmd: (.input.command // .input.file_path // .input.pattern // .input.url // (.input | tostring))}}] | from_entries)
   elif $den or ($px | type == "string" and startswith("[Request interrupted")) then .int = true
   elif $e._origin then .pint = .int | .int = false
-  else . end;
+  else . end
+  | .recov = []
+  | if $e.type == "user" and ($e.message.content | type) == "array" then
+      reduce ($e.message.content[] | select(.type == "tool_result" and .tool_use_id)) as $r (.;
+        (.tools[$r.tool_use_id] // {name: "tool", cmd: ""}) as $t
+        | (toolkey($t.name; $t.cmd)) as $k
+        | ($r.content | text) as $x
+        | if $r.is_error == true then
+            (if ($x | test("doesn.t want to proceed|requires approval|permission to use|was denied"; "i")) then .
+             else .lasterr[$k] = {ev: "\($e._file):\($e._line)", label: errlabel($t.name; $t.cmd; $x)} end)
+          else
+            (if .lasterr[$k] then
+              .recov += [{err_ev: .lasterr[$k].ev, label: .lasterr[$k].label, identity: $k}]
+              | del(.lasterr[$k])
+            else . end)
+          end)
+    else . end;
   . as $st
   | select($e._today)
   | ("\($e._file):\($e._line)") as $ev
@@ -260,11 +285,12 @@ foreach inputs as $e ({f: null, tools: {}, lastq: false, atext: "", int: false, 
         elif ($e._origin and ($x | correction($st.lastq))) then rec("claude"; "correction"; $x; $key; $ev; "low")
         else empty end
     else empty end) | . + {ts: ($e.timestamp | utc), id: (.id // $e._id)}),
-    (select($e._origin) | signal("claude"; $e.timestamp; $e._session; $e._cwd; $key; ($e.message.content | text); $st.atext; $st.lastq; $st.pint) + {origin: $e._origin}))'
+    (select($e._origin) | signal("claude"; $e.timestamp; $e._session; $e._cwd; $key; ($e.message.content | text); $st.atext; $st.lastq; $st.pint) + {origin: $e._origin}),
+    ($st.recov[] | rec("claude"; "recovery"; .label; $key; "\(.err_ev), \($ev)"; "high") + {ts: ($e.timestamp | utc), id: ("recovery:" + $e._id + ":" + .identity)}))'
 
 pi_prog="$DEF"'
-foreach inputs as $e ({f: null, tools: {}, cwd: "", lastq: false, atext: "", int: false, pint: false};
-  (if .f != $e._file then {f: $e._file, tools: {}, cwd: $e._cwd, lastq: false, atext: "", int: false, pint: false} else . end)
+foreach inputs as $e ({f: null, tools: {}, cwd: "", lasterr: {}, recov: [], lastq: false, atext: "", int: false, pint: false};
+  (if .f != $e._file then {f: $e._file, tools: {}, cwd: $e._cwd, lasterr: {}, recov: [], lastq: false, atext: "", int: false, pint: false} else . end)
   | if $e.message.role == "assistant" then
     ([$e.message.content[]? | select(.type == "text") | .text] | join(" ")) as $at
     | .lastq = ($at | rtrimstr(" ") | rtrimstr("\n") | endswith("?"))
@@ -273,7 +299,21 @@ foreach inputs as $e ({f: null, tools: {}, cwd: "", lastq: false, atext: "", int
     | .tools += ([$e.message.content[]? | select(.type == "toolCall") |
       {key: .id, value: {name, cmd: (.arguments.command // .arguments.path // .arguments.url // (.arguments | tostring))}}] | from_entries)
   elif $e._origin then .pint = .int | .int = false
-  else . end;
+  else . end
+  | .recov = []
+  | (if $e.message.role == "toolResult" and $e.message.toolCallId then
+      (.tools[$e.message.toolCallId] // {name: ($e.message.toolName // "tool"), cmd: ""}) as $t
+      | (toolkey($t.name; $t.cmd)) as $k
+      | ($e.message.content | text) as $x
+      | if $e.message.isError == true then
+          .lasterr[$k] = {ev: "\($e._file):\($e._line)", label: errlabel($t.name; $t.cmd; $x)}
+        else
+          (if .lasterr[$k] then
+            .recov += [{err_ev: .lasterr[$k].ev, label: .lasterr[$k].label, identity: $k}]
+            | del(.lasterr[$k])
+          else . end)
+        end
+    else . end);
   . as $st
   | select($e._today)
   | ("\($e._file):\($e._line)") as $ev
@@ -289,7 +329,8 @@ foreach inputs as $e ({f: null, tools: {}, cwd: "", lastq: false, atext: "", int
       ($m.content | text) as $x
       | select($x | correction($st.lastq)) | rec("pi"; "correction"; $x; $key; $ev; "low")
     else empty end) | . + {ts: ($e.timestamp | utc), id: $e._id, file: (if .cmd then $st.f else null end)}),
-    (select($e._origin) | signal("pi"; $e.timestamp; $e._session; $st.cwd; $key; ($m.content | text); $st.atext; $st.lastq; $st.pint) + {origin: $e._origin}))'
+    (select($e._origin) | signal("pi"; $e.timestamp; $e._session; $st.cwd; $key; ($m.content | text); $st.atext; $st.lastq; $st.pint) + {origin: $e._origin}),
+    ($st.recov[] | rec("pi"; "recovery"; .label; $key; "\(.err_ev), \($ev)"; "high") + {ts: ($e.timestamp | utc), id: ("recovery:" + $e._id + ":" + .identity)}))'
 
 # Stream the shared typed transcript reader into the existing jq detectors. No
 # transcript copies on disk. A pointer is a wakeup, never a second observation.
@@ -346,6 +387,7 @@ def live_sources():
     start = max(cutoff, epoch(day + 'T00:00'))
     for folder in sorted(Path(children).iterdir()):
         path = folder / 'exit.json'
+        done_exit = None
         if path.is_file() and path.stat().st_mtime >= start:
             x = json.loads(path.read_bytes())
             t = epoch(x['ended_at']) if x.get('ended_at') else path.stat().st_mtime
@@ -357,14 +399,27 @@ def live_sources():
                 else:
                     error = x.get('error') or 'exit code ' + str(x.get('code'))
                     emit(path, 1, t, 'pi-sub', 'tool_error', 'agent failed: ' + error)
+            else:
+                done_exit = (path, t)
         path = folder / 'events.jsonl'
         if not path.is_file() or path.stat().st_mtime < start:
             continue
         meta = json.loads((folder / 'meta.json').read_bytes())
+        retry_at = None
         for n, e in records(path, True):
             if e.get('type') == 'auto_retry_start':
                 t = epoch(e.get('timestamp') or e.get('ts') or meta['started_at'])
                 emit(path, n, t, 'pi-sub', 'retry', 'auto retry: ' + e.get('errorMessage', 'unknown'))
+                if retry_at is None:
+                    retry_at = (n, t)
+        if done_exit is not None and retry_at is not None:
+            ep, et = done_exit
+            n, t = retry_at
+            if eligible(et):
+                ts = datetime.datetime.fromtimestamp(et, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+                print(json.dumps(dict(id=digest(str(path), n, 'recovery'), source='pi-sub', kind='recovery',
+                                      msg='agent recovered after auto retry', key='', sig=None, confidence='high',
+                                      evidence=f'{path}:{n}, {ep}:1', ts=ts)))
 
 
 if since:
@@ -394,7 +449,7 @@ for h, prog in [('claude', claude), ('pi', pi)]:
                         if block.get('type') == 'tool_result' and block.get('tool_use_id'):
                             block['_id'] = digest(h, sid, block['tool_use_id'])
                             pending.discard(block['_id'])
-                if m.get('role') == 'assistant' or (today and (m.get('role') == 'user' or m.get('isError'))):
+                if m.get('role') == 'assistant' or (today and (m.get('role') in ('user', 'toolResult') or m.get('isError'))):
                     print(json.dumps(e), file=proc.stdin)
     if proc.returncode:
         sys.exit(1)

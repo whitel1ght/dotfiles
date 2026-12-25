@@ -227,7 +227,7 @@ assert_eq "false" "$(jq -r .needs_proposal <<<"$out")" "and nothing is left to p
 echo "set — headings in a proposal"
 printf '## Evil\nbody\n# Top\n### keep\n' >"$SANDBOX/evil.md"
 "$SCRIPT" set "$fid" --proposal-file "$SANDBOX/evil.md" --diagnosis "$(printf 'x\n## Y')"
-assert_eq "4" "$(grep -c '^## ' "$FRICTION_WIKI/$fid.md")" "still exactly the four sections"
+assert_eq "5" "$(grep -c '^## ' "$FRICTION_WIKI/$fid.md")" "still exactly the five sections"
 grep -q '^### Evil$' "$FRICTION_WIKI/$fid.md" && grep -q '^### Top$' "$FRICTION_WIKI/$fid.md" && pass "## and # are demoted to ###" || fail "demote" ""
 assert_eq "$(printf '### Evil\nbody\n### Top\n### keep')" "$(awk '/^## Proposal/{f=1;next} /^## /{f=0} f' "$FRICTION_WIKI/$fid.md" | sed '/^$/d')" "the proposal stays in its section"
 
@@ -252,6 +252,20 @@ mine "$SANDBOX/t3.json" 2026-10-22 "claude:tool_error:twice today|tool_error|hig
 assert_eq "1" "$(apply 2026-10-22 "$SANDBOX/t3.json" | jq '.new | length')" "2 occurrences in one day: entry created"
 mine "$SANDBOX/t4.json" 2026-10-22 "x:auth:one auth|auth|high|1|a"
 assert_eq "1" "$(apply 2026-10-22 "$SANDBOX/t4.json" | jq '.new | length')" "other kinds are unchanged"
+
+echo "apply — recovery"
+rm -rf "$FRICTION_WIKI"
+REC="pi:recovery:permission denied (exit code <n>)"
+mine "$SANDBOX/rc1.json" 2026-10-20 "$REC|recovery|high|1|permission denied (exit code 1)"
+OUT="$(apply 2026-10-20 "$SANDBOX/rc1.json")"
+assert_eq "0" "$(jq '.new | length' <<<"$OUT")" "a single recovery sighting does not get an entry"
+mine "$SANDBOX/rc2.json" 2026-10-20 "$REC|recovery|high|2|permission denied (exit code 1)"
+OUT="$(apply 2026-10-20 "$SANDBOX/rc2.json")"
+assert_eq "1" "$(jq '.new | length' <<<"$OUT")" "2 recovery sightings in a day: entry created"
+assert_eq "recovery" "$(jq -r '.new[0].kind' <<<"$OUT")" "the new entry is kind recovery"
+mine "$SANDBOX/rc3.json" 2026-10-21 "$REC|recovery|high|1|permission denied (exit code 1)"
+apply 2026-10-21 "$SANDBOX/rc3.json" >/dev/null
+assert_eq "2" "$(fld F-001 days)" "a later-day recovery sighting updates the entry"
 
 # --- ingest -------------------------------------------------------------------------
 echo "ingest"
@@ -627,6 +641,38 @@ assert_eq "proposed" "$(fld F-003 status)" "items were applied"
 rm -rf "$FRICTION_WIKI" "$CARDS_DIR"
 unset CARDS_DIR
 export FRICTION_WIKI="$SANDBOX/friction"
+
+echo "ingest — ELI5"
+rm -rf "$FRICTION_WIKI"
+cg "$SANDBOX/e1.json" 2026-10-20 "e:tool:plain|tool|2|" "e:tool:nofix|tool|2|" "e:tool:ext|tool|2|" "files:secret:key|secret|1|"
+apply 2026-10-20 "$SANDBOX/e1.json" >/dev/null
+jq -n '{items: {
+  "F-001": {class:"script", diagnosis:"d", rung:"script", proposal:"Wrap it", what_went_wrong:"It broke", why:"A bug", suggested_fix:"Wrap it in a script"},
+  "F-002": {class:"model", diagnosis:"d", nofix:"guard was right", what_went_wrong:"Refused", why:"Guard", suggested_fix:"Nothing"},
+  "F-003": {class:"external", diagnosis:"d", what_went_wrong:"Waiting", why:"Approval", suggested_fix:"Ask"},
+  "F-004": {class:"model", diagnosis:"d", rung:"prompt", proposal:"Rotate the key", what_went_wrong:"Key leaked", why:"Pasted", suggested_fix:"Rotate"}}}' >"$SANDBOX/e1r.json"
+"$SCRIPT" ingest "$SANDBOX/e1r.json" --date 2026-10-20 >/dev/null
+eli5line() { awk '/^## ELI5/{f=1;next} /^## /{f=0} f' "$FRICTION_WIKI/$1.md" | grep "^$2:" | head -1; }
+assert_eq "What went wrong: It broke" "$(eli5line F-001 'What went wrong')" "ELI5 what-went-wrong line written"
+assert_eq "Why: A bug" "$(eli5line F-001 'Why')" "ELI5 why line"
+assert_eq "Suggested fix: Wrap it in a script" "$(eli5line F-001 'Suggested fix')" "ELI5 suggested-fix line"
+assert_eq "Fixable: yes" "$(eli5line F-001 'Fixable')" "a plain suggestion is fixable yes"
+assert_eq "Fixable: no" "$(eli5line F-002 'Fixable')" "a nofix item is fixable no"
+assert_eq "Fixable: no" "$(eli5line F-003 'Fixable')" "an external item is fixable no"
+assert_eq "Fixable: user-steps" "$(eli5line F-004 'Fixable')" "a secret item is fixable user-steps"
+OUT="$("$SCRIPT" cards --date 2026-10-21)"
+assert_eq "yes" "$(jq -r '.file[] | select(.id=="F-001") | .eli5.fixable' <<<"$OUT")" "cards item carries eli5.fixable"
+assert_eq "It broke" "$(jq -r '.file[] | select(.id=="F-001") | .eli5.what_went_wrong' <<<"$OUT")" "cards item carries eli5.what_went_wrong"
+H1="$(jq -r '.file[] | select(.id=="F-001") | .card_hash' <<<"$OUT")"
+printf 'What went wrong: changed\nWhy: x\nSuggested fix: y\nFixable: yes\n' >"$SANDBOX/eli5.md"
+"$SCRIPT" set F-001 --eli5-file "$SANDBOX/eli5.md" --date 2026-10-21
+H2="$(jq -r '.file[] | select(.id=="F-001") | .card_hash' <<<"$("$SCRIPT" cards --date 2026-10-21)")"
+assert_eq "$H1" "$H2" "card_hash unchanged by an ELI5 edit"
+before="$(snap)"
+echo '{"items":{"F-001":{"class":"script","diagnosis":"d","what_went_wrong":"w","bogus_eli5":"x"}}}' >"$SANDBOX/ebad.json"
+"$SCRIPT" ingest "$SANDBOX/ebad.json" --date 2026-10-22 2>/dev/null; assert_eq "1" "$?" "an unknown key alongside ELI5 rejects the reply"
+assert_eq "$before" "$(snap)" "and nothing is applied"
+rm -rf "$FRICTION_WIKI"
 
 # --- coach-log ----------------------------------------------------------------
 echo "coach-log"

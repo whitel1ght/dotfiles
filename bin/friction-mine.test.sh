@@ -331,6 +331,82 @@ done
 assert_eq '1' "$(jq '[.[]|select(.kind=="retry")]|length' <<<"$OUTE")" 'retries still counted by command'
 assert_eq false "$(jq 'tostring|test("private-command|sample-secret|123456")' <<<"$OUTE")" 'no command, secret or oversized numeric capture in errors or retries'
 
+echo "friction-mine — recovery"
+rec_mine() { PI_SESSIONS_DIR="$1" FRICTION_DIR="$SANDBOX/none" RUN_DAY_DIR="$SANDBOX/none" DIARY_DIR="$SANDBOX/none" PI_SUB_STATE_DIR="${2:-$SANDBOX/none}" CLAUDE_PROJECTS_DIR="$SANDBOX/none" "$SCRIPT" --ledger "$LEDGER" --date "$D" 2>"$SANDBOX/stderr"; }
+mkdir -p "$SANDBOX/pi-rec/p"
+{ echo '{"type":"session","cwd":"/w/ECFX-50"}'
+  pm 2026-10-15T10:00:00Z '{"role":"assistant","content":[{"type":"toolCall","id":"g1","name":"bash","arguments":{"command":"git status"}}]}'
+  pm 2026-10-15T10:00:01Z '{"role":"toolResult","toolCallId":"g1","toolName":"bash","isError":true,"content":[{"type":"text","text":"fatal: permission denied\nCommand exited with code 1"}]}'
+  pm 2026-10-15T10:00:02Z '{"role":"assistant","content":[{"type":"toolCall","id":"g2","name":"bash","arguments":{"command":"git status"}}]}'
+  pm 2026-10-15T10:00:03Z '{"role":"toolResult","toolCallId":"g2","toolName":"bash","isError":false,"content":[{"type":"text","text":"ok"}]}'
+} >"$SANDBOX/pi-rec/p/test.jsonl"
+OUTR=$(rec_mine "$SANDBOX/pi-rec")
+g=$(jq -c '.groups[] | select(.kind=="recovery")' <<<"$OUTR")
+assert_eq "1" "$(jq -s 'length' <<<"$g")" "fail then success emits one recovery group"
+assert_eq "1" "$(f "$g" .count)" "one fail->success sighting counts 1"
+assert_eq "pi" "$(f "$g" .source)" "recovery source pi"
+assert_eq "2" "$(f "$g" '.evidence[0] | split(", ") | length')" "the recovery carries both evidence pointers"
+assert_eq "true" "$(f "$g" '.samples[0] | test("permission denied")')" "the label is the sanitized bashdiag"
+assert_eq "false" "$(jq 'tostring | test("git status")' <<<"$g")" "no raw command in the recovery"
+# fail then fail: no recovery
+{ echo '{"type":"session","cwd":"/w/ECFX-51"}'
+  pm 2026-10-15T10:01:00Z '{"role":"assistant","content":[{"type":"toolCall","id":"g3","name":"bash","arguments":{"command":"rg x"}}]}'
+  pm 2026-10-15T10:01:01Z '{"role":"toolResult","toolCallId":"g3","toolName":"bash","isError":true,"content":[{"type":"text","text":"rg: error\nCommand exited with code 2"}]}'
+  pm 2026-10-15T10:01:02Z '{"role":"assistant","content":[{"type":"toolCall","id":"g4","name":"bash","arguments":{"command":"rg y"}}]}'
+  pm 2026-10-15T10:01:03Z '{"role":"toolResult","toolCallId":"g4","toolName":"bash","isError":true,"content":[{"type":"text","text":"rg: error\nCommand exited with code 2"}]}'
+} >"$SANDBOX/pi-rec/p/test.jsonl"
+OUTR=$(rec_mine "$SANDBOX/pi-rec")
+assert_eq "0" "$(jq '[.groups[]|select(.kind=="recovery")]|length' <<<"$OUTR")" "fail then fail emits no recovery"
+# a different bash family's success does not recover the failure
+{ echo '{"type":"session","cwd":"/w/ECFX-52"}'
+  pm 2026-10-15T10:02:00Z '{"role":"assistant","content":[{"type":"toolCall","id":"g5","name":"bash","arguments":{"command":"git status"}}]}'
+  pm 2026-10-15T10:02:01Z '{"role":"toolResult","toolCallId":"g5","toolName":"bash","isError":true,"content":[{"type":"text","text":"fatal: permission denied\nCommand exited with code 1"}]}'
+  pm 2026-10-15T10:02:02Z '{"role":"assistant","content":[{"type":"toolCall","id":"g6","name":"bash","arguments":{"command":"rg y"}}]}'
+  pm 2026-10-15T10:02:03Z '{"role":"toolResult","toolCallId":"g6","toolName":"bash","isError":false,"content":[{"type":"text","text":"ok"}]}'
+} >"$SANDBOX/pi-rec/p/test.jsonl"
+OUTR=$(rec_mine "$SANDBOX/pi-rec")
+assert_eq "0" "$(jq '[.groups[]|select(.kind=="recovery")]|length' <<<"$OUTR")" "a different bash family's success is not a recovery"
+# two independent fail->success sightings group to count 2
+{ echo '{"type":"session","cwd":"/w/ECFX-53"}'
+  pm 2026-10-15T10:03:00Z '{"role":"assistant","content":[{"type":"toolCall","id":"h1","name":"bash","arguments":{"command":"git status"}}]}'
+  pm 2026-10-15T10:03:01Z '{"role":"toolResult","toolCallId":"h1","toolName":"bash","isError":true,"content":[{"type":"text","text":"fatal: permission denied\nCommand exited with code 1"}]}'
+  pm 2026-10-15T10:03:02Z '{"role":"toolResult","toolCallId":"h1","toolName":"bash","isError":false,"content":[{"type":"text","text":"ok"}]}'
+  pm 2026-10-15T10:03:03Z '{"role":"assistant","content":[{"type":"toolCall","id":"h2","name":"bash","arguments":{"command":"git log"}}]}'
+  pm 2026-10-15T10:03:04Z '{"role":"toolResult","toolCallId":"h2","toolName":"bash","isError":true,"content":[{"type":"text","text":"fatal: permission denied\nCommand exited with code 1"}]}'
+  pm 2026-10-15T10:03:05Z '{"role":"toolResult","toolCallId":"h2","toolName":"bash","isError":false,"content":[{"type":"text","text":"ok"}]}'
+} >"$SANDBOX/pi-rec/p/test.jsonl"
+OUTR=$(rec_mine "$SANDBOX/pi-rec")
+assert_eq "2" "$(jq '[.groups[]|select(.kind=="recovery")][0].count' <<<"$OUTR")" "two fail->success sightings group to count 2"
+# Claude fail->success also emits a recovery
+mkdir -p "$SANDBOX/cp-rec/-proj"
+{ tu 2026-10-15T10:04:00Z c1 "git status" /w/ECFX-54
+  tr_ 2026-10-15T10:04:01Z c1 "fatal: permission denied\nExit code 1" /w/ECFX-54
+  tu 2026-10-15T10:04:02Z c2 "git status" /w/ECFX-54
+  cl 2026-10-15T10:04:03Z /w/ECFX-54 '{"role":"user","content":[{"type":"tool_result","tool_use_id":"c2","is_error":false,"content":"ok"}]}' user
+} >"$SANDBOX/cp-rec/-proj/s1.jsonl"
+OUTR=$(CLAUDE_PROJECTS_DIR="$SANDBOX/cp-rec" FRICTION_DIR="$SANDBOX/none" RUN_DAY_DIR="$SANDBOX/none" DIARY_DIR="$SANDBOX/none" PI_SUB_STATE_DIR="$SANDBOX/none" PI_SESSIONS_DIR="$SANDBOX/none" "$SCRIPT" --ledger "$LEDGER" --date "$D" 2>"$SANDBOX/stderr")
+assert_eq "1" "$(jq '[.groups[]|select(.source=="claude" and .kind=="recovery")]|length' <<<"$OUTR")" "Claude fail then success emits a recovery"
+assert_eq "2" "$(jq '[.groups[]|select(.source=="claude" and .kind=="recovery")][0].evidence[0] | split(", ") | length' <<<"$OUTR")" "the Claude recovery carries both pointers"
+# pi-sub: auto_retry_start then how=done is a recovery; how=failed is not
+mkdir -p "$SANDBOX/ps-rec/a-ok" "$SANDBOX/ps-rec/a-bad"
+echo '{"id":"a-ok","started_at":"2026-10-15T07:00:00.000Z"}' >"$SANDBOX/ps-rec/a-ok/meta.json"
+echo '{"code":0,"how":"done","ended_at":"2026-10-15T08:00:00.000Z"}' >"$SANDBOX/ps-rec/a-ok/exit.json"
+printf '%s\n' '{"type":"auto_retry_start","attempt":1,"errorMessage":"Connection error."}' >"$SANDBOX/ps-rec/a-ok/events.jsonl"
+echo '{"id":"a-bad","started_at":"2026-10-15T07:00:00.000Z"}' >"$SANDBOX/ps-rec/a-bad/meta.json"
+echo '{"code":1,"how":"failed","ended_at":"2026-10-15T08:00:00.000Z"}' >"$SANDBOX/ps-rec/a-bad/exit.json"
+printf '%s\n' '{"type":"auto_retry_start","attempt":1,"errorMessage":"Connection error."}' >"$SANDBOX/ps-rec/a-bad/events.jsonl"
+OUTR=$(rec_mine "$SANDBOX/none" "$SANDBOX/ps-rec")
+assert_eq "1" "$(jq '[.groups[]|select(.source=="pi-sub" and .kind=="recovery")]|length' <<<"$OUTR")" "pi-sub retry then done emits one recovery"
+assert_eq "2" "$(jq '[.groups[]|select(.source=="pi-sub" and .kind=="recovery")][0].evidence[0] | split(", ") | length' <<<"$OUTR")" "the pi-sub recovery carries both pointers"
+# threshold: the ledger admits a recovery only at 2 independent sightings
+mkdir -p "$SANDBOX/rec-wiki"
+jq -n --arg s "pi:recovery:permission denied (exit code <n>)" '{date:"2026-10-15",groups:[{sig:$s,source:"pi",kind:"recovery",count:1,keys:[],confidence:"high",samples:["permission denied (exit code 1)"],evidence:["/p:1, /p:2"]}]}' >"$SANDBOX/rec1.json"
+FRICTION_WIKI="$SANDBOX/rec-wiki" "$TEST_DIR/friction-ledger" apply --date 2026-10-15 --mine-json "$SANDBOX/rec1.json" >/dev/null 2>&1
+assert_eq "0" "$(ls "$SANDBOX/rec-wiki"/F-*.md 2>/dev/null | wc -l | tr -d ' ')" "one recovery sighting is not a ledger entry"
+jq -n --arg s "pi:recovery:permission denied (exit code <n>)" '{date:"2026-10-15",groups:[{sig:$s,source:"pi",kind:"recovery",count:2,keys:[],confidence:"high",samples:["permission denied (exit code 1)"],evidence:["/p:1, /p:2"]}]}' >"$SANDBOX/rec2.json"
+FRICTION_WIKI="$SANDBOX/rec-wiki" "$TEST_DIR/friction-ledger" apply --date 2026-10-15 --mine-json "$SANDBOX/rec2.json" >/dev/null 2>&1
+assert_eq "1" "$(ls "$SANDBOX/rec-wiki"/F-*.md 2>/dev/null | wc -l | tr -d ' ')" "two recovery sightings make a ledger entry"
+
 echo "friction-mine — ledger"
 g=$(grp "changes-since:auth:outlook not connected")
 assert_eq "F-001|proposed" "$(f "$g" '[.known,.ledger_status]|join("|")')" "ledger signature match sets known and ledger_status"

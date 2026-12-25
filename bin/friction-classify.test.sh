@@ -111,6 +111,16 @@ if mode == 'fail': sys.exit(1)
     assert 'Correction instructions' not in (root/'prompt').read_text()
     run(reply,True,'fallback-correction')
     assert (root/'prompt').read_text().endswith('Return one JSON\nobject only.')
+    # ELI5: optional plain-language keys on items and frustrations; fixable is never a reply key
+    eli5 = {'what_went_wrong':'The check failed','why':'A guard refused','suggested_fix':'Wrap it in a script'}
+    run(dict(reply,items={'F-001':dict(verdict,**eli5)},frustrations=[dict(frustration,**eli5)]),True)
+    assert 'suggested_fix' in (root/'prompt').read_text()
+    run(dict(reply,items={'F-001':dict(verdict,what_went_wrong='x'*501)}))
+    run(dict(reply,items={'F-001':dict(verdict,why='a\nb')}))
+    run(dict(reply,items={'F-001':dict(verdict,fixable='yes')}))
+    run(dict(reply,items={'F-001':dict(verdict,unknown_key='x')}))
+    run(dict(reply,frustrations=[dict(frustration,suggested_fix='x'*501)]))
+    run(dict(reply,frustrations=[dict(frustration,fixable='no')]))
     for bad in ['{','{} {}','```json\n{}\n```','{"items":{},"items":'+json.dumps(reply['items'])+'}',
                 {},[],dict(reply,cards=[]),dict(reply,directions=None),dict(reply,items={'F-002':verdict}),
                 dict(reply,frustrations=[dict(frustration,origin='other')])]: run(bad)

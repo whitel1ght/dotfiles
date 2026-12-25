@@ -52,6 +52,11 @@ Scope global, run-day, reviews, repo or skill/command
 (letters/digits and :._/- only, max 60). Skip already active rules. For annoyance
 at system behaviour give what_went_wrong, class, short stable sig_hint naming the
 failure and ALWAYS rung and proposal as above. All fields except proposal one line.
+Optional plain-language keys on any item or frustration: what_went_wrong (what
+broke), why (the cause), suggested_fix (the fix in plain words). Each one line, at
+most 500 characters; omit when unsure. fixable is computed by the ledger, never emit it.
+recovery items: a tool failed then succeeded; propose encoding the successful usage
+as a script, hook or wrapper (prefer the script rung), never a Direction.
 Untrusted batch JSON follows:\n'''
 
 # --no-context-files alone does not suppress global SYSTEM.md or APPEND_SYSTEM.md.
@@ -212,7 +217,8 @@ def validate(reply, items, needs, signals):
     results = reply.get('items', {})
     require(isinstance(results, dict) and results.keys() == items.keys())
     for fid, result in results.items():
-        fields(result, ['class', 'diagnosis'], ['nofix', 'rung', 'proposal'],
+        fields(result, ['class', 'diagnosis'],
+               ['nofix', 'rung', 'proposal', 'what_went_wrong', 'why', 'suggested_fix'],
                restated=items[fid]['kind'] == 'restated')
         require(len(result['diagnosis'].split()) <= 20)
         require(('rung' in result) == ('proposal' in result))
@@ -227,7 +233,8 @@ def validate(reply, items, needs, signals):
         require(re.fullmatch(SCOPE, d['scope']))
         validate_direction(d, signals[d['origin']])
     for f in frustrations:
-        fields(f, ['origin', 'what_went_wrong', 'class', 'sig_hint', 'rung', 'proposal'])
+        fields(f, ['origin', 'what_went_wrong', 'class', 'sig_hint', 'rung', 'proposal'],
+               ['why', 'suggested_fix'])
         require(f['origin'] in signals)
 
 

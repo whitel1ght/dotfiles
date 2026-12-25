@@ -4,7 +4,7 @@
 #
 #   friction-ledger apply --date D [--mine-json FILE [--live]]
 #   friction-ledger set F-NNN [--class C] [--status S] [--rung R] [--fix SHA]
-#                             [--diagnosis TEXT] [--proposal-file FILE] [--date D]
+#                             [--diagnosis TEXT] [--eli5-file FILE] [--proposal-file FILE] [--date D]
 #                             [--safety true|false] [--queued-by user] [--reason TEXT]
 #   friction-ledger coach-offer --date D [--limit 3]
 #   friction-ledger coach-answer F-NNN yes|no|later|done --date D
@@ -84,6 +84,9 @@
 #            "directions": [{"rule": T, "scope": S, "quote": Q, "same_as": "D-NNN", "harness": H}],
 #            "frustrations": [{"what_went_wrong": T, "class": C, "sig_hint": H, "rung": R, "proposal": MD}]}
 #         items: rung and proposal go together; directions: same_as, harness, quote are optional.
+#         An item or frustration may also carry one-line what_went_wrong, why and suggested_fix;
+#         they are written to a `## ELI5` section (four labeled lines, the fourth `Fixable` computed:
+#         nofix/external -> no, secret -> user-steps, else yes). fixable is never a reply key.
 #         Unknown keys, ids, classes or rungs reject the whole file and nothing is applied. An item with a proposal goes open -> proposed, an
 #         `external` one open -> wontfix. An item may carry `nofix` (one line: why no change to our
 #         code, config or prompts would help, e.g. a guard refused correctly or the rule already
@@ -143,7 +146,8 @@
 # cards   prints {file: [item], results: [item]} for the friction queue's card deck, selecting like
 #           coach-offer but without marking anything. item = coach-offer's public fields plus
 #           `card` (suggestion|rule|nochange|secret; results landed|failed), `diagnosis` (600
-#           chars), `discussion` (the last `## Discussion` entry, or ""), `reason`; a result also
+#           chars), `discussion` (the last `## Discussion` entry, or ""), `reason`, `eli5` (the
+#           `## ELI5` block as {what_went_wrong, why, suggested_fix, fixable}, or null); a result also
 #           has `fix` and `retryable`. file: entries with a proposal that are proposed|regressed,
 #           or offered 3+ days ago, or declined and at 2x declined_count (repeat: count >= 3 and
 #           days >= 2). results: landed|failed with no result_reported_on. Newest `last` first.
@@ -170,7 +174,7 @@
 #           table sorted by date). A re-run for the same date replaces that row. The date and
 #           every count are validated (counts: non-negative integers); nothing is written on error.
 #
-# apply creates an entry for a tool_error only with count >= 2 on the day or on a second day
+# apply creates an entry for a tool_error or recovery only with count >= 2 on the day or on a second day
 #         (first sightings are kept in .seen-sigs.tsv).
 #
 # Every command that writes (all but diary-section, directions render and --help) holds the
@@ -331,6 +335,8 @@ rung:
 ## Evidence
 
 ## Diagnosis
+
+## ELI5
 
 ## Proposal
 
@@ -613,7 +619,7 @@ cmd_apply() {
     id="$(S="$sig" awk -F'\t' '$2 == ENVIRON["S"] { print $1; exit }' "$work/map.tsv")"
     if [ -z "$id" ]; then
       [ "$kind" != correction ] && [ "$conf" = high ] || continue
-      if [ "$kind" = tool_error ]; then tool_error_ready "$sig" "$date_" "$(jq -r .count <<<"$g")" || continue; fi
+      if [ "$kind" = tool_error ] || [ "$kind" = recovery ]; then tool_error_ready "$sig" "$date_" "$(jq -r .count <<<"$g")" || continue; fi
       id="$(printf 'F-%03d' "$next")"; next=$((next + 1))
       mkdir -p "$FRICTION_WIKI"
       new_file "$id" "$sig" "$date_"
@@ -684,7 +690,7 @@ cmd_apply() {
 # --- set ----------------------------------------------------------------------
 
 cmd_set() {
-  local id="${1:-}" class="" status="" rung="" fix="" diag="" pfile="" date_="" has_fix=0 safety="" queued_by=""
+  local id="${1:-}" class="" status="" rung="" fix="" diag="" pfile="" efile="" date_="" has_fix=0 safety="" queued_by=""
   local reason="" has_reason=0 clear_reported=0
   [[ "$id" =~ ^F-[0-9]+$ ]] || die "set needs an F-NNN id"
   shift
@@ -695,6 +701,7 @@ cmd_set() {
       --rung) need "$@"; rung="$2"; shift ;;
       --fix) need "$@"; fix="$2"; has_fix=1; shift ;;
       --diagnosis) need "$@"; diag="$2"; shift ;;
+      --eli5-file) need "$@"; efile="$2"; shift ;;
       --proposal-file) need "$@"; pfile="$2"; shift ;;
       --date) need "$@"; date_="$2"; shift ;;
       --safety) need "$@"; safety="$2"; shift ;;
@@ -713,6 +720,7 @@ cmd_set() {
   [ -z "$status" ] || [[ "$status" =~ ^(open|proposed|fixed|regressed|wontfix|offered|declined|landing|landed|failed)$ ]] || die "bad status: $status"
   [ -z "$rung" ] || [[ "$rung" =~ ^(script|config|prompt)$ ]] || die "bad rung: $rung"
   [ -z "$pfile" ] || [ -f "$pfile" ] || die "no such file: $pfile"
+  [ -z "$efile" ] || [ -f "$efile" ] || die "no such file: $efile"
   [ -z "$safety" ] || [[ "$safety" =~ ^(true|false)$ ]] || die "bad --safety: $safety"
   [ -z "$queued_by" ] || [ "$queued_by" = user ] || die "bad --queued-by: $queued_by"
 
@@ -726,6 +734,7 @@ cmd_set() {
   fi
   [ "$has_fix" = 0 ] || fm_set "$f" fix "$fix"
   [ -z "$diag" ] || section_edit "$f" Diagnosis replace "$(one_line "$diag")"
+  [ -z "$efile" ] || section_edit "$f" ELI5 replace "$(cat "$efile")"
   [ -z "$pfile" ] || section_edit "$f" Proposal replace "$(cat "$pfile")"
   if [ -n "$status" ]; then
     local old; old="$(fm_get "$f" status)"
@@ -923,14 +932,14 @@ INGEST_ERRORS='
   def common($where):
     (if has("class") and (.class | IN(cls[]) | not) then ["\($where): bad class \(.class | tojson)"] else [] end)
     + (if has("rung") and (.rung | IN(rungs[]) | not) then ["\($where): bad rung \(.rung | tojson)"] else [] end)
-    + ([to_entries[] | select(.key | IN("diagnosis", "proposal", "what_went_wrong", "sig_hint", "rule") ) | select(.value | str | not) | "\($where): \(.key) must be non-empty text"])
+    + ([to_entries[] | select(.key | IN("diagnosis", "proposal", "what_went_wrong", "why", "suggested_fix", "sig_hint", "rule") ) | select(.value | str | not) | "\($where): \(.key) must be non-empty text"])
     + (if has("proposal") != has("rung") then ["\($where): rung and proposal go together"] else [] end);
   if type != "object" then ["the reply must be a JSON object"] else
     obj("reply"; ["items", "directions", "frustrations", "cards"]; [])
     + ((.items // {}) | if type != "object" then ["items: must be an object keyed by F-NNN"] else
         [to_entries[] | .key as $k | .value | "items.\($k)" as $w
           | (if ($k | test("^F-[0-9]+$") | not) then ["\($w): not an F-NNN id"] else [] end)
-            + obj($w; ["class", "diagnosis", "rung", "proposal", "nofix"]; ["class", "diagnosis"])
+            + obj($w; ["class", "diagnosis", "rung", "proposal", "nofix", "what_went_wrong", "why", "suggested_fix"]; ["class", "diagnosis"])
             + (if type == "object" then common($w)
                 + (if has("nofix") and (.nofix | str | not) then ["\($w): nofix must be non-empty text"] else [] end)
                 + (if has("nofix") and has("proposal") then ["\($w): nofix and a proposal exclude each other"] else [] end)
@@ -943,7 +952,7 @@ INGEST_ERRORS='
                 + (if has("same_as") and ((.same_as | type) != "string" or (.same_as | test("^D-[0-9]+$") | not)) then ["\($w): bad same_as"] else [] end) else [] end)] | add // [] end)
     + ((.frustrations // []) | if type != "array" then ["frustrations: must be an array"] else
         [to_entries[] | .key as $i | .value | "frustrations[\($i)]" as $w
-          | obj($w; ["what_went_wrong", "class", "sig_hint", "rung", "proposal"]; ["what_went_wrong", "class", "sig_hint", "rung", "proposal"])
+          | obj($w; ["what_went_wrong", "class", "sig_hint", "rung", "proposal", "why", "suggested_fix"]; ["what_went_wrong", "class", "sig_hint", "rung", "proposal"])
             + (if type == "object" then common($w) else [] end)] | add // [] end)
     + ((.cards // []) | if type != "array" then ["cards: must be an array"] else
         [to_entries[] | .key as $i | .value | "cards[\($i)]" as $w
@@ -953,6 +962,17 @@ INGEST_ERRORS='
                 + (if has("tags") and ((.tags | type) != "array" or any(.tags[]; type != "string")) then ["\($w): tags must be a list of strings"] else [] end)
               else [] end)] | add // [] end)
   end | .[]'
+
+# the plain-language ELI5 block: four labeled lines; fixable is computed, never model-emitted
+eli5_text() { # what why suggested_fix fixable
+  printf 'What went wrong: %s\nWhy: %s\nSuggested fix: %s\nFixable: %s\n' \
+    "$(one_line "$1")" "$(one_line "$2")" "$(one_line "$3")" "$4"
+}
+fixable_of() { # class nofix kind
+  if [ -n "$2" ] || [ "$1" = external ]; then echo no
+  elif [ "$3" = secret ]; then echo user-steps
+  else echo yes; fi
+}
 
 cmd_ingest() {
   local file="${1:-}" date_="" errs id n batch=""
@@ -1006,6 +1026,14 @@ cmd_ingest() {
       jq -r --arg i "$id" '.items[$i].proposal' "$file" >"$tmp/$id.md"
       args+=(--rung "$rung" --proposal-file "$tmp/$id.md")
     fi
+    local what why sfix
+    what="$(jq -r --arg i "$id" '.items[$i].what_went_wrong // empty' "$file")"
+    why="$(jq -r --arg i "$id" '.items[$i].why // empty' "$file")"
+    sfix="$(jq -r --arg i "$id" '.items[$i].suggested_fix // empty' "$file")"
+    if [ -n "$what$why$sfix" ]; then
+      eli5_text "$what" "$why" "$sfix" "$(fixable_of "$class" "$nofix" "$(kind_of "$f")")" >"$tmp/$id.eli5"
+      args+=(--eli5-file "$tmp/$id.eli5")
+    fi
     cmd_set "$id" "${args[@]}"
     if [ "$(kind_of "$f")" = secret ] || is_safety "$(jq -r --arg i "$id" '(.items[$i].proposal // "")' "$file") $(sig_of "$f")"; then fm_set "$f" safety true; fi
   done
@@ -1030,6 +1058,14 @@ cmd_ingest() {
       local ff; ff="$(fpath "$(jq -r .id <<<"$out")")"
       if [ "${FRICTION_LIVE_STAGE:-}" = 1 ]; then backfill_safety "$ff"
       elif is_safety "$(jq -r .proposal <<<"$d") $(sig_of "$ff")"; then fm_set "$ff" safety true; fi
+      local fwhat fwhy fsfix
+      fwhat="$(jq -r '.what_went_wrong // empty' <<<"$d")"
+      fwhy="$(jq -r '.why // empty' <<<"$d")"
+      fsfix="$(jq -r '.suggested_fix // empty' <<<"$d")"
+      if [ -n "$fwhat$fwhy$fsfix" ]; then
+        eli5_text "$fwhat" "$fwhy" "$fsfix" "$(fixable_of "$(jq -r .class <<<"$d")" "" "$(kind_of "$ff")")" >"$tmp/fr$n.eli5"
+        cmd_set "$(jq -r .id <<<"$out")" --eli5-file "$tmp/fr$n.eli5" --date "$date_"
+      fi
     done <"$tmp/frustrations"
     local c cargs
     while IFS= read -r c; do
@@ -1069,6 +1105,15 @@ direction_of() { # proposal text
     'if $r == "" then null else {rule: $r, scope: (if $s == "" then "global" else $s end)} end'
 }
 
+# the entry's plain-language ELI5 block as {what_went_wrong, why, suggested_fix, fixable}, or null
+eli5_of() { # file
+  local text; text="$(section_get "$1" ELI5)"
+  if [ -z "$text" ]; then echo null; return; fi
+  jq -nc --arg t "$text" '
+    def val($l): ([$t | split("\n")[] | select(startswith($l + ": ")) | sub("^[^:]*: "; "")] | first) // "";
+    {what_went_wrong: val("What went wrong"), why: val("Why"), suggested_fix: val("Suggested fix"), fixable: val("Fixable")}'
+}
+
 coach_item() { # file -> item JSON, plus the status/last/offered_on/declined_count/reported selection fields
   local f="$1" summary ev proposal
   proposal="$(section_get "$f" Proposal)"
@@ -1077,12 +1122,12 @@ coach_item() { # file -> item JSON, plus the status/last/offered_on/declined_cou
   jq -nc --arg id "$(basename "$f" .md)" --arg kind "$(kind_of "$f")" --arg sig "$(sig_of "$f")" --arg count "$(entry_count "$f")" \
     --arg days "$(entry_days "$f")" --arg safety "$(fm_get "$f" safety)" --arg summary "$summary" --argjson ev "$ev" \
     --arg rung "$(fm_get "$f" rung)" --arg proposal "$proposal" --argjson change "$(change_of "$proposal")" \
-    --argjson direction "$(direction_of "$proposal")" \
+    --argjson direction "$(direction_of "$proposal")" --argjson eli5 "$(eli5_of "$f")" \
     --arg status "$(fm_get "$f" status)" --arg last "$(fm_get "$f" last)" --arg offered_on "$(fm_get "$f" offered_on)" \
     --arg declined_count "$(fm_get "$f" declined_count)" --arg reported "$(fm_get "$f" result_reported_on)" \
     --arg fix "$(fm_get "$f" fix)" --arg reason "$(fm_get "$f" reason)" \
     '{id: $id, kind: $kind, sig: $sig, count: ($count | tonumber? // 0), days: ($days | tonumber? // 0), safety: ($safety == "true"),
-      rung: $rung, proposal_summary: $summary, change: $change, proposal: $proposal[0:1500], direction: $direction,
+      rung: $rung, proposal_summary: $summary, change: $change, proposal: $proposal[0:1500], direction: $direction, eli5: $eli5,
       evidence: $ev, status: $status, last: $last, offered_on: $offered_on,
       declined_count: ($declined_count | tonumber? // 0), reported: $reported, fix: $fix, reason: $reason}'
 }
@@ -1198,7 +1243,7 @@ cmd_cards() {
   done
   printf '%s' "$rows" | jq -sc --arg d "$date_" "$CARD_JQ"'
     def secs($x): $x | strptime("%Y-%m-%d") | mktime;
-    def item: {id, kind, sig, card_hash, count, days, safety, rung, proposal_summary, change, proposal, direction, evidence, card: card, diagnosis, discussion, reason};
+    def item: {id, kind, sig, card_hash, count, days, safety, rung, proposal_summary, change, proposal, direction, eli5, evidence, card: card, diagnosis, discussion, reason};
     def result: item + {card: .status, fix, retryable: (.status == "failed" and (.reason | startswith("needs the user") | not))};
     { file: [.[] | select(.proposal != ""
           and (.status == "proposed" or .status == "regressed"

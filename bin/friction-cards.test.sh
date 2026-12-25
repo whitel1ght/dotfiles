@@ -17,9 +17,9 @@ assert_has() { case "$2" in *"$1"*) pass "$3" ;; *) fail "$3" "[$1] not in [$2]"
 
 SANDBOX="$(cd "$(mktemp -d)" && pwd -P)"
 trap '[ ! -f "$SANDBOX/harness.pids" ] || while read -r s; do kill -TERM -- "-$s" "$s" 2>/dev/null; done <"$SANDBOX/harness.pids"; rm -rf "${SANDBOX:?}"' EXIT
-export FRICTION_WIKI="$SANDBOX/friction" COACH_STATE_DIR="$SANDBOX/coach" FRICTION_LEDGER="$LEDGER"
+export FRICTION_WIKI="$SANDBOX/friction" COACH_STATE_DIR="$SANDBOX/coach" FRICTION_LEDGER="$LEDGER" RUN_DAY_STATE="$SANDBOX/run-day" DIARY_DIR="$SANDBOX/diary"
 export SANDBOX FRICTIONS_BIN="$SANDBOX/frictions" DECK="$SANDBOX/deck.json" CALLS="$SANDBOX/calls.log" STDINS="$SANDBOX/stdins"
-mkdir -p "$STDINS" "$SANDBOX/bin"
+mkdir -p "$STDINS" "$SANDBOX/bin" "$SANDBOX/run-day" "$SANDBOX/diary"
 echo '[]' >"$DECK"; : >"$CALLS"
 
 # The deck: add prints D-<n> and records the card; list --json answers from $DECK (open cards:
@@ -471,6 +471,39 @@ sync >/dev/null
 assert_eq "offered" "$(fld "$N2" status)" "the next sync files the current proposal"
 assert_has "a → c" "$(last_stdin_for "$N2")" "and the card shows the new text"
 assert_eq "16" "$(fld "$N2" card_hash | tr -d '\n' | wc -c | tr -d ' ')" "with its card_hash stored"
+
+echo "sync: In plain words"
+groups "k:tool:eli5|tool|2"; E1="$(newest)"
+propose "$E1" "$SANDBOX/p1.md"
+printf 'What went wrong: It broke\nWhy: A bug\nSuggested fix: Wrap it\nFixable: yes\n' >"$SANDBOX/eli5.md"
+"$LEDGER" set "$E1" --eli5-file "$SANDBOX/eli5.md" --date 2026-10-20
+sync >/dev/null
+assert_has "## In plain words" "$(stdin_for "$E1")" "the context renders an In plain words block"
+assert_has "What went wrong: It broke" "$(stdin_for "$E1")" "with the what-went-wrong line"
+assert_has "Fixable: yes" "$(stdin_for "$E1")" "and the computed fixable"
+
+echo "sync: silent daytime"
+groups "k:tool:day1|tool|2"; DAY1="$(newest)"
+propose "$DAY1" "$SANDBOX/p1.md"
+sync >/dev/null
+assert_eq "offered" "$(fld "$DAY1" status)" "filed before the day runs"
+"$LEDGER" set "$DAY1" --status fixed --date 2026-10-21
+groups "k:tool:day2|tool|2"; DAY2="$(newest)"
+propose "$DAY2" "$SANDBOX/p1.md"
+printf '# run-day\n' >"$RUN_DAY_STATE/$(date +%F).md"
+before="$(adds)"; f_before="$(cat "$FRICTION_WIKI/$DAY2.md")"
+OUT="$(sync)"
+assert_eq "$before" "$(adds)" "a running day files no new card"
+assert_eq "" "$(deck_id "$DAY2")" "the proposed entry got no card"
+assert_eq "proposed" "$(fld "$DAY2" status)" "its ledger status is unchanged"
+assert_eq "$f_before" "$(cat "$FRICTION_WIKI/$DAY2.md")" "its F-file is unchanged"
+assert_eq "0" "$(jq --arg k "$DAY1" '[.[] | select(.key == $k)] | length' "$DECK")" "but the stale card was still closed"
+assert_has "closed" "$OUT" "one line says the stale card closed"
+printf '<!-- daily-report:start -->\n' >"$DIARY_DIR/$(date +%F).md"
+sync >/dev/null
+assert_eq "offered" "$(fld "$DAY2" status)" "once the marker exists the card is filed"
+assert_eq "1" "$(jq --arg k "$DAY2" '[.[] | select(.key == $k)] | length' "$DECK")" "a card is open for it"
+rm -f "$RUN_DAY_STATE/$(date +%F).md" "$DIARY_DIR/$(date +%F).md"
 
 
 echo
