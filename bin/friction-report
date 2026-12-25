@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 # Read-only report of the coach fix queue: what broke, why, and how it was fixed.
 #
-#   friction-report
+#   friction-report [--by <claude|pi>]
+#
+# --by names the author wiki-commit records (default pi); the friction session passes the
+# harness it was launched with.
 #
 # Reads $COACH_STATE_DIR/queue/F-NNN.json and the ledger F-files ($FRICTION_WIKI), writes
 # $FRICTION_WIKI/reports/<today>.md and commits it with wiki-commit. Nothing else is written:
@@ -20,7 +23,16 @@ DATE="$(date +%F)"
 REPORT="$FRICTION_WIKI/reports/$DATE.md"
 
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
-case "${1:-}" in -h | --help | help) usage; exit 0 ;; "") ;; *) usage >&2; exit 2 ;; esac
+BY=pi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help | help) usage; exit 0 ;;
+    --by) [ $# -ge 2 ] || { usage >&2; exit 2; }; BY="$2"; shift ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  shift
+done
+case "$BY" in claude | pi) ;; *) echo "friction-report: --by takes claude or pi" >&2; exit 2 ;; esac
 
 fm_get() { # file key
   awk -v k="$2" 'NR == 1 && $0 != "---" { exit } NR > 1 && $0 == "---" { exit }
@@ -114,5 +126,5 @@ trap 'rm -f "$tmp"' EXIT
 } >"$tmp"
 mv "$tmp" "$REPORT"
 trap - EXIT
-"$WIKI_COMMIT" --by pi -m "friction report $DATE" -- "$REPORT"
+"$WIKI_COMMIT" --by "$BY" -m "friction report $DATE" -- "$REPORT"
 echo "$REPORT"

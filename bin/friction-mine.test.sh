@@ -467,6 +467,12 @@ printf '## job\n- 09:00 blocked: ancient\n- 10:02 blocked: recent\n' >"$DY/.agen
 mkagent overnight 2026-10-14T07:00:00Z
 echo '{"how":"failed","ended_at":"2026-10-15T07:01:00Z","error":"overnight"}' >"$PS/overnight/exit.json"
 echo '{"how":"failed","ended_at":"2026-10-15T07:00:00Z","error":"ancient"}' >"$PS/a-timeout/exit.json"
+mkagent a-recovered 2026-10-15T07:00:00.000Z
+echo '{"code":0,"how":"done","ended_at":"2026-10-15T08:00:00.000Z"}' >"$PS/a-recovered/exit.json"
+printf '%s\n' '{"type":"auto_retry_start","attempt":1,"errorMessage":"Connection error.","timestamp":"2026-10-15T07:05:00.000Z"}' >"$PS/a-recovered/events.jsonl"
+mkagent a-retry-failed 2026-10-15T07:00:00.000Z
+echo '{"code":1,"how":"failed","ended_at":"2026-10-15T08:00:00.000Z","error":"still broken"}' >"$PS/a-retry-failed/exit.json"
+printf '%s\n' '{"type":"auto_retry_start","attempt":1,"errorMessage":"Connection error.","timestamp":"2026-10-15T07:05:00.000Z"}' >"$PS/a-retry-failed/events.jsonl"
 P="$PI/--proj--/2026-10-15T07-00-00-000Z_p1.jsonl"
 { pm 2026-10-15T07:03:00Z '{"role":"user","content":"stop always generated messages right now"}' | jq -c '.message.isMeta=true'
   pm 2026-10-15T07:03:01Z '{"role":"user","content":"   # /run-day always generated"}'
@@ -486,6 +492,10 @@ P="$PI/--proj--/2026-10-15T07-00-00-000Z_p1.jsonl"
   printf '{"type":'
 } >"$CP/-proj/ordinary.jsonl"
 OUT=$(COACH_MINE="$SANDBOX/coach-fail" live); assert_eq 0 "$?" 'live skips coach and tolerates incomplete tail'
+assert_eq 1 "$(jq '[.groups[]|select(.source=="pi-sub" and .kind=="recovery")]|length' <<<"$OUT")" 'live pi-sub retry then done emits one recovery'
+assert_eq true "$(jq '[.groups[]|select(.source=="pi-sub" and .kind=="recovery")][0].evidence[0]|contains("a-recovered")' <<<"$OUT")" 'the live recovery names the recovered agent'
+assert_eq 2 "$(jq '[.groups[]|select(.source=="pi-sub" and .kind=="recovery")][0].evidence[0]|split(", ")|length' <<<"$OUT")" 'the live pi-sub recovery carries both pointers'
+assert_eq 0 "$(jq '[.groups[]|select(.source=="pi-sub" and .kind=="recovery" and (.evidence[0]|contains("a-retry-failed")))]|length' <<<"$OUT")" 'live pi-sub retry then fail is not a recovery'
 assert_eq 1 "$(f "$OUT" '.pending_pointers|length')" 'duplicate unresolved pointer pending once; filtered exit resolves'
 assert_eq 1 "$(f "$(grp 'pi:tool_error:bash: <n> failing')" .count)" 'Pi header id reconciled once'
 assert_eq 8 "$(f "$(grp 'claude:tool_error:bash: exit code <n>')" '.event_ids|unique|length')" 'distinct identical failures'

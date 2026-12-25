@@ -128,6 +128,17 @@ rm -f "$Q"/F-*.json
 assert_has "Nothing in the fix queue." "$(cat "$REPORT")" "empty queue reports nothing"
 assert_has "F-904: safety change awaiting the owner's yes" "$(cat "$REPORT")" "held safety items survive an empty queue"
 
+# --by: the author follows the harness that launched the session (a changed report so
+# wiki-commit makes a new commit; an identical one is "nothing to commit")
+mkqueue F-902 failed '{"reason": "author check"}'
+"$SCRIPT" --by claude >/dev/null 2>&1
+assert_has "Agent-edit: claude" "$(git -C "$WIKI_DIR" log -1 --format=%B)" "--by claude reaches wiki-commit"
+rm -f "$Q"/F-*.json
+"$SCRIPT" >/dev/null 2>&1
+assert_has "Agent-edit: pi" "$(git -C "$WIKI_DIR" log -1 --format=%B)" "the default author is pi"
+"$SCRIPT" --by bogus >/dev/null 2>&1; assert_eq 2 "$?" "a bad --by is refused"
+"$SCRIPT" --by >/dev/null 2>&1; assert_eq 2 "$?" "--by without a value is refused"
+
 echo
 echo "passed: $PASS  failed: $FAIL"
 [ "$FAIL" -eq 0 ]

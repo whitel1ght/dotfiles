@@ -23,7 +23,7 @@ is `coach-fix`'s, with the same inputs (`RUN_DAY_STATE` default `~/.local/state/
 
 ```bash
 d="$(date +%F)"
-if [ -f "$HOME/.local/state/run-day/$d.md" ] && ! grep -qF '<!-- daily-report:start -->' "$HOME/wiki/diary/$d.md" 2>/dev/null; then
+if [ -f "${RUN_DAY_STATE:-$HOME/.local/state/run-day}/$d.md" ] && ! grep -qF '<!-- daily-report:start -->' "${DIARY_DIR:-$HOME/wiki/diary}/$d.md" 2>/dev/null; then
   echo "a day session is running; the friction session waits"
 fi
 ```
@@ -81,9 +81,11 @@ On the owner's yes (deck answer or chat):
 ~/.local/bin/coach-fix enqueue --approved-safety F-NNN
 ```
 
-`coach-answer` takes an `offered` entry; for one still `proposed`, mark it offered first with its
-current fingerprint (`friction-ledger cards --date D` for the `card_hash`, then
-`friction-ledger card-filed F-NNN --hash H --date D`). On no, `coach-answer F-NNN no` (declined).
+`coach-answer` takes an `offered` entry, so mark the entry offered before filing the card: an
+`open` or `failed` safety entry is normalized first with `friction-ledger set F-NNN --status proposed`
+(the ledger stamps its own date; both transitions are accepted and `proposed` clears any stale
+answer), then take its current fingerprint (`friction-ledger cards --date D` for the `card_hash`,
+then `friction-ledger card-filed F-NNN --hash H --date D`). On no, `coach-answer F-NNN no` (declined).
 A card still unanswered at the end stays in the deck and is named in the final summary as held.
 
 ## 6. Land and report
@@ -92,7 +94,7 @@ When no `queued` or `running` jobs remain:
 
 ```bash
 ~/.local/bin/coach-fix land
-~/projects/dotfiles/bin/friction-report
+~/projects/dotfiles/bin/friction-report --by pi
 ```
 
 `land`'s own day gate refuses mid-day (step 1 already refused). `friction-report` is invoked by
