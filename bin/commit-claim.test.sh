@@ -37,6 +37,23 @@ out=$(run "$REPO" "${HEAD:0:10}"); rc=$?
 assert_eq "0" "$rc" "current HEAD short SHA accepted"
 assert_contains "$out" "is worktree HEAD $HEAD" "short SHA resolves to full HEAD"
 
+out=$(run "$REPO" "$(printf '%s' "$HEAD" | tr '[:lower:]' '[:upper:]')"); rc=$?
+assert_eq "0" "$rc" "uppercase HEAD SHA accepted"
+
+# A hex ref is not evidence that an object with that ID exists.
+REF=fffffff
+[ -z "$(git -C "$REPO" rev-parse --disambiguate="$REF")" ] || { echo "fixture collision" >&2; exit 1; }
+git -C "$REPO" branch "$REF" HEAD
+out=$(run "$REPO" "$REF"); rc=$?
+assert_eq "1" "$rc" "hex-named branch pointing to HEAD is not an object ID"
+assert_contains "$out" "does not resolve" "missing object diagnostic ignores ref"
+
+git -C "$REPO" tag -a claim-tag -m 'annotated tag' HEAD
+TAG=$(git -C "$REPO" rev-parse refs/tags/claim-tag)
+out=$(run "$REPO" "$TAG"); rc=$?
+assert_eq "1" "$rc" "annotated tag object ID is not HEAD commit ID"
+assert_contains "$out" "$TAG" "tag rejection names claimed object"
+
 out=$(run "$REPO" 87b4041e07); rc=$?
 assert_eq "1" "$rc" "nonexistent reported SHA rejected"
 assert_contains "$out" "does not resolve" "says the SHA is missing"
