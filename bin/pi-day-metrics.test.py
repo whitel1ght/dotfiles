@@ -28,6 +28,51 @@ class DayMetricsTest(unittest.TestCase):
     def run_metrics(self, *args):
         return subprocess.run(['python3', str(SCRIPT), *args], env=self.env, text=True, capture_output=True)
 
+    def trial(self, sid, body, answer='ok', prompt='private', **changes):
+        reply = dict(role='assistant', provider='p', model='m', thinkingLevel='low', durationMs=50,
+                     usage=dict(input=body, cacheRead=3, cacheWrite=7, output=2), stopReason='stop',
+                     content=[dict(type='text', text=answer)])
+        reply.update(changes)
+        messages = [dict(role='system', sections={'rules': 'private'}, toolsAdded=[]), dict(role='user', content=prompt)]
+        for i in ('a', 'b'):
+            call = dict(type='toolCall', id=i, name='read', arguments={'path': 'private'})
+            messages.extend([dict(reply, stopReason='toolUse', content=[call]),
+                             dict(role='toolResult', toolCallId=i, content='é' * body)])
+        rows: list[dict] = [dict(self.session(sid), cwd='/private')]
+        for i, message in enumerate(messages + [reply]):
+            rows.append(dict(type='message', id=str(i), parentId=str(i - 1) if i else None, message=message))
+        path = self.sessions / sid
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        return path
+
+    def test_compare(self):
+        a, b = self.trial('a', 2050), self.trial('b', 1020, answer='wrong', durationMs=None)
+        result = self.run_metrics('--compare', a, b, '--expected', 'ok')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('private', result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report['input_saved_pct'], 50)
+        self.assertEqual(report['off']['large_results_4k'], 2)
+        self.assertEqual(report['off']['repeated_reads'], 1)
+        self.assertEqual(report['on_minus_off']['tool_text_bytes'], -4120)
+        self.assertIsNone(report['on_minus_off']['model_ms'])
+        self.assertFalse(report['same_answer'])
+        self.assertEqual(report['correct'], {'off': True, 'on': False})
+
+    def test_reject_unmatched_or_incomplete_trials(self):
+        a = self.trial('a', 10)
+        for change in [dict(model='other'), dict(prompt='other'), dict(thinkingLevel='high'),
+                       dict(usage={}), dict(stopReason='aborted')]:
+            self.assertNotEqual(self.run_metrics('--compare', a, self.trial('b', 10, **change)).returncode, 0)
+        self.assertNotEqual(self.run_metrics('--compare', a, a).returncode, 0)
+        b = self.trial('b', 10)
+        b.write_text(b.read_text().replace('"parentId": "1"', '"parentId": null'))
+        self.assertNotEqual(self.run_metrics('--compare', a, b).returncode, 0)
+        self.trial('b', 10)
+        with b.open('a') as f:
+            f.write('{partial')
+        self.assertNotEqual(self.run_metrics('--compare', a, b).returncode, 0)
+
     def session(self, sid):
         return {'type': 'session', 'version': 3, 'id': sid, 'timestamp': '2024-01-02T00:00:00Z'}
 

@@ -497,12 +497,103 @@ def report_v2(day, sessions):
     return 0
 
 
+def trial(path):
+    # Unlike a daily rollup, a partial or branched trial must not look cheaper.
+    with path.open(encoding='utf-8') as source:
+        header = json.loads(next(source))
+        if header['type'] != 'session' or not header['id'] or header.get('parentSession'):
+            raise ValueError()
+        parent = None
+        messages = []
+        for line in source:
+            row = json.loads(line)
+            if row['parentId'] != parent or row['type'] not in ('message', 'model_change', 'thinking_level_change'):
+                raise ValueError()
+            parent = row['id']
+            if row['type'] == 'message':
+                messages.append(row['message'])
+    users = [m for m in messages if m['role'] == 'user']
+    replies = [m for m in messages if m['role'] == 'assistant']
+    if len(users) != 1 or not replies or messages[-1] is not replies[-1] or replies[-1]['stopReason'] != 'stop':
+        raise ValueError()
+    roles = [m['role'] for m in messages if m['role'] != 'system']
+    if roles[0] != 'user' or set(roles) - {'user', 'assistant', 'toolResult'}:
+        raise ValueError()
+    prompt = users[0]['content']
+    if not text(prompt).strip() or not text(replies[-1]['content']).strip():
+        raise ValueError()
+    configs = {(m['provider'], m['model'], m['thinkingLevel']) for m in replies}
+    if len(configs) != 1 or any(m['stopReason'] != 'toolUse' for m in replies[:-1]):
+        raise ValueError()
+    totals = Counter()
+    calls = {}
+    for m in replies:
+        for key in TOKEN_FIELDS[:4]:
+            n = m['usage'][key]
+            if type(n) is not int or not number(n):
+                raise ValueError()
+            totals[key] += n
+        if not sum(m['usage'][key] for key in TOKEN_FIELDS[:3]):
+            raise ValueError()
+        for block in m['content']:
+            if block['type'] == 'toolCall':
+                calls[block['id']] = block
+    results = [m for m in messages if m['role'] == 'toolResult']
+    sizes, reads = [], set()
+    repeated = 0
+    for m in results:
+        call = calls.pop(m['toolCallId'])
+        body = text(m['content']).encode()
+        sizes.append(len(body))
+        if call['name'] == 'read' and not m.get('isError'):
+            key = (json.dumps(call['arguments'], sort_keys=True), hashlib.sha256(body).digest())
+            repeated += key in reads
+            reads.add(key)
+    if calls:
+        raise ValueError()
+    durations = [m.get('durationMs') for m in replies]
+    metrics = dict(totals, input_total=totals['input'] + totals['cacheRead'] + totals['cacheWrite'],
+                   assistant_calls=len(replies), model_ms=sum(durations) if all(map(number, durations)) else None,
+                   tool_results=len(results), tool_errors=sum(bool(m.get('isError')) for m in results),
+                   tool_text_bytes=sum(sizes), large_results_4k=sum(n >= 4096 for n in sizes), repeated_reads=repeated)
+    systems = [m for m in messages if m['role'] == 'system']
+    metrics['system_updates'] = len(systems) - 1 if systems else None
+    for field in ('sections', 'toolsAdded'):
+        metrics[field + '_json_bytes'] = sum(len(json.dumps(m[field], ensure_ascii=False).encode())
+                                            for m in systems if field in m) if any(field in m for m in systems) else None
+    return header['id'], (prompt, configs, header['cwd']), text(replies[-1]['content']).strip(), metrics
+
+
+def compare(parser, args):
+    try:
+        a, b = (trial(path) for path in args.compare)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, StopIteration, RecursionError):
+        parser.error('expected two complete, linear, single-prompt Pi sessions with token usage')
+    if a[0] == b[0] or a[1] != b[1]:
+        parser.error('need distinct sessions with identical user content, provider, model, thinking level and cwd')
+    off, on = a[3], b[3]
+    delta = {k: on[k] - off[k] if None not in (on[k], off[k]) else None for k in off}
+    report = {'off': off, 'on': on, 'on_minus_off': delta, 'same_answer': a[2] == b[2],
+              'input_saved_pct': round(-100 * delta['input_total'] / off['input_total'], 2)}
+    if args.expected is not None:
+        report['correct'] = {'off': a[2] == args.expected, 'on': b[2] == args.expected}
+    print(json.dumps(report, sort_keys=True))
+
+
 def main():
     parser = argparse.ArgumentParser(description='Offline turn/batching/latency metrics for the main Pi /run-day session.')
     parser.add_argument('day', nargs='?', help='local date YYYY-MM-DD (default: today)')
     parser.add_argument('session', nargs='?', help='session id prefix to measure instead of auto-picking the /run-day session')
     parser.add_argument('--v2', action='store_true', help='offline v2 segment and child accounting (JSON)')
+    parser.add_argument('--compare', nargs=2, type=Path, metavar=('OFF', 'ON'), help='compare two fresh Pi session JSONL files')
+    parser.add_argument('--expected', help='exact expected final answer after trimming outer whitespace')
     args = parser.parse_args()
+    if args.compare:
+        if args.day or args.v2:
+            parser.error('--compare cannot be combined with day or --v2')
+        return compare(parser, args)
+    if args.expected is not None:
+        parser.error('--expected requires --compare')
     if args.v2 and (not args.day or args.session):
         parser.error('expected --v2 YYYY-MM-DD')
     try:
