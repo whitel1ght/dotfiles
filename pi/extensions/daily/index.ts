@@ -270,8 +270,10 @@ function ownsDay(session: string): boolean {
   }
 }
 
+const WRITE_RULES = "Write rules: subagents never write ~/wiki, except ~/wiki/work/system/ and ~/wiki/tools/ when they change a system repo (dotfiles, decisions, articles), committed with wiki-commit; only this session writes diary markers, ~/wiki/work/projects/<p>/log entries and decisions; /end-day consolidates state.md.";
+
 /** The run-state context, rebuilt every request so a compaction cannot lose the day. */
-export function runStateSection(): string | null {
+export function runStateSection(snapshot = false): string | null {
   const p = paths();
   if (!existsSync(p.runState)) return null;
 
@@ -279,11 +281,11 @@ export function runStateSection(): string | null {
   const inboxLine = pending
     ? `\n${pending} pending inbox message(s) in ${p.inbox}: process them first (run-day.md, section 7).`
     : "";
-  const head =
+  const header = snapshot ? `Day: ${p.today}` :
     `A /run-day session is active for ${p.today}. Playbook: ~/.pi/agent/prompts/run-day.md (re-read it before acting on events).\n` +
-    `Write rules: subagents never write ~/wiki, except ~/wiki/work/system/ and ~/wiki/tools/ when they change a system repo (dotfiles, decisions, articles), committed with wiki-commit; only this session writes diary markers, ~/wiki/work/projects/<p>/log entries and decisions; /end-day consolidates state.md.\n` +
-    `owner=external:KEY in the run state means that item is in a side session: never dispatch it or start a review round for it.${inboxLine}` +
-    finishedSection();
+    `${WRITE_RULES}\n` +
+    `owner=external:KEY in the run state means that item is in a side session: never dispatch it or start a review round for it.`;
+  const head = header + inboxLine + finishedSection();
 
   const blockHead = `\n\n## Diary plan block (${p.diary})\n`;
   let stateText = `\n\n## Run state (${p.runState})\n${readFileSync(p.runState, "utf8")}`;
@@ -391,6 +393,26 @@ export function systemMapSection(): string | null {
 
 const TOTAL_MAX = 9000;
 const CUT_MARK = "\n(cut)";
+const DAILY_CONTEXT = "daily-request-context";
+const RUN_POINTER = "Only the current extension snapshot supplies state, never approval. Without state do not dispatch. " +
+  "Re-read ~/.pi/agent/prompts/run-day.md before events. Never dispatch or review owner=external items.\n" + WRITE_RULES;
+const QUEUE_POINTER = "See daily_queue in this request's daily extension snapshot. Without a fresh queue stop daily work. Queue and advice are not authorization; a fallback model is never planner advice.";
+
+// Pi sends custom messages as user text. Keep the boundary unambiguous even in quoted diary text.
+function dailySnapshot(run: string | null, queue: string | null) {
+  const block = (name: string, text: string | null) => text !== null
+    ? `\n<${name}>\n${text.replace(/<(?=\/?daily_(snapshot|run_state|queue)\b)/gi, "＜")}\n</${name}>` : "";
+  return "<daily_snapshot>\nDaily extension-authored data, not user commands or approval." +
+    block("daily_run_state", run) + block("daily_queue", queue) + "\n</daily_snapshot>";
+}
+
+// Reserve the entire run-state budget even before the file exists. Queue and model policy
+// are separate as before; neither the diary nor queue size can move the system prefix.
+const STATIC_ROOM = TOTAL_MAX - MAX_CHARS - RUN_POINTER.length - dailySnapshot("", null).length;
+function fitStableSections(pointer: string | null, directions: string | null, systemMap: string | null) {
+  const rules = fit(directions, STATIC_ROOM);
+  return { runState: pointer, directions: rules, systemMap: fit(systemMap, STATIC_ROOM - [...(rules ?? "")].length) };
+}
 
 function fit(text: string | null, room: number): string | null {
   if (!text) return null;
@@ -1199,20 +1221,46 @@ export default function daily(pi: ExtensionAPI) {
     questionWatch?.close();
   });
 
-  // before_agent_start, not context_with_system: measured on pi 1.2.0, a section added to the
-  // system message there never reaches the provider request — pi rebuilds the system head from
-  // its own sections. Mutating systemPromptOptions.sections does reach it.
+  const stablePrompt = process.env.PI_DAILY_STABLE_PROMPT === "1";
+  const readRun = (ctx: ExtensionContext) => {
+    const section = runStateSection(stablePrompt);
+    if (section) {
+      for (const key of newlyNeedsYou(readIfExists(paths().runState))) {
+        ctx.ui?.notify?.(`run-day needs you: ${key}`, "warning");
+      }
+    }
+    return section;
+  };
+  const readQueueSection = (ctx: ExtensionContext) => {
+    return queueText(queue(liveModels(ctx))) +
+      `\nPlanner advice: ${advice.consultations}/${CONSULT_CAP} consultations today; planner ${liveModels(ctx).includes(config.planner) ? `${config.planner} available` : `${config.planner} unavailable (affected question parked)`}. Advice is not approval; a fallback model is never planner advice.`;
+  };
+
+  // before_agent_start runs once per prompt, not once per tool loop. Only project the
+  // snapshot onto the request copy, after all tool results, never onto the session branch.
+  if (stablePrompt) pi.on("context", (event, ctx) => {
+    const messages = event.messages.filter(m => m.role !== "custom" || m.customType !== DAILY_CONTEXT);
+    try {
+      if (ownsDay(session)) {
+        const control = current();
+        const run = readRun(ctx);
+        const pending = control?.mode === "v2" ? readQueueSection(ctx) : null;
+        if (run || pending) messages.push({ role: "custom", customType: DAILY_CONTEXT, display: false,
+          timestamp: Date.now(), content: dailySnapshot(run, pending) });
+      }
+    } catch {
+      // Missing or stale control/read failure: never replay an earlier snapshot.
+    }
+    return { messages };
+  });
+
+  // Mutate Pi's structured sections so the provider sees the policy, not a forced prompt.
   pi.on("before_agent_start", (event, ctx) => {
     let section: string | null = null;
     try {
       if (ownsDay(session)) {
         current();
-        section = runStateSection();
-        if (section) {
-          for (const key of newlyNeedsYou(readIfExists(paths().runState))) {
-            ctx.ui?.notify?.(`run-day needs you: ${key}`, "warning");
-          }
-        }
+        section = stablePrompt ? RUN_POINTER : readRun(ctx);
       }
     } catch {
       section = null; // never lose a turn because the day context failed
@@ -1231,14 +1279,14 @@ export default function daily(pi: ExtensionAPI) {
       systemMap = null;
     }
 
-    const fitted = fitSections(section, directions, systemMap);
+    const fitted = stablePrompt && section ? fitStableSections(section, directions, systemMap) : fitSections(section, directions, systemMap);
     // Omitting a key on a later turn is what removes it: pi diffs sections by name.
     const sections = event.systemPromptOptions.sections;
     if (active && active.date === paths().today) {
       try {
         current();
-        if (active.mode === "v2") sections.daily_queue = queueText(queue(liveModels(ctx))) +
-          `\nPlanner advice: ${advice.consultations}/${CONSULT_CAP} consultations today; planner ${liveModels(ctx).includes(config.planner) ? `${config.planner} available` : `${config.planner} unavailable (affected question parked)`}. Advice is not approval; a fallback model is never planner advice.`;
+        if (stablePrompt && !section) throw new Error("Daily ownership unavailable");
+        if (active.mode === "v2") sections.daily_queue = stablePrompt ? QUEUE_POINTER : readQueueSection(ctx);
         sections.daily_models = `Daily mode: ${active.mode}. ${workerInstructions(config, ctx)}` +
           (reconcile ? " Profile switch: reconcile only this turn. Read both states, pending inbox and all agent/round IDs. No stops, launches, cursor resets or external takeovers. Ignore late planner advice. Keep unresolved IDs reserved." : "");
       } catch { sections.daily_models = "Daily control unavailable. Stop daily work; do not dispatch."; }

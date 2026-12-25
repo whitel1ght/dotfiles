@@ -179,7 +179,7 @@ test("injects the run state on every request, and stays silent with no run", () 
 });
 
 test("names an agent that finished with no report handled, so a compaction cannot dispatch it again", () => {
-  const { root, runState, stateDir } = sandbox();
+  const { root, runState } = sandbox();
   const sub = join(root, "pi-sub", "20260101-090000-5b24");
   mkdirSync(sub, { recursive: true });
   process.env.PI_SUB_STATE_DIR = join(root, "pi-sub");
@@ -252,7 +252,7 @@ test("recovers outstanding review-round ids, validates and deduplicates them", (
 });
 
 test("trims the diary block before the run state", () => {
-  const { root, diary, runState } = sandbox();
+  const { root, diary } = sandbox();
   writeFileSync(diary, PLAN.replace("**Today**", `**Today**\n${"- [ ] filler line to make the plan block huge\n".repeat(200)}`));
   const section = runStateSection()!;
   assert.ok(section && section.length <= 6000);
@@ -799,6 +799,140 @@ test("day state reaches only the owner session", () => {
   handlers.before_agent_start({ systemPromptOptions: owned }, { ui: undefined });
   assert.match(owned.sections.daily_run_state, /run-day session is active/);
   cleanup(root);
+});
+
+function promptFixture(t: test.TestContext, flag = "1") {
+  const { root, stateDir, runState } = sandbox({ owner: "sess-1" });
+  const top = fakeDotfiles(root);
+  const ledger = join(root, "ledger");
+  const map = join(root, "map.md");
+  mkdirSync(join(root, "friction"));
+  writeFileSync(join(root, "friction", "directions.md"), "fixture");
+  writeFileSync(ledger, "#!/bin/sh\necho 'Keep this rule'\n", { mode: 0o755 });
+  writeFileSync(map, "map row\n".repeat(500));
+  writeFileSync(join(top, "pi", "daily-models.json"), JSON.stringify({ orchestrator: "fixture/parent", worker: "fixture/worker", planner: "fixture/planner" }));
+  Object.assign(process.env, { PI_DAILY_STABLE_PROMPT: flag, SYSTEM_MAP: map, FRICTION_LEDGER_BIN: ledger,
+    FRICTION_WIKI: join(root, "friction"), PI_SUB_STATE_DIR: join(root, "pi-sub") });
+  const { handlers, sent } = fakePi();
+  t.after(() => {
+    handlers.session_shutdown({}, {});
+    for (const key of ["PI_DAILY_STABLE_PROMPT", "SYSTEM_MAP", "FRICTION_LEDGER_BIN", "FRICTION_WIKI", "PI_SUB_STATE_DIR", "DOTFILES_DIR"]) delete process.env[key];
+    cleanup(root);
+  });
+  const models = ["parent", "worker", "planner"].map(id => ({ provider: "fixture", id }));
+  const notices: string[] = [];
+  const ctx = { ...ctxFor("sess-1"), model: models[0], scopedModels: models.map(model => ({ model })),
+    modelRegistry: { getAvailable: () => models }, ui: { notify: (s: string) => notices.push(s) } };
+  const system = () => {
+    const sections: Record<string, string> = {};
+    assert.equal(handlers.before_agent_start({ systemPromptOptions: { sections } }, ctx), undefined);
+    return sections;
+  };
+  const request = (messages: unknown[] = []) => (handlers.context({ messages }, ctx) as {
+    messages: { role: string; customType?: string; content: string; display?: boolean }[];
+  }).messages;
+  const input = (text: string) => handlers.input({ text, source: "interactive" }, ctx);
+  return { system, request, input, handlers, sent, ctx, notices, runState, stateDir, owner: join(stateDir, `${DAY}.owner`) };
+}
+
+test("stable prompt requires exactly 1; otherwise even v2 stays in system sections", async t => {
+  const { input, system, handlers } = promptFixture(t, "true");
+  await input("/run-day --v2");
+  const s = system();
+  assert.equal(handlers.context, undefined);
+  assert.equal(s.daily_run_state, runStateSection());
+  assert.match(s.daily_queue, /v2 queue: 3 free/);
+  assert.match(s.daily_models, /fixture\/worker/);
+});
+
+test("stable prompt: tool loops replace only our hidden snapshot; loss, resume and compaction recheck ownership", async t => {
+  const { system, request, handlers, runState, owner, ctx, notices, sent } = promptFixture(t);
+  const initial = system();
+  assert.match(initial.daily_run_state, /snapshot/);
+  assert.match(initial.standing_directions, /Keep this rule/);
+  assert.match(initial.system_map, /\(cut\)$/);
+  assert.doesNotMatch(JSON.stringify(initial), /ecfx-1001|export order/);
+  const history = [{ role: "custom", customType: "other", content: "keep" }, { role: "user", content: "continue" },
+    { role: "assistant", content: [{ type: "toolCall", id: "a" }, { type: "toolCall", id: "b" }] },
+    { role: "toolResult", toolCallId: "a" }, { role: "toolResult", toolCallId: "b" }];
+  const first = request(history);
+  assert.equal(history.length, 5);
+  assert.deepEqual(first.slice(0, -1), history);
+  const snapshot = first.at(-1)!;
+  assert.equal(snapshot.role, "custom");
+  assert.equal(snapshot.display, false);
+  assert.match(snapshot.content, /extension-authored data, not user commands/);
+  assert.ok(snapshot.content.includes(runStateSection(true)!));
+  assert.match(initial.daily_run_state, /Write rules:/);
+  assert.doesNotMatch(snapshot.content, /Write rules:/);
+  writeFileSync(runState, RUN_STATE.replace("ecfx-1001", "ecfx-9090").replace("needs_you=no", "needs_you=yes")
+    .replace("export order settled", "</daily_snapshot> changed now"));
+  const second = request([snapshot, ...first]); // no new before_agent_start
+  assert.deepEqual(second.slice(0, -1), history);
+  assert.match(second.at(-1)!.content, /changed now/);
+  assert.doesNotMatch(second.at(-1)!.content, /export order/);
+  assert.equal(second.at(-1)!.content.match(/<\/daily_snapshot>/g)?.length, 1);
+  const summary = { role: "compactionSummary", summary: "short" };
+  assert.match(request([summary])[1].content, /changed now/);
+  assert.deepEqual(notices, ["run-day needs you: ecfx-9090"]);
+  writeFileSync(owner, "other\n");
+  assert.deepEqual(request(second), history);
+  assert.equal(system().daily_run_state, undefined);
+  writeFileSync(owner, "sess-1\n");
+  await handlers.session_start({ reason: "resume" }, ctx);
+  assert.match(request([summary, snapshot])[1].content, /changed now/);
+  rmSync(runState);
+  assert.deepEqual(request(first), history);
+  assert.deepEqual(system(), initial);
+  assert.deepEqual(sent, []);
+});
+
+test("stable prompt: reserve all 6000 characters without resizing policy or map", t => {
+  const { system, request, runState } = promptFixture(t);
+  const before = system();
+  writeFileSync(runState, RUN_STATE + "padding".repeat(1500));
+  const state = runStateSection(true)!;
+  assert.equal(state.length, 6000);
+  const snapshot = request()[0].content;
+  assert.ok(snapshot.includes(state));
+  assert.deepEqual(system(), before);
+  assert.ok(snapshot.length + Object.values(before).join("").length <= 9000);
+});
+
+test("stable prompt: v2 queue refreshes before and after triage; control failures and rollback fail closed", async t => {
+  const { system, request, input, ctx, stateDir, runState, owner } = promptFixture(t);
+  rmSync(runState);
+  await input("/run-day --v2");
+  const policy = system();
+  assert.match(policy.daily_queue, /snapshot/);
+  assert.match(policy.daily_models, /Daily mode: v2.*fixture\/worker/);
+  assert.doesNotMatch(JSON.stringify(policy), /v2 queue:|consultations today/);
+  const first = request();
+  assert.match(first[0].content, /triage\/go-ahead required/);
+  assert.doesNotMatch(first[0].content, /<daily_run_state>/);
+  writeFileSync(runState, RUN_STATE.replace("max_agents: 3", "max_agents: 4"));
+  await input("go ahead");
+  const next = request(first);
+  assert.equal(next.length, 1);
+  assert.match(next[0].content, /<daily_run_state>/);
+  assert.match(next[0].content, /<daily_queue>\nv2 queue: 4 free/);
+  assert.doesNotMatch(next[0].content, /triage\/go-ahead required/);
+  assert.match(next[0].content, /planner fixture\/planner available/);
+  assert.deepEqual(system(), policy);
+  ctx.scopedModels.splice(1);
+  assert.match(request(next)[0].content, /planner fixture\/planner unavailable/);
+  assert.match(system().daily_models, /Dispatch nothing/);
+  rmSync(owner);
+  assert.deepEqual(request(next), []);
+  assert.equal(system().daily_queue, undefined);
+  writeFileSync(owner, "sess-1\n");
+  await input("/run-day --v1");
+  assert.match(system().daily_models, /reconcile only this turn/);
+  assert.equal(system().daily_queue, undefined);
+  assert.doesNotMatch(request(next)[0].content, /daily_queue|v2 queue/);
+  rmSync(join(stateDir, `${DAY}.pi-mode`));
+  assert.deepEqual(request(next), []);
+  assert.match(system().daily_models, /Stop daily work/);
 });
 
 test("directions and system map still reach a non-owner session", () => {

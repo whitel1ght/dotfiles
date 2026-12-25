@@ -14,6 +14,11 @@ Three jobs, all reusing Claude Code's harness-free parsers in place
   right hook but its sections never reach the request — measured on pi 1.2.0.) Silent unless this session owns the day (`<date>.owner`, claimed by a typed `/start-day` or `/run-day` without `--dry`, a watcher start, or a reload while its `watch.lock` holds) and `~/.local/state/run-day/<today>.md` exists. Same 6000-char cap
   and the same trim order (diary block first, run state always survives). Also announces
   items whose `needs_you` flipped on, once each — pi's replacement for `PushNotification`.
+  With `PI_DAILY_STABLE_PROMPT=1` at launch, the owner gets a fixed policy pointer instead.
+  The `context` hook appends a fresh, hidden snapshot of run state and the v2 queue on each
+  provider request. Pi sends it as user-role data, not a command or approval. It is not stored
+  in the branch. Reserving 6000 characters for state leaves less room for the system map;
+  directions take priority. Ownership and model-policy changes can still change the prefix.
 - **`tool_call`** — the diary tick guard. Blocks an `edit`/`write` on today's diary that would
   newly tick `[X]` without evidence (an MR link, a `[↗]` ref, `merged`, or `· note:`), or that
   would delete the plan block. pi's edit tool takes `{path, edits:[{oldText,newText}]}`, so the
