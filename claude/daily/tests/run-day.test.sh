@@ -339,4 +339,22 @@ for doc in "$F" "$P"; do
 done
 has "$P" 'echo "priority: -"' "pi: creation writes the priority header"
 
+echo "== reported commit check (F-367) =="
+commit_rule() { awk '/^[*][*]Reported commit check[.][*][*]/{f=1} f&&/^$/{exit} f' "$1" | tr '\n' ' ' | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'; }
+rule_a="$(commit_rule "$F")"
+rule_b="$(commit_rule "$P")"
+[ -n "$rule_a" ] && [ "$rule_a" = "$rule_b" ] && pass "the reported commit check is identical in both playbooks" || fail "the reported commit check is identical in both playbooks" "claude and pi text differ"
+for doc in "$F" "$P"; do
+  n=$(basename "$(dirname "$doc")")
+  has "$doc" 'commit-claim <worktree> <reported commit SHA>' "$n: names the tested commit-claim command"
+  has "$doc" 'Exit 0 only when the exact reported hexadecimal commit' "$n: accepts only the exact reported commit"
+  has "$doc" "equals that worktree's HEAD" "$n: requires the assigned worktree's HEAD"
+  has "$doc" 'exit 1 rejects invalid, missing, ambiguous, stale or wrong-worktree claims' "$n: rejects missing, invalid, stale and wrong-worktree claims"
+  has "$doc" 'never substitutes HEAD' "$n: never normalizes an invalid claim to HEAD"
+  has "$doc" 'do not advance the item (no MR recorded, tick, ship or test pass)' "$n: a rejected claim does not advance the item"
+  has "$doc" 'do not run the claimed tests' "$n: claimed tests do not run before verification"
+  has "$doc" 'take the failed-check path (one retry, then block)' "$n: rejected claim takes the failed-check path"
+  has "$doc" 'Only after exit 0 run `git -C <worktree> diff --stat` and independently re-run the tests' "$n: diff and tests run only after commit verification"
+done
+
 finish

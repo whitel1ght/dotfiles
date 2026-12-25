@@ -429,6 +429,8 @@ before: ignore it.
 
 An agent's report is a claim, not evidence. Before any `[X]`:
 
+**Reported commit check.** Before accepting any ticket, rework or review-round agent report that claims a commit, run `commit-claim <worktree> <reported commit SHA>`. Exit 0 only when the exact reported hexadecimal commit (7-40 characters) resolves in the assigned worktree to a commit and equals that worktree's HEAD (`git -C <worktree> rev-parse HEAD`); exit 1 rejects invalid, missing, ambiguous, stale or wrong-worktree claims; exit 2 is bad usage or a path that is not a worktree. It never substitutes HEAD and never evaluates the argument as shell or ref syntax. When a report lists several commits, pass the final commit it claims as its head. A report claiming a commit must name its SHA; a missing SHA or any nonzero exit (127 included) is not success: do not advance the item (no MR recorded, tick, ship or test pass), do not run the claimed tests, and take the failed-check path (one retry, then block). Only after exit 0 run `git -C <worktree> diff --stat` and independently re-run the tests the report names. A report that claims no commit skips only this commit check.
+
 - `git -C <worktree> diff --stat`, check it matches what the report claims, and read the real diff.
 - Re-run the tests the report names, yourself.
 - `glab mr view <iid> -R <project> -F json | jq -r '.head_pipeline.status, .head_pipeline.sha'` when an MR

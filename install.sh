@@ -551,6 +551,10 @@ fi
 if [ -f "$DOTFILES_DIR/bin/review-gate" ]; then
     create_symlink "$DOTFILES_DIR/bin/review-gate" "$HOME/.local/bin/review-gate"
 fi
+# commit-claim checks a reported commit against its assigned worktree HEAD before run-day accepts a report.
+if [ -f "$DOTFILES_DIR/bin/commit-claim" ]; then
+    create_symlink "$DOTFILES_DIR/bin/commit-claim" "$HOME/.local/bin/commit-claim"
+fi
 
 # day-note leaves a message in the run-day inbox (hand-offs, report-backs, off-plan work).
 if [ -f "$DOTFILES_DIR/bin/day-note" ]; then
