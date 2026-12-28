@@ -31,54 +31,17 @@ def extract(payload):
     return p.stdout.splitlines()
 
 
-expected = [
-    "responses_functions",
-    "responses_custom",
-    "anthropic_tool",
-    "interactions_tool",
-    "completions_function",
-    "completions_custom",
-    "mistral_function",
-    "gemini_function",
-    "bedrock_tool",
-]
-actual = extract(
-    {
-        "tools": [
-            {"type": "function", "name": "responses_functions"},
-            {"type": "custom", "name": "responses_custom"},
-            {"name": "anthropic_tool", "input_schema": {"type": "object"}},
-            {"type": "function", "name": "interactions_tool"},
-            {"type": "function", "function": {"name": "completions_function"}},
-            {"type": "custom", "custom": {"name": "completions_custom"}},
-            {"type": "function", "function": {"name": "mistral_function"}},
-            {"functionDeclarations": [{"name": "gemini_function"}]},
-        ],
-        "toolConfig": {"tools": [{"toolSpec": {"name": "bedrock_tool"}}]},
-    }
-)
-assert actual == expected, (actual, expected)
-
+actual = extract({
+    "tools": [
+        {"name": "responses_tool"},
+        {"type": "function", "function": {"name": "completions_tool"}},
+    ]
+})
+assert actual == ["responses_tool", "completions_tool"], actual
 assert extract({}) == []
-assert extract({"tools": []}) == []
-assert extract(
-    {
-        "tools": [
-            None,
-            {},
-            {"type": "function", "name": ""},
-            {"type": "function", "function": {"name": ""}},
-            {"type": "function", "parameters": {"properties": {"name": {"type": "string"}}}},
-            {
-                "type": "function",
-                "function": {"name": 7},
-                "parameters": {"properties": {"name": {"type": "string"}}},
-            },
-            {"functionDeclarations": [{"description": "no name"}, "bad"]},
-            "not an object",
-        ],
-        "toolConfig": {"tools": "not a list"},
-    }
-) == []
+assert extract({"tools": [
+    None, {}, {"name": ""}, {"name": 7}, {"function": {"name": ""}},
+    {"function": "bad"}, "not an object",
+]}) == []
 print("pi-contract extractor: ok")
 PY

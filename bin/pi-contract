@@ -106,26 +106,15 @@ tools_file="$T/tools.txt"
 python3 - "$T/payload.json" > "$tools_file" <<'EOF'
 import json, sys
 
-def tool_names(tool):
-    if not isinstance(tool, dict):
-        return
-    # Responses, Anthropic and Google Interactions put name on the tool itself;
-    # Chat Completions, Mistral and OpenAI grammar tools nest it.
-    for item in (tool, tool.get("function"), tool.get("custom"), tool.get("toolSpec")):
-        if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"]:
-            yield item["name"]
-    # Gemini groups declarations inside a tool entry.
-    for decl in tool.get("functionDeclarations") or []:
-        if isinstance(decl, dict) and isinstance(decl.get("name"), str) and decl["name"]:
-            yield decl["name"]
-
 payload = json.load(open(sys.argv[1]))
-tools = list(payload.get("tools") or [])
-config = payload.get("toolConfig")
-if isinstance(config, dict) and isinstance(config.get("tools"), list):
-    tools.extend(config["tools"])
-for tool in tools:
-    for name in tool_names(tool):
+for tool in payload.get("tools") or []:
+    if not isinstance(tool, dict):
+        continue
+    name = tool.get("name")
+    if not isinstance(name, str) or not name:
+        fn = tool.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else None
+    if isinstance(name, str) and name:
         print(name)
 EOF
 
