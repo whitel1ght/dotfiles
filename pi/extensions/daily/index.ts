@@ -10,6 +10,7 @@ import { queueText, reconcileQueue, resultCurrent, validReservation, type Reserv
 import { assessHandoff, cancelAdvice, decideAdvice, deliverAdvice, emptyAdvice, parseConsultTask, requestConsult, validAdviceState, CONSULT_CAP, type AdviceState } from "./advice.ts";
 import { reserveReview, reviewCurrent, validReviews, REVIEW_CAP, type Review } from "./reviews.ts";
 import { listAgents, readExit, stateDir } from "../pi-sub/state.ts";
+import { parseSubagentResultDetails, parseWakeDetails } from "../pi-sub/runtime.ts";
 import { agentPath, itemKey } from "./mod/agentfile.ts";
 import { activeRunHeader, fitSections, formatDirections, formatRunContext, formatSystemMap, inboxLine,
   MAP_MAX_BYTES, MAX_CHARS, TOTAL_MAX, WRITE_RULES } from "./mod/context.ts";
@@ -1338,9 +1339,16 @@ export default function daily(pi: ExtensionAPI) {
     }
     const review = reviews.find(r => event.toolName === "subagent" ? r.call === event.toolCallId : r.id === (event.input as { id?: string })?.id);
     if (review && event.toolName === "subagent_result") {
-      if (!event.isError && review.id && readExit(review.id) && !review.consumed) {
-        reviews = reviews.map(r => r === review ? { ...r, consumed: true } : r);
-        saveQueue();
+      const info = parseSubagentResultDetails(event.details);
+      if (!event.isError && review.id && !review.consumed && info && info.id === review.id &&
+          info.terminal && info.status === "done" && info.complete) {
+        try {
+          current();
+          if (reviewCurrent(queue(), review)) {
+            reviews = reviews.map(r => r === review ? { ...r, consumed: true } : r);
+            saveQueue();
+          }
+        } catch { /* fail closed: reconcile rather than consume */ }
       }
       return;
     }
@@ -1407,19 +1415,41 @@ export default function daily(pi: ExtensionAPI) {
     const m = event.message;
     if (m.role !== "custom" || m.customType !== "pi-sub" || typeof m.content !== "string") return;
     if (!active) return;
+    const original = m.content;
+    const legacyCompletion = /^\[pi-sub\] (?:#\d+|\d+ subagents finished:)/.test(original);
+    const parsed = m.details === undefined ? undefined : parseWakeDetails(m.details);
+    if (m.details !== undefined && parsed === undefined) {
+      if (!legacyCompletion) return;
+      if (active.mode !== "v1" || reservations.length || reviews.length) outcome("stale");
+      return { message: { ...m, content: "[pi-sub] invalid completion metadata; reconcile IDs, do not apply or relaunch.", details: undefined } };
+    }
+    const completion = parsed !== undefined || legacyCompletion;
+    if (!completion) return; // notices are distinct from completion wakes
+    if (parsed !== undefined && !parsed.blocks.every(b => b.end <= original.length)) {
+      if (active.mode !== "v1" || reservations.length || reviews.length) outcome("stale");
+      return { message: { ...m, content: "[pi-sub] invalid completion metadata; reconcile IDs, do not apply or relaunch.", details: undefined } };
+    }
+    const v1Fast = active.mode === "v1" && !reservations.length && !reviews.length;
+    const legacyInfo = (part: string) => {
+      const first = part.split("\n", 1)[0] ?? "";
+      const label = /·\s*advice:([\w-]+)/.exec(first)?.[1].toLowerCase();
+      const model = /\(([^)\s]+\/[^)\s]+)\)/.exec(first)?.[1] ?? "";
+      const head = /\)\s+(done|failed|stopped)\b/.exec(first)?.[1];
+      const pathId = /(?:^|\n)result: .*\/([\w-]+)\/result\.md[ \t]+activity: .*\/events\.jsonl(?:\r?\n)?$/.exec(part)?.[1];
+      return { label, model, head, pathId };
+    };
     // Planner advice: validated even after a rollback to v1, where late advice is ignored.
-    const advicePart = (part: string): string | undefined => {
-      const label = /·\s*advice:([\w-]+)/.exec(part)?.[1].toLowerCase();
+    const advicePart = (part: string, info: { label?: string; model?: string; head?: string }, id?: string): string | undefined => {
+      const label = info.label;
       if (!label) return undefined;
-      const model = /\(([^)\s]+\/[^\)\s]+)\)/.exec(part)?.[1] ?? "";
-      const head = /\)\s+(done|failed|stopped)\b/.exec(part)?.[1];
-      const pathId = /result: .*\/([\w-]+)\/result\.md/.exec(part)?.[1];
+      const model = info.model ?? "";
+      const head = info.head;
       const inflight = advice.records.filter(r => r.taskKey === label && r.status === "inflight");
-      // Match by the recorded agent id (result path) when available so concurrent
-      // questions for one key cannot cross-attribute; fall back to most recent only
-      // when no inflight record carries an id (e.g. a wake whose tool_result was unseen).
-      let record = pathId ? inflight.find(r => r.agentId === pathId) : undefined;
-      if (!record && (!pathId || inflight.every(r => !r.agentId))) record = inflight.at(-1);
+      // Match by the recorded agent id when available so concurrent questions for one
+      // key cannot cross-attribute; fall back to most recent only when no inflight record
+      // carries an id (e.g. a wake whose tool_result was unseen).
+      let record = id ? inflight.find(r => r.agentId === id) : undefined;
+      if (!record && (!id || inflight.every(r => !r.agentId))) record = inflight.at(-1);
       const stale = (why: string) => `[pi-sub] advice:${label}: ${why}; do not apply.`;
       if (!record) { outcome("stale"); return stale("unmatched consultation"); }
       if (head !== "done") {
@@ -1444,26 +1474,77 @@ export default function daily(pi: ExtensionAPI) {
       if (delivered.action !== "delivered") { outcome(delivered.action === "rejected" ? "rejected" : "stale"); return stale(delivered.reason); }
       return part;
     };
-    if (active.mode === "v1" && !reservations.length && !reviews.length) {
-      const content = m.content.split(/\n\n(?=\[pi-sub\] #)/).map(part => advicePart(part) ?? part).join("\n\n");
-      return content !== m.content ? { message: { ...m, content } } : undefined;
-    }
-    outcome("wake");
-    const content = m.content.split(/\n\n(?=\[pi-sub\] #)/).map(part => {
-      const advised = advicePart(part);
-      if (advised !== undefined) return advised;
-      const id = /\nresult: .*\/([\w-]+)\/result\.md[ \t]+activity: .*\/events\.jsonl(?:\r?\n)?$/.exec(part)?.[1];
-      if (!id || active?.mode === "v1" && !reservations.some(h => h.id === id) && !reviews.some(r => r.id === id)) return part;
+    const completionPart = (part: string, id?: string): string | undefined => {
+      if (!id || active?.mode === "v1" && !reservations.some(h => h.id === id) && !reviews.some(r => r.id === id)) return undefined;
       try {
         current();
         const q = queue();
         const review = reviews.find(r => r.id === id);
-        if (review ? reviewCurrent(q, review) : resultCurrent(q, id)) return part;
+        if (review ? reviewCurrent(q, review) : resultCurrent(q, id)) return undefined;
       } catch { /* report remains on disk for reconciliation */ }
       outcome("stale");
       return `[pi-sub] ${id}: stale or unmatched completion; reconcile IDs, do not apply or relaunch.`;
-    }).join("\n\n");
-    if (content !== m.content) return { message: { ...m, content } };
+    };
+    if (parsed === undefined) {
+      // Legacy wakes without metadata keep the old text form with head/path parsing.
+      const parts = original.split(/\n\n(?=\[pi-sub\] #)/);
+      if (v1Fast) {
+        const content = parts.map(part => advicePart(part, legacyInfo(part), legacyInfo(part).pathId) ?? part).join("\n\n");
+        return content !== original ? { message: { ...m, content } } : undefined;
+      }
+      outcome("wake");
+      const content = parts.map(part => {
+        const info = legacyInfo(part);
+        const advised = advicePart(part, info, info.pathId);
+        if (advised !== undefined) return advised;
+        return completionPart(part, info.pathId) ?? part;
+      }).join("\n\n");
+      return content !== original ? { message: { ...m, content } } : undefined;
+    }
+    if (parsed.version === 2 && parsed.blocks.every(b => "redacted" in b && b.redacted)) return;
+    if (!v1Fast) outcome("wake");
+    const replacements = new Map<number, string>();
+    parsed.blocks.forEach((b, i) => {
+      if (parsed.version === 2 && "redacted" in b && b.redacted) return;
+      const part = original.slice(b.start, b.end);
+      let info: { label?: string; model?: string; head?: string };
+      if (parsed.version === 2) {
+        const label = /^advice:([\w-]+)$/i.exec(b.label)?.[1].toLowerCase();
+        info = { label, model: b.model, head: b.status };
+      } else {
+        info = legacyInfo(part);
+      }
+      const advised = advicePart(part, info, b.id);
+      if (advised !== undefined) {
+        if (advised !== part) replacements.set(i, advised);
+        return;
+      }
+      if (v1Fast) return;
+      const stale = completionPart(part, b.id);
+      if (stale !== undefined) replacements.set(i, stale);
+    });
+    if (replacements.size === 0) return undefined;
+    let content = "";
+    let cursor = 0;
+    const blocks: any[] = [];
+    parsed.blocks.forEach((b, i) => {
+      content += original.slice(cursor, b.start);
+      const start = content.length;
+      content += replacements.get(i) ?? original.slice(b.start, b.end);
+      const end = content.length;
+      if (parsed.version === 2) {
+        if ("redacted" in b && b.redacted || replacements.has(i)) {
+          blocks.push({ id: b.id, ended_at: b.ended_at, redacted: true, start, end });
+        } else {
+          blocks.push({ id: b.id, ended_at: b.ended_at, role: b.role, status: b.status, model: b.model, label: b.label, start, end });
+        }
+      } else {
+        blocks.push({ id: b.id, ended_at: b.ended_at, start, end });
+      }
+      cursor = b.end;
+    });
+    content += original.slice(cursor);
+    return { message: { ...m, content, details: { version: parsed.version, blocks } } };
   });
 
   const rejectedCalls = new Set<string>();

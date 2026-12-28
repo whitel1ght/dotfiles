@@ -9,7 +9,9 @@ Tools (main session only; none are registered when `PI_SUBAGENT` is set):
   (`PI_SUB_AGENTS_DIR`); `model` must be in the live `<subagent_models>` list, optionally
   with a `:<thinking>` suffix (`off`…`max`) that sets the child's thinking level — the gate
   checks the base id, pi's `--model` parses the suffix.
-- `subagent_result({ id })`, `subagent_stop({ id })`.
+- `subagent_result({ id, lines?, full?, acknowledge? })`, `subagent_stop({ id })`:
+  the tail of a finished result or live activity, the whole result/activity with `full: true`,
+  and a lightweight explicit release of an already received full result with `acknowledge: true`
 - `subagent_handoff()` marks this session's agents for the next session;
   `subagent_adopt({ from })` takes them over.
 
@@ -27,14 +29,16 @@ tests off. `with: ["web"]` adds pi-web-access; `with: ["playwright"]` adds its s
 
 State lives in `~/.local/state/pi-sub/<id>/` (`PI_SUB_STATE_DIR`): `meta.json`,
 `events.jsonl`, `result.md`, `exit.json`, and `delivered` once the wake is confirmed on
-the owner session branch. A watcher in the owning session sends one `[pi-sub]` message per finished child with
-`triggerTurn`, carrying the last 30 lines/2,500 chars of `result.md` (with `… (truncated)` when cut) and
-the result/activity paths, so the session reacts without anyone typing. Enqueue does not mark
+the owner session branch. A watcher in the owning session batches same-sweep completions into one
+recovery-format `[pi-sub]` wake with `triggerTurn`, each block carrying the last 30 lines/2,500 chars
+of `result.md` (with `… (truncated)` when cut) and the result/activity paths, so the session reacts
+without anyone typing. Enqueue does not mark
 delivery: only a persisted `custom_message` on the current branch (checked at `turn_end` or
 reconciled once at startup) writes `delivered`. In-flight wakes are not resent on sweeps,
 unconfirmed wakes recover on restart or after a cleared queue, and the custom details
-(`{ version: 1, blocks: [{ id, ended_at, start, end }] }`, UTF-16 content offsets) let
-delivery matching ignore stale owners and sessions. Exits missed while the session was closed
+(`{ version: 2, blocks: [{ id, ended_at, role, status, model, label, start, end }] }`, UTF-16
+content offsets; version 1 still parses for legacy acks) let delivery matching ignore stale owners
+and sessions without copying report bodies. Exits missed while the session was closed
 arrive together in one `[pi-sub]` wake at `session_start` (`deliverPending`). A user input that reaches pi without a
 `streamingBehavior` (the CLI's initial prompt) waits for a streaming wake turn to end
 instead of making pi reject it. A child quiet for `idle_minutes` (10) flags the

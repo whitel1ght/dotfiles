@@ -1042,6 +1042,64 @@ function uiCtx(root: string) {
   return { ctx, status, notes, shown };
 }
 
+test("subagent_result full, ack and complete details only for a complete successful result", async (t) => {
+  const root = sandbox(t);
+  const { pi, tools } = stubPi();
+  piSub(pi);
+  const ctx = stubCtx(root);
+  const done = meta({ id: "20261014-100000-41done", pid: DEAD_PID, started_at: "2026-10-14T10:00:00Z" });
+  writeMeta(done);
+  mark(done.id, { exit: exit("done") });
+  writeFileSync(join(stateDir(), done.id, "result.md"), Array.from({ length: 50 }, (_, i) => `line ${i + 1}`).join("\n") + "\n");
+
+  const tail = await exec(tools[2], { id: done.id }, ctx);
+  assert.match(text(tail), /line 50/);
+  assert.doesNotMatch(text(tail), /line 1\n/);
+  assert.equal(tail.details.complete, false, "a truncated tail is not a full receipt");
+  assert.equal(tail.details.terminal, true);
+  assert.equal(tail.details.status, "done");
+
+  const enough = await exec(tools[2], { id: done.id, lines: 100 }, ctx);
+  assert.equal(enough.details.complete, true);
+  assert.match(text(enough), /line 1\n/);
+
+  const full = await exec(tools[2], { id: done.id, full: true }, ctx);
+  assert.equal(full.details.complete, true);
+  assert.match(text(full), /line 1\n/);
+  assert.match(text(full), /line 50/);
+
+  const ack = await exec(tools[2], { id: done.id, acknowledge: true }, ctx);
+  assert.equal(ack.details.acknowledged, true);
+  assert.equal(ack.details.complete, true);
+  assert.match(text(ack), /acknowledged; full result already received/);
+  assert.doesNotMatch(text(ack), /line 1/);
+
+  const failed = meta({ id: "20261014-100000-42fail", pid: DEAD_PID, started_at: "2026-10-14T10:01:00Z" });
+  writeMeta(failed);
+  mark(failed.id, { exit: { ...exit("failed"), code: 1, reason: "error" } });
+  writeFileSync(join(stateDir(), failed.id, "result.md"), "partial report\n");
+  const failedFull = await exec(tools[2], { id: failed.id, full: true }, ctx);
+  assert.equal(failedFull.details.status, "failed");
+  assert.equal(failedFull.details.complete, false);
+  const failedAck = await exec(tools[2], { id: failed.id, acknowledge: true }, ctx);
+  assert.equal(failedAck.details.acknowledged, true);
+  assert.equal(failedAck.details.complete, false);
+  assert.match(text(failedAck), /failed; not acknowledged/);
+
+  const live = meta({ id: "20261014-100000-43live", pid: DEAD_PID, started_at: "2026-10-14T10:02:00Z" });
+  writeMeta(live);
+  writeFileSync(join(stateDir(), live.id, "events.jsonl"),
+    JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "still working" }] } }) + "\n");
+  const running = await exec(tools[2], { id: live.id }, ctx);
+  assert.equal(running.details.terminal, false);
+  assert.equal(running.details.status, "running");
+  assert.equal(running.details.complete, false);
+  assert.match(text(running), /still working/);
+  const runningFull = await exec(tools[2], { id: live.id, full: true }, ctx);
+  assert.equal(runningFull.details.terminal, false);
+  assert.equal(runningFull.details.complete, false);
+});
+
 test("registers ctrl+space and /agents", (t) => {
   clearSubagentEnv(t);
   const { pi, shortcuts, commands } = stubPi();

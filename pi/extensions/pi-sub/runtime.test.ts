@@ -28,6 +28,7 @@ import {
   formatDur,
   idleText,
   ownsPid,
+  parseSubagentResultDetails,
   parseWakeDetails,
   recordWrapperVanished,
   stop,
@@ -473,6 +474,83 @@ test("deliverPending: three pending exits are exactly one sendMessage call", () 
   }
 });
 
+test("Watcher batches same-sweep completions in recovery format with metadata and acks each", async () => {
+  const root = sandbox();
+  try {
+    const done = meta({ id: "20261014-101500-01aa", label: "one" });
+    const failed = meta({
+      id: "20261014-101500-02bb", label: "two", started_at: "2026-10-14T10:01:00Z",
+      model: "opencode-go/deepseek-v4.1-flash", fallback_from: "prov/model",
+    });
+    for (const m of [done, failed]) {
+      writeMeta(m);
+      writeFileSync(join(stateDir(), m.id, "result.md"), `answer ${m.id}\n`);
+    }
+    writeExit(done.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
+    writeExit(failed.id, { code: 1, signal: null, ended_at: "2026-10-14T10:05:00Z", how: "failed", error: "boom" });
+    const sent: SentWake[] = [];
+    const watcher = new Watcher("sess-a", () => {}, (text, details) => sent.push({ text, details }), {
+      pollMs: 3_600_000, ps: () => "",
+    });
+    await (watcher as any).sweep();
+    assert.equal(sent.length, 1, "same-sweep completions use one batch wake");
+    assert.match(sent[0].text, /^\[pi-sub\] 2 subagents finished:/);
+    assert.match(sent[0].text, /#1 worker \(prov\/model\) done .* · one/);
+    assert.match(sent[0].text, /#2 worker \(opencode-go\/deepseek-v4\.1-flash, fallback from prov\/model\) failed .* · two\nerror: boom/);
+    assert.ok(!isDelivered(done.id) && !isDelivered(failed.id), "enqueue is not delivery");
+    const details = parseWakeDetails(sent[0].details);
+    assert.equal(details?.version, 2);
+    assert.equal(details?.blocks.length, 2);
+    const blocks = details!.blocks as any[];
+    assert.deepEqual(blocks.map((b) => [b.id, b.role, b.status, b.model, b.label]), [
+      [done.id, "worker", "done", "prov/model", "one"],
+      [failed.id, "worker", "failed", "opencode-go/deepseek-v4.1-flash", "two"],
+    ]);
+    assert.deepEqual(blocks.map((b) => sent[0].text.slice(b.start, b.end)), [
+      wakeText(done, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" }, 1),
+      wakeText(failed, { code: 1, signal: null, ended_at: "2026-10-14T10:05:00Z", how: "failed", error: "boom" }, 2),
+    ]);
+    await (watcher as any).sweep();
+    assert.equal(sent.length, 1, "in-flight batch is not resent");
+    assert.deepEqual(confirmPersistedWakes("sess-a", [persistedWake(sent[0].text, sent[0].details)]).sort(), [done.id, failed.id].sort());
+    assert.ok(isDelivered(done.id) && isDelivered(failed.id));
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("Watcher keeps idle notices distinct from batched completion wakes", async () => {
+  const root = sandbox();
+  try {
+    const idle = meta({ id: "20261014-101500-01aa", pid: 4194304, pgid: 4194304, idle_minutes: 0.001, started_at: new Date().toISOString() });
+    const done = meta({ id: "20261014-101500-02bb", started_at: "2026-10-14T10:01:00Z" });
+    for (const m of [idle, done]) writeMeta(m);
+    writeFileSync(join(stateDir(), idle.id, "events.jsonl"), "{}\n");
+    writeExit(done.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
+    const sent: SentWake[] = [];
+    const watcher = new Watcher("sess-a", () => {}, (text, details) => sent.push({ text, details }), {
+      pollMs: 3_600_000, ps: () => `PI_SUB_ID=${idle.id}`, now: () => Date.parse(idle.started_at) + 5000,
+    });
+    await (watcher as any).sweep();
+    assert.equal(sent.length, 2);
+    assert.match(sent[0].text, /^\[pi-sub idle\]/);
+    assert.equal(sent[0].details, undefined, "idle notice carries no completion details");
+    assert.match(sent[1].text, /^\[pi-sub\] #\d+ worker .* done/);
+    assert.equal(sent[1].details?.version, 2);
+    assert.equal(sent[1].details?.blocks.length, 1);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("redacted v2 blocks keep ack identity but no completion authority", () => {
+  const base = { id: "job1", ended_at: "2026-10-14T10:04:12Z", start: 0, end: 12 };
+  const withAuthority = { ...base, redacted: true, role: "worker", status: "done", model: "prov/model", label: "advice:ecfx-11" };
+  const parsed = parseWakeDetails({ version: 2, blocks: [withAuthority] });
+  assert.deepEqual(parsed, { version: 2, blocks: [{ ...base, redacted: true }] });
+  assert.equal(parseWakeDetails({ version: 2, blocks: [{ ...base, status: "done" }] }), undefined, "complete blocks require all fields");
+});
+
 test("deliverPending ordinals follow started_at, not id order", () => {
   const root = sandbox();
   try {
@@ -635,24 +713,32 @@ test("wake details are versioned, carry completion identities and content bounda
     const single = wakeMessage([{ m: one, x: readExit(one.id)!, ordinal: 1 }]);
     assert.deepEqual(parseWakeDetails(single.details), single.details);
     assert.deepEqual(single.details, {
-      version: 1,
-      blocks: [{ id: one.id, ended_at: "2026-10-14T10:04:12Z", start: 0, end: single.text.length }],
+      version: 2,
+      blocks: [{
+        id: one.id, ended_at: "2026-10-14T10:04:12Z", role: "worker", status: "done",
+        model: "prov/model", label: "one", start: 0, end: single.text.length,
+      }],
     });
     const batchPending = [
       { m: one, x: readExit(one.id)!, ordinal: 1 },
       { m: two, x: readExit(two.id)!, ordinal: 2 },
     ];
     const batch = wakeMessage(batchPending);
-    assert.equal(batch.details.version, 1);
+    assert.equal(batch.details.version, 2);
     assert.equal(batch.details.blocks.length, 2);
     assert.deepEqual(
       batch.details.blocks.map((b) => [b.id, b.ended_at, batch.text.slice(b.start, b.end)]),
       batchPending.map(({ m, x, ordinal }) => [m.id, x.ended_at, wakeText(m, x, ordinal)]),
     );
     assert.ok(!JSON.stringify(batch.details).includes("answer"));
-    assert.equal(parseWakeDetails({ version: 2, blocks: batch.details.blocks }), undefined);
-    assert.equal(parseWakeDetails({ version: 1, blocks: [{ ...batch.details.blocks[0], end: -1 }] }), undefined);
-    assert.equal(parseWakeDetails({ version: 1, blocks: [{ ...batch.details.blocks[0], start: 99, end: 1 }] }), undefined);
+    assert.equal(parseWakeDetails({ version: 3, blocks: batch.details.blocks }), undefined);
+    assert.equal(parseWakeDetails({ version: 2, blocks: [{ ...batch.details.blocks[0], end: -1 }] }), undefined);
+    assert.equal(parseWakeDetails({ version: 2, blocks: [{ ...batch.details.blocks[0], start: 99, end: 1 }] }), undefined);
+    assert.equal(parseWakeDetails({ version: 2, blocks: [{ ...batch.details.blocks[0], status: "bogus" }] }), undefined);
+    assert.equal(parseWakeDetails({ version: 2, blocks: [{ ...batch.details.blocks[0], label: undefined }] }), undefined);
+    // Legacy v1 details still parse for compatibility.
+    const legacy = batch.details.blocks.map(({ id, ended_at, start, end }) => ({ id, ended_at, start, end }));
+    assert.deepEqual(parseWakeDetails({ version: 1, blocks: legacy }), { version: 1, blocks: legacy });
   } finally {
     cleanup(root);
   }
@@ -677,7 +763,7 @@ test("confirmation matches only pending owned real exits on the current branch",
     const branch = [
       // Stale ended_at, invalid version, bad boundaries, another owner, running, delivered.
       persistedWake(sent[0].text, { version: 1, blocks: [{ ...block, ended_at: "2026-10-14T10:00:00Z" }] }),
-      persistedWake(sent[0].text, { version: 2, blocks: [block] }),
+      persistedWake(sent[0].text, { version: 3, blocks: [block] }),
       persistedWake("short", { version: 1, blocks: [{ ...block, end: 999 }] }),
       persistedWake(sent[0].text, { version: 1, blocks: [{ ...block, id: foreign.id }] }),
       persistedWake(sent[0].text, { version: 1, blocks: [{ ...block, id: running.id }] }),
@@ -723,6 +809,18 @@ test("DeliveryTracker release after a cleared queue allows a later sweep to reco
   } finally {
     cleanup(root);
   }
+});
+
+test("subagent result details reject malformed/redacted authority and running terminal flags", () => {
+  const good = { version: 1, id: "job1", terminal: true, status: "done", ended_at: "2026-10-14T10:04:12Z", complete: true, acknowledged: false };
+  assert.deepEqual(parseSubagentResultDetails(good), good);
+  assert.deepEqual(parseSubagentResultDetails({ version: 1, id: "job1", terminal: false, status: "running", complete: false, acknowledged: false }),
+    { version: 1, id: "job1", terminal: false, status: "running", complete: false, acknowledged: false });
+  assert.equal(parseSubagentResultDetails({ version: 2, blocks: [{ id: "job1", ended_at: "2026-10-14T10:04:12Z", redacted: true, start: 0, end: 4 }] }), undefined);
+  assert.equal(parseSubagentResultDetails({ ...good, status: "running" }), undefined);
+  assert.equal(parseSubagentResultDetails({ ...good, ended_at: "nope" }), undefined);
+  assert.equal(parseSubagentResultDetails({ ...good, terminal: false, complete: true }), undefined);
+  assert.equal(parseSubagentResultDetails({ ...good, id: "../bad" }), undefined);
 });
 
 test("stop refuses a pid that is not our agent", async () => {

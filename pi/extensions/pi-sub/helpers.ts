@@ -22,7 +22,7 @@ export type SubagentParams = {
 };
 
 export type IdParams = { id: string };
-export type ResultParams = { id: string; lines?: number };
+export type ResultParams = { id: string; lines?: number; full?: boolean; acknowledge?: boolean };
 export type AdoptParams = { id?: string; from?: string };
 
 /**
@@ -34,6 +34,7 @@ export type AdoptParams = { id?: string; from?: string };
  */
 export const str = (description: string) => ({ type: "string", description });
 export const num = (description: string) => ({ type: "number", description });
+export const bool = (description: string) => ({ type: "boolean", description });
 export const strArr = (description: string) => ({ type: "array", items: { type: "string" }, description });
 export const obj = (properties: Record<string, unknown>, required: string[]): TSchema =>
   ({ type: "object", properties, required }) as TSchema;

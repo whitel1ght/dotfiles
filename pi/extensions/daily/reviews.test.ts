@@ -159,8 +159,11 @@ test("named review lifecycle: saturated work, parallel panel, result, reload, st
     "unread review reservations do not occupy the work slot after reload");
   a.result("work-after-reload", "", true);
   mkdirSync(join(root, "review0"), { recursive: true });
-  writeFileSync(join(root, "review0", "exit.json"), JSON.stringify({ code: 0, signal: null, how: "done", ended_at: new Date().toISOString() }));
-  a.fire("tool_result", { toolName: "subagent_result", input: { id: "review0" }, isError: false });
+  const ended = new Date().toISOString();
+  writeFileSync(join(root, "review0", "exit.json"), JSON.stringify({ code: 0, signal: null, how: "done", ended_at: ended }));
+  writeFileSync(join(root, "review0", "result.md"), "B: one finding\n");
+  a.fire("tool_result", { toolName: "subagent_result", input: { id: "review0" }, isError: false,
+    details: { version: 1, id: "review0", terminal: true, status: "done", ended_at: ended, complete: true, acknowledged: false } });
   assert.ok(a.lookup("review0").block, "already consumed result cannot apply twice");
   assert.equal(a.call("replacement"), undefined);
   const beforeLaterGuard = outcomes.filter(k => k === "rejected").length;

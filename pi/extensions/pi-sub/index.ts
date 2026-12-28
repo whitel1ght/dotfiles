@@ -12,6 +12,7 @@ import { activity } from "./events.ts";
 import {
   agentFolder,
   byStartedAt,
+  bool,
   num,
   obj,
   ordinalOf,
@@ -38,9 +39,11 @@ import {
   deliverPending,
   flagText,
   isPidAlive,
+  RESULT_DETAILS_VERSION,
   stop,
   WAKE_CUSTOM_TYPE,
   Watcher,
+  type SubagentResultDetails,
   type WakeDetails,
 } from "./runtime.ts";
 import {
@@ -394,12 +397,15 @@ export default function piSub(pi: ExtensionAPI) {
     name: "subagent_result",
     label: "Subagent result",
     description:
-      "The tail of a subagent's result (when it has finished) or of its live activity (while it runs). " +
-      "Unnecessary while a run is healthy: you are woken with the result.",
+      "The tail of a subagent's result (when it has finished) or of its live activity (while it runs); " +
+      "full: true returns the whole terminal result, and acknowledge: true gives a lightweight explicit " +
+      "acknowledgement of an already received full result. Unnecessary while a run is healthy: you are woken with the result.",
     parameters: obj(
       {
         id: str("Agent id from the subagent launch result"),
         lines: num(`How many trailing lines to show (default ${DEFAULT_LINES})`),
+        full: bool("Return the entire result.md (when finished) or activity (while running) instead of a tail"),
+        acknowledge: bool("Lightweight explicit acknowledgement of an already received full result; no body"),
       },
       ["id"],
     ),
@@ -408,16 +414,45 @@ export default function piSub(pi: ExtensionAPI) {
       const m = requireAgent(p.id);
       const lines = Math.max(1, p.lines ?? DEFAULT_LINES);
       const x = readExit(m.id);
+      const terminal = x !== undefined;
+      const status = x?.how ?? "running";
+      const resultText = terminal ? readFileOrNull(join(agentFolder(m.id), "result.md")) : undefined;
+      const doneComplete = status === "done" && typeof resultText === "string" && resultText.trim().length > 0;
+      const acknowledge = p.acknowledge === true;
+      const full = p.full === true;
       const reason = x?.reason ? ` (${x.reason})` : "";
-      const head = `#${ordinalOf(m.owner_session, m.id)} ${m.role} (${m.model}) ${x?.how ?? "running"}${reason} · ${m.label}`;
+      const head = `#${ordinalOf(m.owner_session, m.id)} ${m.role} (${m.model}) ${status}${reason} · ${m.label}`;
       let body: string;
-      if (x !== undefined) {
-        body = tailLines(readFileOrNull(join(agentFolder(m.id), "result.md")) ?? "(no result.md)", lines);
+      let complete = false;
+      if (acknowledge) {
+        body = doneComplete ? "(acknowledged; full result already received)" : `(${status}; not acknowledged)`;
+        complete = doneComplete;
+      } else if (terminal) {
+        const raw = resultText ?? "(no result.md)";
+        if (full) {
+          body = raw;
+          complete = doneComplete;
+        } else {
+          body = tailLines(raw, lines);
+          const all = raw.split("\n");
+          if (all.length > 0 && all[all.length - 1] === "") all.pop();
+          complete = doneComplete && all.length <= lines;
+        }
       } else {
         const acts = activity(readEvents(m.id)).map((a) => a.text);
-        body = acts.length > 0 ? tailLines(acts.join("\n"), lines) : "(no activity yet)";
+        const live = acts.length > 0 ? acts.join("\n") : "(no activity yet)";
+        body = full ? live : tailLines(live, lines);
       }
-      return { content: [text(`${head}\n${body}`)], details: { id: m.id } };
+      const details: SubagentResultDetails = {
+        version: RESULT_DETAILS_VERSION,
+        id: m.id,
+        terminal,
+        status,
+        ...(x ? { ended_at: x.ended_at } : {}),
+        complete,
+        acknowledged: acknowledge,
+      };
+      return { content: [text(`${head}\n${body}`)], details };
     },
   });
 

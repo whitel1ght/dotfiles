@@ -33,9 +33,13 @@ const WAKE_TAIL_CHARS = 2500;
 const TRUNCATED = "\n… (truncated)";
 
 export const WAKE_CUSTOM_TYPE = "pi-sub";
-export const WAKE_DETAILS_VERSION = 1;
+export const WAKE_DETAILS_VERSION = 2;
+export const LEGACY_WAKE_DETAILS_VERSION = 1;
+export const RESULT_DETAILS_VERSION = 1;
 
-export type WakeBlock = {
+export type WakeStatus = "done" | "failed" | "stopped";
+
+export type WakeBlockBase = {
   id: string;
   ended_at: string;
   /** Inclusive UTF-16 offset into the message content string. */
@@ -44,7 +48,31 @@ export type WakeBlock = {
   end: number;
 };
 
-export type WakeDetails = { version: 1; blocks: WakeBlock[] };
+export type WakeBlock = WakeBlockBase & {
+  role: string;
+  status: WakeStatus;
+  model: string;
+  label: string;
+};
+
+export type RedactedWakeBlock = WakeBlockBase & { redacted: true };
+export type ParsedWakeBlock = WakeBlock | RedactedWakeBlock;
+export type WakeDetails = { version: 2; blocks: WakeBlock[] };
+export type ParsedWakeDetails =
+  | { version: 1; blocks: WakeBlockBase[] }
+  | { version: 2; blocks: ParsedWakeBlock[] };
+
+export type SubagentResultDetails = {
+  version: 1;
+  id: string;
+  terminal: boolean;
+  status: WakeStatus | "running";
+  ended_at?: string;
+  /** True only when the complete nonempty result of a successful done run was returned or proven. */
+  complete: boolean;
+  /** Explicit lightweight acknowledgement of an already received full review. */
+  acknowledged: boolean;
+};
 
 export type Send = (text: string, details?: WakeDetails) => void;
 
@@ -239,13 +267,18 @@ type Pending = { m: Meta; x: Exit; ordinal: number };
  * label, result tail, paths), so nothing is lost against separate wakes. The
  * details carry only versioned completion identity and content offsets.
  */
+function wakeBlock(pending: Pending, start: number, end: number): WakeBlock {
+  const { m, x } = pending;
+  return { id: m.id, ended_at: x.ended_at, role: m.role, status: x.how, model: m.model, label: m.label, start, end };
+}
+
 export function wakeMessage(pending: Pending[]): { text: string; details: WakeDetails } {
   if (pending.length === 1) {
-    const { m, x, ordinal } = pending[0];
-    const text = wakeText(m, x, ordinal);
+    const p = pending[0];
+    const text = wakeText(p.m, p.x, p.ordinal);
     return {
       text,
-      details: { version: WAKE_DETAILS_VERSION, blocks: [{ id: m.id, ended_at: x.ended_at, start: 0, end: text.length }] },
+      details: { version: WAKE_DETAILS_VERSION, blocks: [wakeBlock(p, 0, text.length)] },
     };
   }
   const head = `[pi-sub] ${pending.length} subagents finished:\n\n`;
@@ -254,17 +287,21 @@ export function wakeMessage(pending: Pending[]): { text: string; details: WakeDe
   let offset = head.length;
   for (let i = 0; i < parts.length; i++) {
     const end = offset + parts[i].length;
-    blocks.push({ id: pending[i].m.id, ended_at: pending[i].x.ended_at, start: offset, end });
+    blocks.push(wakeBlock(pending[i], offset, end));
     offset = end + (i < parts.length - 1 ? 2 : 0);
   }
   return { text: `${head}${parts.join("\n\n")}`, details: { version: WAKE_DETAILS_VERSION, blocks } };
 }
 
-export function parseWakeDetails(details: unknown): WakeDetails | undefined {
+const wakeStatuses = new Set<WakeStatus>(["done", "failed", "stopped"]);
+
+export function parseWakeDetails(details: unknown): ParsedWakeDetails | undefined {
   if (!details || typeof details !== "object") return undefined;
   const d = details as { version?: unknown; blocks?: unknown };
-  if (d.version !== WAKE_DETAILS_VERSION || !Array.isArray(d.blocks) || d.blocks.length === 0) return undefined;
-  const blocks: WakeBlock[] = [];
+  if ((d.version !== LEGACY_WAKE_DETAILS_VERSION && d.version !== WAKE_DETAILS_VERSION) ||
+      !Array.isArray(d.blocks) || d.blocks.length === 0) return undefined;
+  const blocks: ParsedWakeBlock[] = [];
+  let previousEnd = 0;
   for (const raw of d.blocks) {
     if (!raw || typeof raw !== "object") return undefined;
     const b = raw as Record<string, unknown>;
@@ -273,10 +310,51 @@ export function parseWakeDetails(details: unknown): WakeDetails | undefined {
     if (!Number.isInteger(b.start) || !Number.isInteger(b.end)) return undefined;
     const start = b.start as number;
     const end = b.end as number;
-    if (start < 0 || end < start) return undefined;
-    blocks.push({ id: b.id, ended_at: b.ended_at, start, end });
+    if (start < 0 || end <= start || start < previousEnd) return undefined;
+    previousEnd = end;
+    const base: WakeBlockBase = { id: b.id, ended_at: b.ended_at, start, end };
+    if (d.version === LEGACY_WAKE_DETAILS_VERSION) {
+      blocks.push(base);
+      continue;
+    }
+    if (b.redacted === true) {
+      blocks.push({ ...base, redacted: true });
+      continue;
+    }
+    if (b.redacted !== undefined && b.redacted !== false) return undefined;
+    if (typeof b.role !== "string" || b.role.length === 0 ||
+        typeof b.status !== "string" || !wakeStatuses.has(b.status as WakeStatus) ||
+        typeof b.model !== "string" || b.model.length === 0 ||
+        typeof b.label !== "string") return undefined;
+    blocks.push({ ...base, role: b.role, status: b.status as WakeStatus, model: b.model, label: b.label });
   }
-  return { version: WAKE_DETAILS_VERSION, blocks };
+  return d.version === LEGACY_WAKE_DETAILS_VERSION
+    ? { version: 1, blocks: blocks as WakeBlockBase[] }
+    : { version: 2, blocks };
+}
+
+export function parseSubagentResultDetails(details: unknown): SubagentResultDetails | undefined {
+  if (!details || typeof details !== "object") return undefined;
+  const d = details as Record<string, unknown>;
+  if (d.version !== RESULT_DETAILS_VERSION) return undefined;
+  if (typeof d.id !== "string" || !/^[\w-]+$/.test(d.id)) return undefined;
+  if (typeof d.terminal !== "boolean" || typeof d.complete !== "boolean" || typeof d.acknowledged !== "boolean") return undefined;
+  if (typeof d.status !== "string" || !(d.status === "running" || wakeStatuses.has(d.status as WakeStatus))) return undefined;
+  if (d.terminal) {
+    if (d.status === "running") return undefined;
+    if (typeof d.ended_at !== "string" || !Number.isFinite(Date.parse(d.ended_at))) return undefined;
+  } else {
+    if (d.status !== "running" || d.ended_at !== undefined || d.complete || d.acknowledged) return undefined;
+  }
+  return {
+    version: RESULT_DETAILS_VERSION,
+    id: d.id,
+    terminal: d.terminal,
+    status: d.status as SubagentResultDetails["status"],
+    ...(d.terminal ? { ended_at: d.ended_at as string } : {}),
+    complete: d.complete,
+    acknowledged: d.acknowledged,
+  };
 }
 
 /** In-flight wake suppression; keyed by session, agent id and completion time. */
@@ -576,7 +654,7 @@ export class Watcher {
     ordinal: number,
     now: number,
     exit: Exit | undefined,
-  ): { changed: boolean; exit?: Exit } {
+  ): { changed: boolean; exit?: Exit; wake?: Pending } {
     let x = exit;
     if (x === undefined && !this.stopping.has(m.id)) {
       if (this.isWrapperOurs(m, now)) {
@@ -602,10 +680,7 @@ export class Watcher {
     }
     if (x === undefined || isDelivered(m.id)) return { changed: false, exit: x };
     if (this.delivery.has(this.session, m.id, x.ended_at)) return { changed: false, exit: x };
-    const { text, details } = wakeMessage([{ m, x, ordinal }]);
-    this.send(text, details);
-    this.delivery.add(this.session, [{ id: m.id, ended_at: x.ended_at }]);
-    return { changed: true, exit: x };
+    return { changed: false, exit: x, wake: { m, x, ordinal } };
   }
 
   private async sweep(): Promise<void> {
@@ -636,6 +711,7 @@ export class Watcher {
         }
       });
       const ordinals = new Map([...mine].sort(byStartedAt).map((m, index) => [m.id, index + 1]));
+      const wakes: Pending[] = [];
       for (const m of mine) {
         // One bad agent dir (corrupt files, a throwing send) must not stop
         // the others.
@@ -643,8 +719,30 @@ export class Watcher {
           const result = this.handleAgent(m, ordinals.get(m.id)!, now, exits.get(m.id));
           exits.set(m.id, result.exit);
           if (result.changed) changed = true;
+          if (result.wake) wakes.push(result.wake);
         } catch (e) {
           this.report(e);
+        }
+      }
+      if (wakes.length > 0) {
+        const { text, details } = wakeMessage(wakes);
+        try {
+          this.send(text, details);
+          this.delivery.add(this.session, wakes.map(({ m, x }) => ({ id: m.id, ended_at: x.ended_at })));
+          changed = true;
+        } catch (e) {
+          this.report(e);
+          // Keep one bad agent from blocking the other completions in this sweep.
+          for (const pending of wakes) {
+            const one = wakeMessage([pending]);
+            try {
+              this.send(one.text, one.details);
+              this.delivery.add(this.session, [{ id: pending.m.id, ended_at: pending.x.ended_at }]);
+              changed = true;
+            } catch (err) {
+              this.report(err);
+            }
+          }
         }
       }
       const active = new Set<string>();
