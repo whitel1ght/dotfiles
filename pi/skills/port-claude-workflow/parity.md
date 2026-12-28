@@ -56,7 +56,7 @@ These come from the claude.ai account, not the dotfiles, and drive claude.ai's o
 - `skill:google-workspace` — claude.ai Google connector; pi has no such connector.
 - `skill:import-memory` — imports into Claude's account memory; pi's memory is `~/wiki`.
 - `skill:morning` — claude.ai morning-brief artifact; the pi day starts with `/start-day`.
-- `skill:built-in-browser` — claude.ai's browser; pi uses `playwright-browser` / `playwright-skill`.
+- `skill:built-in-browser` — claude.ai's browser; pi uses `playwright-browser` from `npm:pi-playwright`.
 - `skill:chrome-browser` — as built-in-browser.
 - `skill:computer-use` — claude.ai computer use; no pi equivalent wanted.
 - `skill:deep-research` — claude.ai research mode; pi has `fusion_research` and the web tools.
