@@ -475,9 +475,8 @@ personal links.
 
 `pi/` contains the [Pi](https://pi.dev) configuration, linked per item into
 `~/.pi/agent/` by `plink`. Authentication, sessions, and installed packages stay
-machine-local. The default model is `qwen-token-plan/qwen3.8-max`; delegation uses
-pinned upstream `pi-subagents` with named agents and strict session-model scope,
-not Claude Bridge.
+machine-local. See [Pi settings](pi/settings.json) for the startup model and
+[claude/CLAUDE.md](claude/CLAUDE.md) for shared agent instructions.
 
 See [pi/README.md](pi/README.md) for the configuration map, authentication,
 model-selection policy, extensions, relinking instructions, and verification.
@@ -560,9 +559,7 @@ needs filling in:
 | `~/.zshrc.local` | 600 | `zsh/.zshrc.local.example` | the VPS host, the Slack MCP client id for Pi |
 | `~/.secrets/secrets.env` | 600 | `secrets/secrets.env.example` | every secret: Jira, Slack MCP, CodeCompanion, the proxy, nightbot |
 
-Secrets are never sourced into the shell. `secrets` edits the file, scripts
-read one value with `$(secret NAME)`, and `bin/secrets-guard` (a Claude Code
-hook pi runs too) plus Claude deny rules keep agents out of `~/.secrets`.
+See [claude/CLAUDE.md: Secrets](claude/CLAUDE.md#secrets) for how to use secrets.
 
 An existing file is **never** overwritten — it holds real credentials — so the
 seeding is safe to re-run, and `./install.sh` is safe to run on a configured
