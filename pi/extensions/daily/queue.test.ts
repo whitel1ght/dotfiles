@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { mock } from "node:test";
 import daily from "./index.ts";
 import { v2Defaults } from "./models.ts";
 import { queueText, reconcileQueue, resultCurrent, type QueueInput } from "./queue.ts";
@@ -308,7 +308,7 @@ async function replayFixture(t: import("node:test").TestContext, opts: { diary?:
   const diaryPath = join(root, "wiki", "diary", `${today}.md`), statePath = join(root, `${today}.md`);
   if (opts.diary !== undefined) writeFileSync(diaryPath, opts.diary);
   if (opts.state !== undefined) writeFileSync(statePath, opts.state);
-  const entries: any[] = [], outcomes: any[] = [], notices: string[] = [];
+  const entries: any[] = [], outcomes: any[] = [], notices: string[] = [], sent: { content: string; triggerTurn?: boolean }[] = [];
   const parent = { provider: "opencode-go", id: "deepseek-v4.1-flash" };
   const worker = { provider: "opencode-go", id: "muse-ember-1.1" };
   const qwen = { provider: "qwen-token-plan-individual", id: "qwen4-max" };
@@ -326,7 +326,8 @@ async function replayFixture(t: import("node:test").TestContext, opts: { diary?:
       setModel: async (m: any) => { ctx.model = m; return true; }, setThinkingLevel() {},
       appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
       events: { emit(name: string, data: unknown) { if (name === "daily:outcome") outcomes.push(data); } },
-      sendMessage() {}, sendUserMessage() {}, getSessionName: () => undefined, setSessionName() {} } as never);
+      sendMessage(m: { content: string }, o?: { triggerTurn?: boolean }) { sent.push({ content: m.content, triggerTurn: o?.triggerTurn }); },
+      sendUserMessage() {}, getSessionName: () => undefined, setSessionName() {} } as never);
     await handlers.session_start({ reason }, ctx);
     const inst = {
       handlers, ctx,
@@ -355,7 +356,7 @@ async function replayFixture(t: import("node:test").TestContext, opts: { diary?:
     if (old.PI_SUBAGENT === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old.PI_SUBAGENT;
     rmSync(root, { recursive: true, force: true });
   });
-  return { root, diaryPath, statePath, entries, outcomes, notices, ctx, open,
+  return { root, diaryPath, statePath, entries, outcomes, notices, sent, ctx, open,
     writeDiary: (text: string) => writeFileSync(diaryPath, text), writeState: (text: string) => writeFileSync(statePath, text) };
 }
 
@@ -836,4 +837,71 @@ test("pause header tolerates case and leading whitespace; pauseAll is exposed", 
   assert.deepEqual(perKey.eligible.map(c => c.label), ["ECFX-11", "P1"]);
   assert.match(reconcileQueue({ ...fixture, state: fixture.state.replace("priority: -", "priority: -\nPause: ecfx-99") }).error, /pause/);
   assert.match(reconcileQueue({ ...fixture, state: fixture.state.replace("priority: -", "priority: -\npause: all\nPause: all") }).error, /pause/);
+});
+
+test("v2 watcher reconciliation uses the live model pool before the first prompt", async t => {
+  const diary = plan("- [ ] ECFX-80 simple fix");
+  const f = await replayFixture(t, { worker: true, diary, state: state(row("ecfx-80")) });
+  const a = await f.open();
+  await a.input("/run-day --v2");
+  await a.input("go ahead");
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    await a.watch();
+    mock.timers.tick(30_000);
+    await new Promise(resolve => setImmediate(resolve));
+    const idle = f.sent.find(m => m.content.startsWith("[daily-idle]"));
+    assert.ok(idle, "watcher nudged on the first tick");
+    assert.match(idle.content, /ecfx-80: dispatch next/);
+    assert.doesNotMatch(idle.content, /no live worker/);
+  } finally {
+    mock.timers.reset();
+    a.close();
+  }
+});
+
+test("v2 watcher reconciliation follows an empty live model pool instead of a stale pool", async t => {
+  const diary = plan("- [ ] ECFX-81 simple fix");
+  const f = await replayFixture(t, { worker: true, diary, state: state(row("ecfx-81")) });
+  const a = await f.open();
+  await a.input("/run-day --v2");
+  await a.input("go ahead");
+  const sections: any = {};
+  a.handlers.before_agent_start({ systemPromptOptions: { sections } }, f.ctx);
+  assert.match(sections.daily_queue, /ECFX-81: next/);
+  f.ctx.scopedModels = [];
+  f.ctx.model = undefined;
+  a.handlers.before_agent_start({ systemPromptOptions: { sections } }, f.ctx);
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    await a.watch();
+    mock.timers.tick(30_000);
+    await new Promise(resolve => setImmediate(resolve));
+    const idle = f.sent.find(m => m.content.startsWith("[daily-idle]"));
+    assert.ok(idle, "watcher nudged with the current empty pool");
+    assert.match(idle.content, /no live worker/);
+    assert.doesNotMatch(idle.content, /dispatch next/);
+  } finally {
+    mock.timers.reset();
+    a.close();
+  }
+});
+
+test("later-guard block releases an admitted work reservation", async t => {
+  const diary = plan("- [ ] ECFX-90 simple fix");
+  const f = await replayFixture(t, { worker: true, diary, state: state(row("ecfx-90")) });
+  const a = await f.open();
+  try {
+    await a.input("/run-day --v2");
+    await a.input("go ahead");
+    await a.watch();
+    assert.equal(a.call("ECFX-90", "worker", v2Defaults.worker, "brief", "work-call"), undefined);
+    a.handlers.tool_execution_end({ toolName: "subagent", toolCallId: "work-call", isError: true }, f.ctx);
+    assert.equal(a.call("ECFX-90", "worker", v2Defaults.worker, "brief", "work-call-2"), undefined,
+      "the blocked work call released its reservation and slot");
+    a.result("work-call-2", "job-ok");
+    assert.equal(f.outcomes.filter(o => o.kind === "dispatch").length, 1);
+  } finally {
+    a.close();
+  }
 });

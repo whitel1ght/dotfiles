@@ -231,7 +231,31 @@ assert_lacks "$ctx" "agent entry number 1 " "tight budget: no notes body"
 [ "${#ctx}" -le 6000 ] && pass "tight budget: within the cap" || fail "tight cap" "length ${#ctx}"
 rm -f "$RUN_DAY_STATE_DIR/2026-10-08.md" "$WIKI_DIR/diary/.agent/2026-10-08.md"
 
-echo "== no agent file: output is the pre-branch hook's, byte for byte =="
+echo "== session view keeps plan prose and adds Waiting =="
+printf '# run-day 2026-10-08\nmax_agents: 2\npriority: -\n- ecfx-31 | class=auto | agent=- | needs_you=no | owner=main | waiting=merge\n- ecfx-32 | class=auto | agent=- | needs_you=no | owner=main\n' > "$RUN_DAY_STATE_DIR/2026-10-08.md"
+cat > "$WIKI_DIR/diary/2026-10-08.md" <<'D'
+<!-- start-day:start -->
+#### Plan
+**Meetings:**
+- note about the sync
+**Today**
+- [ ] ecfx-31 wait on merge <!-- p1 -->
+  - [ ] child stays
+- [ ] ecfx-32 active <!-- p2 -->
+<!-- start-day:end -->
+D
+rm -f "$WIKI_DIR/diary/.agent/2026-10-08.md"
+ctx="$(bash "$HOOK" </dev/null | jq -r '.hookSpecificOutput.additionalContext')"
+assert_contains "$ctx" "#### Plan" "keeps non-item plan prose"
+assert_contains "$ctx" "**Meetings:**" "keeps non-item group prose"
+assert_contains "$ctx" "- note about the sync" "keeps plain prose lines"
+assert_contains "$ctx" "- [ ] ecfx-31 wait on merge <!-- p1 -->" "keeps the waiting line and its ID"
+assert_contains "$ctx" "  - [ ] child stays" "keeps waiting children"
+assert_contains "$ctx" "**Waiting**" "adds the Waiting subsection"
+assert_contains "$ctx" "  Waiting: merge; next: merge event" "shows waiting reason and trigger"
+[ "$(printf '%s\n' "$ctx" | grep -n 'ecfx-32 active' | cut -d: -f1)" -lt "$(printf '%s\n' "$ctx" | grep -n '\*\*Waiting\*\*' | cut -d: -f1)" ] && pass "active items come before Waiting" || fail "Waiting order" "$ctx"
+
+ echo "== no agent file: output is the pre-branch hook's, byte for byte =="
 git -C "$TEST_DIR" show 3381d15:claude/daily/hooks/session-start.sh > "$SANDBOX/old-hook.sh"
 printf '# run-day 2026-10-08\n- ecfx-1 | class=auto | needs_you=no\n' > "$RUN_DAY_STATE_DIR/2026-10-08.md"
 { echo '<!-- start-day:start -->'; for i in $(seq 1 200); do echo "- [ ] plan line $i with some padding text · and a link [↗]"; done; echo '<!-- start-day:end -->'; } > "$WIKI_DIR/diary/2026-10-08.md"

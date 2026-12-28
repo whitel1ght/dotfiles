@@ -58,6 +58,10 @@ test("review admission preserves exact roles and tools, capacity, ownership, pau
     assert.ok(!reviewCurrent(denied, r));
   }
   assert.ok(!reviewCurrent(reconcileQueue({ ...base, diary: diary.replace("fix", "changed") }), r));
+  assert.ok(reviewCurrent(reconcileQueue({ ...base, notes: "## ecfx-11\n- 10:00 done: checked" }), r), "done evidence does not block a review");
+  assert.ok(reviewCurrent(reconcileQueue({ ...base, diary: diary.replace("- [ ] ECFX-11 fix", "- [!] ECFX-11 fix") }), r), "blocked marker does not block a review");
+  assert.ok(reviewCurrent(reconcileQueue({ ...base, state: state.replace(row("ecfx-11"), row("ecfx-11") + " | waiting=merge") }), r), "waiting does not block a review");
+  assert.ok(reserveReview(reconcileQueue({ ...base, notes: "## ecfx-11\n- 10:00 done: checked" }), [], "evidence-ok", input, base.pool));
   assert.ok(!reviewCurrent(q, { ...r, consumed: true }));
   assert.ok(!validReviews([r, r]));
   assert.ok(!validReviews([r, { ...r, call: "other" }]));
@@ -161,4 +165,75 @@ test("named review lifecycle: saturated work, parallel panel, result, reload, st
   assert.equal(outcomes.filter(k => k === "rejected").length, n, "one rejection per call ID");
   writeFileSync(join(root, today + ".owner"), "other\n");
   assert.ok(a.call("lost-owner").block);
+});
+
+test("uncertain review launch reconciles by label after reload and releases finished or unlaunched", async t => {
+  const root = mkdtempSync(join(tmpdir(), "daily-review-reconcile-"));
+  const old = { ...process.env };
+  const env = { HOME: root, DOTFILES_DIR: root, WIKI_DIR: root, PATH: root, DECISIONS_DIR: root,
+    RUN_DAY_DATE: today, RUN_DAY_STATE_DIR: root, PI_SUB_STATE_DIR: root, PI_SUB_AGENTS_DIR: join(root, "roles") };
+  Object.assign(process.env, env); delete process.env.PI_SUBAGENT;
+  mkdirSync(join(root, "diary")); mkdirSync(env.PI_SUB_AGENTS_DIR);
+  writeFileSync(join(root, "diary", today + ".md"), diary); writeFileSync(join(root, today + ".md"), state);
+  for (const role of [specialist, "prod-readiness", "reviewer"])
+    writeFileSync(join(env.PI_SUB_AGENTS_DIR, role + ".md"), `---\ntools: read, grep, find, ls\n---\n${role} own instructions`);
+  const entries: any[] = [], notices: string[] = [];
+  const parent = { provider: "opencode-go", id: "deepseek-v4.1-flash" };
+  const ctx: any = { sessionManager: { getSessionId: () => "owner", getEntries: () => entries, getBranch: () => entries },
+    model: parent, scopedModels: [{ model: parent }], modelRegistry: { getAvailable: () => [parent] },
+    isIdle: () => true, hasPendingMessages: () => false, ui: { notify: (s: string) => notices.push(s) } };
+  const open = async () => {
+    const handlers = new Map<string, Function[]>(); const commands = new Map<string, any>(); let watch: any;
+    const fire = (name: string, event: any = {}) => {
+      let answer: any;
+      for (const fn of handlers.get(name) ?? []) { const r = fn(event, ctx); if (r !== undefined) answer = r; if (r?.block) break; }
+      return answer;
+    };
+    daily({ on(name: string, fn: Function) { handlers.set(name, [...(handlers.get(name) ?? []), fn]); },
+      registerTool(def: any) { watch = def; }, registerCommand(name: string, def: any) { commands.set(name, def); },
+      registerEntryRenderer() {}, setModel: () => true, setThinkingLevel() {},
+      appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
+      events: { emit() {} } } as never);
+    await fire("session_start", { reason: "startup" });
+    return { fire, commands, input: (text: string) => fire("input", { text, source: "interactive" }),
+      watch: () => watch.execute("w", { action: "start" }),
+      call: (call: string, data: any) => fire("tool_call", { toolName: "subagent", toolCallId: call, input: data }) };
+  };
+  const latestReviews = () => entries.findLast(e => e.customType === "daily-queue").data.reviews as any[];
+  const exit = (id: string) => {
+    mkdirSync(join(root, id), { recursive: true });
+    writeFileSync(join(root, id, "exit.json"), JSON.stringify({ code: 0, signal: null, how: "done", ended_at: new Date().toISOString() }));
+  };
+  let a = await open();
+  t.after(() => { a.fire("session_shutdown"); for (const key of [...Object.keys(env), "PI_SUBAGENT"]) {
+    if (old[key] === undefined) delete process.env[key]; else process.env[key] = old[key];
+  } rmSync(root, { recursive: true, force: true }); });
+  await a.input("/run-day --v2");
+  await a.input("go ahead");
+  await a.watch();
+  const launch = (call: string, role: string, label: string) =>
+    a.call(call, { ...input, role, label, task: "Review only." });
+  assert.equal(launch("uncertain", specialist, "review:ecfx-11:security"), undefined);
+  writeMeta({ id: "revrun", role: specialist, model: input.model, label: "review:ecfx-11:security", owner_session: "owner" } as never);
+  a.fire("session_shutdown"); a = await open();
+  await a.commands.get("daily-review").handler("release uncertain", ctx);
+  assert.match(notices.at(-1)!, /exists or is uncertain/);
+  assert.equal(latestReviews()[0].id, "revrun", "reload reconciles the uncertain label to the pi-sub agent id");
+  exit("revrun");
+  await a.commands.get("daily-review").handler("release revrun", ctx);
+  assert.match(notices.at(-1)!, /released/);
+  assert.equal(latestReviews()[0].consumed, true, "release by agent-id finds the label-bound review");
+
+  assert.equal(launch("uncertain2", "prod-readiness", "review:ecfx-11:prod"), undefined);
+  writeMeta({ id: "revdone", role: "prod-readiness", model: input.model, label: "review:ecfx-11:prod", owner_session: "owner" } as never);
+  exit("revdone");
+  a.fire("session_shutdown"); a = await open();
+  await a.commands.get("daily-review").handler("release uncertain2", ctx);
+  assert.match(notices.at(-1)!, /released/);
+  assert.equal(latestReviews().find(r => r.call === "uncertain2").consumed, true, "finished existing-label job releases by call after reload");
+
+  assert.equal(launch("unlaunched", "reviewer", "review:ecfx-11:reviewer"), undefined);
+  await a.commands.get("daily-review").handler("release unlaunched", ctx);
+  assert.match(notices.at(-1)!, /released/);
+  assert.equal(latestReviews().find(r => r.call === "unlaunched").consumed, true, "verified unlaunched call releases");
 });

@@ -163,6 +163,7 @@ test("injects the run state on every request, and stays silent with no run", () 
   assert.match(section, /A \/run-day session is active for 2026-01-01/);
   assert.match(section, /~\/\.pi\/agent\/prompts\/run-day\.md/);
   assert.match(section, /## Diary plan block/);
+  assert.match(section, /#### Plan/);
   assert.match(section, /ecfx-1002 address review/);
   assert.match(section, /## Run state/);
   assert.match(section, /export order settled/);

@@ -845,14 +845,46 @@ export default function daily(pi: ExtensionAPI) {
     if (!active) return;
     pi.appendEntry("daily-queue", { date: active.date, session, segment: active.segment, approved, reservations, reviews });
   };
-  let lastPool: string[] = [];
-  const queue = (pool: string[] = lastPool, checkPlan = false) => {
-    if (pool.length) lastPool = pool;
+  let latestCtx: ExtensionContext | undefined;
+  const livePool = (): string[] => {
+    const ctx = latestCtx;
+    if (!ctx?.modelRegistry) return [];
+    return liveModels({ model: ctx.model, scopedModels: ctx.scopedModels ?? [], modelRegistry: ctx.modelRegistry });
+  };
+  const reconcileReviews = () => {
+    if (!reviews.some(r => !r.id && !r.consumed)) return;
+    const agents = listAgents().filter(a => a.owner_session === session);
+    if (!agents.length) return;
+    const bound = new Set([...reviews.flatMap(r => r.id ? [r.id] : []), ...reservations.flatMap(h => h.id ? [h.id] : [])]);
+    let changed = false;
+    reviews = reviews.map(r => {
+      if (r.id || r.consumed) return r;
+      const match = agents.filter(a => (a.label ?? "").toLowerCase() === r.label && !bound.has(a.id)).at(-1);
+      if (!match) return r;
+      bound.add(match.id);
+      changed = true;
+      return { ...r, id: match.id };
+    });
+    if (changed) saveQueue();
+  };
+  const queue = (pool: string[] = livePool(), checkPlan = false) => {
+    reconcileReviews();
     const q = readQueue(paths(), session, pool, reservations, active?.mode === "v1" || approved, [...gates], config,
       active?.mode, checkPlan ? observedPlan : undefined, reviews);
     if (JSON.stringify(q.reservations) !== JSON.stringify(reservations)) {
       reservations = q.reservations;
       saveQueue();
+    }
+    const stuck = active?.mode === "v2" && !q.error ? reviews.filter(r => !r.consumed && (!r.id || readExit(r.id))) : [];
+    if (stuck.length) {
+      const pendingActions = [...q.pendingActions, ...stuck.map(r => ({
+        key: r.targets[0].key,
+        kind: "reconcile" as const,
+        reason: r.id ? `review ${r.label} ${r.id} finished; read subagent_result to release` : `review ${r.label} launch uncertain; reconcile or release`,
+      }))];
+      q.pendingActions = pendingActions;
+      q.revision = `${q.revision}:${JSON.stringify(stuck.map(r => [r.label, r.id ?? "", r.consumed ?? false]))}`;
+      q.idle = false;
     }
     return q;
   };
@@ -941,6 +973,7 @@ export default function daily(pi: ExtensionAPI) {
     ctx.ui?.notify?.(message, "error");
   };
   pi.on("input", async (event, ctx) => {
+    latestCtx = ctx;
     const text = event.text.trim();
     const typed = event.source === "interactive" || event.source === "rpc";
     const p = paths();
@@ -1032,6 +1065,7 @@ export default function daily(pi: ExtensionAPI) {
   });
   pi.on("session_info_changed", (event) => nameSession((event as { name?: string }).name));
   pi.on("session_start", async (event, ctx) => {
+    latestCtx = ctx;
     ui = ctx?.ui as Ui;
     session = ctx?.sessionManager?.getSessionId?.() ?? session;
     nameSession(pi.getSessionName?.());
@@ -1065,12 +1099,14 @@ export default function daily(pi: ExtensionAPI) {
     description: "Release a finished/stale or verified unlaunched review reservation: /daily-review release <call-or-id>",
     handler: async (args, ctx) => {
       try {
+        latestCtx = ctx;
         current();
         if (!ownsDay(session) || reconcile || selecting) throw new Error("Reconcile day ownership first");
+        reconcileReviews();
         const [verb, id, extra] = args.trim().split(/\s+/);
         const r = reviews.find(r => r.call === id || r.id === id);
         if (verb !== "release" || !id || extra || !r) throw new Error("usage: /daily-review release <call-or-id>");
-        if (r.id ? !readExit(r.id) : listAgents().some(a => a.owner_session === session && a.label.toLowerCase() === r.label))
+        if (r.id && !readExit(r.id))
           throw new Error("Review job exists or is uncertain; reconcile its ID, never release a running job");
         reviews = reviews.map(h => h === r ? { ...h, consumed: true } : h);
         saveQueue();
@@ -1273,6 +1309,7 @@ export default function daily(pi: ExtensionAPI) {
   // before_agent_start runs once per prompt, not once per tool loop. Only project the
   // snapshot onto the request copy, after all tool results, never onto the session branch.
   if (stablePrompt) pi.on("context", (event, ctx) => {
+    latestCtx = ctx;
     const messages = event.messages.filter(m => m.role !== "custom" || m.customType !== DAILY_CONTEXT);
     try {
       if (ownsDay(session)) {
@@ -1290,6 +1327,7 @@ export default function daily(pi: ExtensionAPI) {
 
   // Mutate Pi's structured sections so the provider sees the policy, not a forced prompt.
   pi.on("before_agent_start", (event, ctx) => {
+    latestCtx = ctx;
     let section: string | null = null;
     try {
       if (ownsDay(session)) {
@@ -1330,8 +1368,10 @@ export default function daily(pi: ExtensionAPI) {
     if (fitted.systemMap) sections.system_map = fitted.systemMap;
   });
 
-  pi.on("tool_result", (event) => {
+  pi.on("tool_result", (event, ctx) => {
+    latestCtx = ctx;
     if (!active) { pendingVerified.clear(); return; }
+    if (event.toolName !== "subagent") reconcileReviews();
     const resultPath = String((event.input as { path?: unknown })?.path ?? "");
     const resolvedResultPath = resultPath.startsWith("~/") ? join(process.env.HOME ?? "", resultPath.slice(2)) : resultPath;
     if (!event.isError && event.toolName === "read" && isTodaysDiary(resolvedResultPath, active.date)) {
@@ -1501,6 +1541,7 @@ export default function daily(pi: ExtensionAPI) {
 
   const rejectedCalls = new Set<string>();
   pi.on("tool_call", (event, ctx) => {
+    latestCtx = ctx;
     const verdict = (() => {
     const rawPath = String((event.input as { path?: unknown })?.path ?? "");
     const targetPath = rawPath.startsWith("~/") ? join(process.env.HOME ?? "", rawPath.slice(2)) : rawPath;
@@ -1707,6 +1748,15 @@ export default function daily(pi: ExtensionAPI) {
     outcome("rejected");
     const before = reviews.length;
     reviews = reviews.filter(r => r.call !== event.toolCallId || !!r.id);
-    if (before !== reviews.length) saveQueue();
+    const hold = reservations.find(h => h.call === event.toolCallId && !h.id);
+    if (hold) {
+      reservations = reservations.filter(h => h !== hold);
+      if (hold.route === "review") {
+        const gate = pendingReviewGates.get(event.toolCallId);
+        if (gate) gates.add(gate);
+      }
+      pendingReviewGates.delete(event.toolCallId);
+    }
+    if (before !== reviews.length || hold) saveQueue();
   });
 }

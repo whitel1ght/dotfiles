@@ -94,9 +94,15 @@ $pending pending inbox message(s) in $STATE_DIR/inbox: process them first (run-d
 fi
 
 # Buffered: an unterminated start marker yields no block rather than the rest of the diary.
+HOOK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 block=""
 if [ -f "$DIARY" ]; then
-  block="$(awk '/^<!-- start-day:start -->/{f=1;buf="";next} /^<!-- start-day:end -->/{if(f){printf "%s", buf; f=0};next} f{buf=buf $0 "\n"}' "$DIARY")"
+  if command -v node >/dev/null 2>&1; then
+    block="$(node "$HOOK_DIR/plan-view.mjs" "$DIARY" "$STATE" 2>/dev/null || true)"
+  fi
+  if [ -z "$block" ]; then
+    block="$(awk '/^<!-- start-day:start -->/{f=1;buf="";next} /^<!-- start-day:end -->/{if(f){printf "%s", buf; f=0};next} f{buf=buf $0 "\n"}' "$DIARY")"
+  fi
 fi
 
 head_text="A /run-day session is active for $TODAY. Playbook: ${CLAUDE_PLUGIN_ROOT:-the daily plugin}/commands/run-day.md (re-read it before acting on events).

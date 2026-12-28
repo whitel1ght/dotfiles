@@ -133,4 +133,10 @@ test("Waiting projection preserves verbatim parents, IDs, children and relative 
   // Identical parent lines keep their own children and order.
   const duplicate = plan("- [ ] same", "  - [ ] one", "- [ ] same", "  - [ ] two");
   assert.deepEqual(planView(duplicate, []).map(v => v.children), [["  - [ ] one"], ["  - [ ] two"]]);
+  // Non-item plan prose survives both plain and Waiting projections.
+  const prose = plan("#### Plan", "**Meetings:**", "- sync notes stay", "**Today**", "- [ ] ECFX-11 wait", "- [ ] ECFX-12 act");
+  const waitingRun = parseRunState(state(row() + " | waiting=merge"));
+  const viewText = planViewText(prose, waitingRun);
+  assert.match(viewText, /#### Plan\n\*\*Meetings:\*\*\n- sync notes stay/);
+  assert.match(viewText, /- \[ \] ECFX-12 act\n\n\*\*Waiting\*\*\n- \[ \] ECFX-11 wait/);
 });

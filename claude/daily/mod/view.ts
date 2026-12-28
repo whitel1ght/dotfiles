@@ -54,15 +54,30 @@ export function planView(md: string, runs: RunItem[]) {
 }
 
 export function planViewText(md: string, runs: RunItem[]): string {
-  const rows = planView(md, runs)
-  const out: string[] = []
-  let group: string | undefined
-  for (const r of [...rows.filter(r => !r.reason), ...rows.filter(r => r.reason)]) {
-    if (r.group !== group) { group = r.group; out.push(`\n**${group || 'Plan'}**`) }
-    out.push(r.line, ...r.children)
-    if (r.reason) out.push(`  Waiting: ${r.reason}; next: ${r.trigger}`)
+  const block = extractBlock(md)
+  if (block === null) return ''
+  const lines = block.replace(/^\r?\n/, '').split('\n')
+  const spans = new Map<number, ReturnType<typeof planView>[number]>()
+  let cursor = 0
+  for (const r of planView(md, runs)) {
+    const start = lines.indexOf(r.line, cursor)
+    if (start < 0) continue
+    cursor = start + 1
+    spans.set(start, r)
   }
-  return out.join('\n')
+  const active: string[] = []
+  const waiting: string[] = []
+  for (let i = 0; i < lines.length;) {
+    const r = spans.get(i)
+    if (!r) { active.push(lines[i]); i++; continue }
+    const body = [r.line, ...r.children]
+    if (r.reason) waiting.push(...body, `  Waiting: ${r.reason}; next: ${r.trigger}`)
+    else active.push(...body)
+    i += 1 + r.children.length
+  }
+  if (!waiting.length) return active.join('\n')
+  const head = active.join('\n').replace(/\n+$/, '')
+  return `${head}${head.trim() ? '\n\n' : ''}**Waiting**\n${waiting.join('\n')}`
 }
 
 export function joinRows(items: Item[], runs: RunItem[], agents: AgentLite[]): Row[] {

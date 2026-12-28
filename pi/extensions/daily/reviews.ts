@@ -31,10 +31,12 @@ export function validReviews(value: unknown): value is Review[] {
   }) && value.filter(r => !r.consumed).length <= REVIEW_CAP;
 }
 
+const reviewNonBlocking = new Set(["", "blocked", "reconcile diary evidence", "waiting"]);
+
 export function reviewCurrent(q: Queue, r: Review): boolean {
   return !q.error && !q.pauseAll && !r.consumed && r.targets.every(t => {
     const c = q.candidates.find(c => c.key === t.key);
-    return c && !c.actionBlock && c.run?.owner === "main" && !c.run.needsYou && c.revision === t.revision;
+    return c && !c.reason && reviewNonBlocking.has(c.actionBlock) && c.run?.owner === "main" && !c.run.needsYou && c.revision === t.revision;
   });
 }
 
@@ -60,6 +62,6 @@ export function reserveReview(q: Queue, reviews: Review[], call: string, input: 
   });
   if (new Set(targets.map(t => t.key)).size !== targets.length) throw new Error("Duplicate review target");
   const r = { call, label: match[0], role: input.role, targets };
-  if (!reviewCurrent(q, r)) throw new Error("Review target blocked: reconcile ownership, pause, priority, waiting and plan evidence");
+  if (!reviewCurrent(q, r)) throw new Error("Review target blocked: reconcile ownership, pause, priority, plan revision and planner gates");
   return r;
 }
