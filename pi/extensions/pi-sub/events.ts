@@ -74,26 +74,64 @@ export function activity(events: object[]): ActivityLine[] {
   return lines;
 }
 
-/** Only the terminal turn can supply a report, never a pre-tool progress note. */
-export function finalReport(events: object[]): { text: string; reason?: "empty" | "error" | "interrupted" } {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i] as { type?: string; aborted?: boolean; message?: Record<string, unknown> };
+export type Report = { text: string; reason?: "empty" | "error" | "interrupted" };
+
+type StreamMessage = {
+  role?: unknown;
+  stopReason?: unknown;
+  content?: unknown;
+  errorMessage?: unknown;
+};
+
+function hasToolCall(content: unknown): boolean {
+  return Array.isArray(content) && content.some((p) => {
+    if (!p || typeof p !== "object") return false;
+    return (p as { type?: unknown }).type === "toolCall";
+  });
+}
+
+/**
+ * Incremental form of finalReport: only the latest decisive terminal event is
+ * kept, so streaming a long log never stores the whole event history.
+ */
+export class TerminalReport {
+  private state: Report = { text: "", reason: "empty" };
+
+  push(event: unknown): void {
+    const e = event as { type?: string; aborted?: boolean; message?: StreamMessage } | null;
     if (e?.type === "turn_start" || (e?.type === "agent_settled" && e.aborted)) {
-      return { text: "", reason: "interrupted" };
+      this.state = { text: "", reason: "interrupted" };
+      return;
     }
     const m = e?.message;
-    if (m?.role !== "assistant") continue;
-    if (e.type === "message_start") return { text: "", reason: "interrupted" };
-    if (e.type !== "message_end") continue;
-    if (m.stopReason === "error") return { text: "", reason: "error" };
-    if (m.stopReason !== "stop" || (Array.isArray(m.content) && m.content.some((p) => p?.type === "toolCall"))) {
-      return { text: "", reason: "interrupted" };
+    if (!e || m?.role !== "assistant") return;
+    if (e.type === "message_start") {
+      this.state = { text: "", reason: "interrupted" };
+      return;
+    }
+    if (e.type !== "message_end") return;
+    if (m.stopReason === "error") {
+      this.state = { text: "", reason: "error" };
+      return;
+    }
+    if (m.stopReason !== "stop" || hasToolCall(m.content)) {
+      this.state = { text: "", reason: "interrupted" };
+      return;
     }
     const text = textParts(m).trim();
-    if (text) return { text };
-    break;
+    this.state = text ? { text } : { text: "", reason: "empty" };
   }
-  return { text: "", reason: "empty" };
+
+  result(): Report {
+    return { ...this.state };
+  }
+}
+
+/** Only the terminal turn can supply a report, never a pre-tool progress note. */
+export function finalReport(events: object[]): Report {
+  const report = new TerminalReport();
+  for (const event of events) report.push(event);
+  return report.result();
 }
 
 /** Run totals: tool executions and input tokens over assistant responses. */
@@ -101,7 +139,7 @@ export function stats(events: object[]): { toolCalls: number; tokensIn: number }
   let toolCalls = 0;
   let tokensIn = 0;
   for (const ev of events) {
-    const e = ev as Record<string, any>;
+    const e = ev as { type?: unknown; message?: { role?: unknown; usage?: Record<string, unknown> } };
     if (e?.type === "tool_execution_start") toolCalls++;
     else if (e?.type === "message_end" && e.message?.role === "assistant") {
       const usage = e.message?.usage ?? {};
@@ -114,10 +152,14 @@ export function stats(events: object[]): { toolCalls: number; tokensIn: number }
   return { toolCalls, tokensIn };
 }
 
-function textParts(message: Record<string, any>): string {
+function textParts(message: { content?: unknown }): string {
   return (Array.isArray(message.content) ? message.content : [])
-    .filter((p: any) => p?.type === "text" && typeof p.text === "string")
-    .map((p: any) => p.text)
+    .filter((p): p is { text: string } => {
+      if (!p || typeof p !== "object") return false;
+      const part = p as { type?: unknown; text?: unknown };
+      return part.type === "text" && typeof part.text === "string";
+    })
+    .map((p) => p.text)
     .join("");
 }
 

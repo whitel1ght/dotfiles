@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -25,6 +25,7 @@ import {
   formatDur,
   idleText,
   ownsPid,
+  recordWrapperVanished,
   stop,
   wakeText,
   Watcher,
@@ -796,6 +797,92 @@ test("Watcher treats a vanished wrapper as ended and delivers the failure", asyn
     } finally {
       watcher.stop();
     }
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("Watcher re-reads a real exit that lands during a failed PID check", async () => {
+  const root = sandbox();
+  try {
+    const m = meta({ pid: 4194304, pgid: 4194304 });
+    writeMeta(m);
+    const real: Exit = { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" };
+    const sent: string[] = [];
+    const watcher = new Watcher("sess-a", () => {}, (t) => sent.push(t), {
+      ps: () => {
+        writeExit(m.id, real);
+        return "";
+      },
+      now: () => Date.parse("2026-10-14T10:05:00Z"),
+    });
+    await (watcher as any).sweep();
+    assert.deepEqual(readExit(m.id), real);
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /done in 4m12s/);
+    assert.ok(isDelivered(m.id));
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("recordWrapperVanished keeps an existing valid exit", () => {
+  const root = sandbox();
+  try {
+    const m = meta();
+    writeMeta(m);
+    const real: Exit = { code: 7, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "failed", reason: "error" };
+    writeExit(m.id, real);
+    assert.deepEqual(recordWrapperVanished(m.id, new Date("2026-10-14T10:05:00Z")), real);
+    assert.deepEqual(readExit(m.id), real);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("recordWrapperVanished never replaces a valid exit published during publication", () => {
+  const root = sandbox();
+  try {
+    const m = meta();
+    writeMeta(m);
+    const valid: Exit = { code: 42, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "failed", reason: "error" };
+    const original = fs.linkSync;
+    let injected = false;
+    (fs as any).linkSync = (...args: any[]) => {
+      if (!injected) {
+        injected = true;
+        writeExit(m.id, valid);
+      }
+      return (original as any)(...args);
+    };
+    syncBuiltinESMExports();
+    try {
+      const got = recordWrapperVanished(m.id, new Date("2026-10-14T10:05:00Z"));
+      assert.equal(injected, true);
+      assert.deepEqual(got, valid);
+      assert.deepEqual(readExit(m.id), valid);
+    } finally {
+      (fs as any).linkSync = original;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("recordWrapperVanished safely replaces a malformed exit", () => {
+  const root = sandbox();
+  try {
+    const m = meta();
+    writeMeta(m);
+    writeFileSync(join(stateDir(), m.id, "exit.json"), `{"how":"done","cod`);
+    const got = recordWrapperVanished(m.id, new Date("2026-10-14T10:05:00Z"));
+    assert.equal(got.how, "failed");
+    assert.equal(got.reason, "interrupted");
+    assert.equal(got.error, "wrapper vanished");
+    assert.deepEqual(readExit(m.id), got);
+    const leftovers = readdirSync(join(stateDir(), m.id)).filter((f) => /\.(tmp|bad)$/.test(f));
+    assert.deepEqual(leftovers, []);
   } finally {
     cleanup(root);
   }

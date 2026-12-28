@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -115,6 +116,26 @@ export function atomicWrite(path: string, data: string): void {
   }
 }
 
+/**
+ * Publish a complete file only when the path does not exist yet, via a hard
+ * link from a unique temp file. Returns false when another writer won.
+ */
+export function atomicWriteNoReplace(path: string, data: string): boolean {
+  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(tmp, data);
+    try {
+      linkSync(tmp, path);
+      return true;
+    } catch (err: any) {
+      if (err?.code === "EEXIST") return false;
+      throw err;
+    }
+  } finally {
+    rmSync(tmp, { force: true });
+  }
+}
+
 export function writeMeta(m: Meta): void {
   mkdirSync(agentDir(m.id), { recursive: true });
   atomicWrite(join(agentDir(m.id), "meta.json"), `${JSON.stringify(m, null, 2)}\n`);
@@ -123,6 +144,25 @@ export function writeMeta(m: Meta): void {
 
 export function readMeta(id: string): Meta {
   return JSON.parse(readFileSync(join(agentDir(id), "meta.json"), "utf8")) as Meta;
+}
+
+/** Parse and validate an exit record; undefined for malformed content. */
+export function parseExit(raw: string): Exit | undefined {
+  try {
+    const exit = JSON.parse(raw) as Exit;
+    if (!exit || !["done", "failed", "stopped"].includes(exit.how) ||
+        typeof exit.ended_at !== "string" || !Number.isFinite(Date.parse(exit.ended_at)) ||
+        (exit.code !== null && !Number.isInteger(exit.code)) ||
+        (exit.signal !== null && typeof exit.signal !== "string") ||
+        (exit.how === "done" && (exit.code !== 0 || exit.signal !== null)) ||
+        (exit.reason !== undefined && (exit.how !== "failed" || !["empty", "error", "interrupted"].includes(exit.reason))) ||
+        (exit.owner_session !== undefined && !validOwnerSession(exit.owner_session))) {
+      return undefined;
+    }
+    return exit;
+  } catch {
+    return undefined;
+  }
 }
 
 export function readExit(id: string): Exit | undefined {
@@ -139,20 +179,15 @@ export function readExit(id: string): Exit | undefined {
   const hit = exitCache.get(id);
   if (hit !== undefined && hit.sig === sig) return hit.exit;
   try {
-    const exit = JSON.parse(readFileSync(path, "utf8")) as Exit;
-    if (!exit || !["done", "failed", "stopped"].includes(exit.how) ||
-        typeof exit.ended_at !== "string" || !Number.isFinite(Date.parse(exit.ended_at)) ||
-        (exit.code !== null && !Number.isInteger(exit.code)) ||
-        (exit.signal !== null && typeof exit.signal !== "string") ||
-        (exit.how === "done" && (exit.code !== 0 || exit.signal !== null)) ||
-        (exit.reason !== undefined && (exit.how !== "failed" || !["empty", "error", "interrupted"].includes(exit.reason))) ||
-        (exit.owner_session !== undefined && !validOwnerSession(exit.owner_session))) {
+    // A half-written exit.json is not an exit: the agent is still running.
+    const exit = parseExit(readFileSync(path, "utf8"));
+    if (exit === undefined) {
+      exitCache.delete(id);
       return undefined;
     }
     exitCache.set(id, { sig, exit });
     return exit;
   } catch {
-    // A half-written exit.json is not an exit: the agent is still running.
     exitCache.delete(id);
     return undefined;
   }

@@ -8,15 +8,16 @@
 const sleep = Number(process.env.FAKE_SLEEP ?? 0);
 if (sleep > 0) await new Promise((resolve) => setTimeout(resolve, sleep));
 
-if (process.env.FAKE_HEADER_ONLY === "1") {
-  console.log(JSON.stringify({ type: "session", version: 3, id: "test", timestamp: new Date().toISOString(), cwd: process.cwd() }));
-  process.exit(0);
-}
-
 const argv = process.argv.slice(2);
 const echoed = JSON.stringify({ argv, env: { PI_SUBAGENT: process.env.PI_SUBAGENT, PI_SUB_ID: process.env.PI_SUB_ID } });
 const modelAt = argv.indexOf("--model");
-const quota = Boolean(process.env.FAKE_QUOTA_MODEL && modelAt >= 0 && argv[modelAt + 1] === process.env.FAKE_QUOTA_MODEL);
+const model = modelAt >= 0 ? argv[modelAt + 1] : undefined;
+const fallbackEmpty = process.env.FAKE_FALLBACK_HEADER_ONLY === "1" && model === "deepseek-v4.1-flash";
+if (process.env.FAKE_HEADER_ONLY === "1" || fallbackEmpty) {
+  console.log(JSON.stringify({ type: "session", version: 3, id: "test", timestamp: new Date().toISOString(), cwd: process.cwd() }));
+  process.exit(0);
+}
+const quota = Boolean(process.env.FAKE_QUOTA_MODEL && model === process.env.FAKE_QUOTA_MODEL);
 // FAKE_DELTAS: a stream of message_update deltas before the final message, so
 // tests can check that pure streaming never bloats events.jsonl.
 for (let i = 0; !quota && i < Number(process.env.FAKE_DELTAS ?? 0); i++) {
@@ -36,6 +37,7 @@ if (quota) {
       ];
 }
 for (const ev of events) console.log(JSON.stringify(ev));
+if (process.env.FAKE_RAW) process.stdout.write(process.env.FAKE_RAW);
 process.stderr.write(`fake-pi argv: ${argv.join(" ")}\n`);
 // Let stdout drain even when the delta stream fills the pipe.
 process.exitCode = Number(process.env.FAKE_EXIT ?? 0);

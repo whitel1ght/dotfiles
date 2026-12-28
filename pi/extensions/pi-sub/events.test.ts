@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 
-import { LineBuffer, activity, finalReport, stats, toActivity } from "./events.ts";
+import { LineBuffer, TerminalReport, activity, finalReport, stats, toActivity } from "./events.ts";
 
 // Fixture captured from a real pi 1.2.0 child run (2026-10-14):
 //   cd /tmp && PI_SUBAGENT=1 pi --mode json --no-session --no-extensions \
@@ -111,6 +111,25 @@ test("finalReport uses the terminal assistant message", () => {
   const events = new LineBuffer().push(FIXTURE).map((l) => JSON.parse(l));
   assert.ok(events.length > 0);
   assert.deepEqual(finalReport(events), { text: "DONE" });
+});
+
+test("TerminalReport streams the same result as finalReport", () => {
+  const events = new LineBuffer().push(FIXTURE).map((l) => JSON.parse(l));
+  for (const tail of [
+    [],
+    [{ type: "turn_start" }],
+    [{ type: "agent_settled", aborted: true }],
+    [{ type: "message_start", message: { role: "assistant" } }],
+    [{ type: "message_end", message: { role: "assistant", stopReason: "error", content: [] } }],
+    [{ type: "message_end", message: { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall" }] } }],
+    [{ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "  " }] } }],
+    [{ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "later" }] } }],
+  ]) {
+    const all = [...events, ...tail];
+    const tracker = new TerminalReport();
+    for (const event of all) tracker.push(event);
+    assert.deepEqual(tracker.result(), finalReport(all));
+  }
 });
 
 test("stats counts tool calls and input tokens", () => {

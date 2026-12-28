@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { fallbackArgv, isQuotaFailure } from "./fallback.ts";
+import { QuotaFailureTracker, fallbackArgv, isQuotaFailure } from "./fallback.ts";
 
 const error = (errorMessage: string) => ({
   type: "message_end",
@@ -22,6 +22,19 @@ test("isQuotaFailure recognizes quota and rate-limit terminal errors", () => {
     ]),
     false,
   );
+});
+
+test("QuotaFailureTracker mirrors isQuotaFailure while streaming", () => {
+  const events = [
+    error("429 Too Many Requests"),
+    { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "late" }] } },
+  ];
+  const tracker = new QuotaFailureTracker();
+  assert.equal(tracker.failure, false);
+  tracker.push(events[0]);
+  assert.equal(tracker.failure, true);
+  tracker.push(events[1]);
+  assert.equal(tracker.failure, isQuotaFailure(events));
 });
 
 test("fallbackArgv swaps provider/model and inserts missing flags", () => {

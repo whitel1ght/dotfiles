@@ -35,6 +35,8 @@ function cleanup(root: string) {
   delete process.env.FAKE_EVENTS;
   delete process.env.FAKE_DELTAS;
   delete process.env.FAKE_QUOTA_MODEL;
+  delete process.env.FAKE_FALLBACK_HEADER_ONLY;
+  delete process.env.FAKE_RAW;
 }
 
 async function waitFor(what: string, ok: () => boolean, ms = 10000): Promise<void> {
@@ -250,6 +252,22 @@ test("wrapper writes exit.json and result.md", async () => {
   }
 });
 
+test("malformed stream lines stay in events.jsonl without losing the terminal report", async () => {
+  const root = sandbox();
+  process.env.FAKE_RAW = '{"broken":\nnot json\n';
+  try {
+    const { dir, exit, result } = await runChild();
+    assert.equal(exit.how, "done");
+    assert.equal(exit.code, 0);
+    assert.equal(JSON.parse(result!).env.PI_SUBAGENT, "1");
+    const log = readFileSync(join(dir, "events.jsonl"), "utf8");
+    assert.ok(log.includes('{"broken":\n'));
+    assert.ok(log.includes("not json\n"));
+  } finally {
+    cleanup(root);
+  }
+});
+
 test("streaming deltas never reach events.jsonl; result.md is unchanged", async () => {
   const root = sandbox();
   process.env.FAKE_DELTAS = "20000";
@@ -304,6 +322,25 @@ test("quota failure retries once on the fallback model", async () => {
     assert.equal(argv[argv.indexOf("--model") + 1], "deepseek-v4.1-flash");
   } finally {
     if (old === undefined) delete process.env.RUN_DAY_STATE_DIR; else process.env.RUN_DAY_STATE_DIR = old;
+    cleanup(root);
+  }
+});
+
+test("second empty fallback attempt does not inherit the first attempt's error", async () => {
+  const root = sandbox();
+  process.env.FAKE_QUOTA_MODEL = "model";
+  process.env.FAKE_FALLBACK_HEADER_ONLY = "1";
+  try {
+    const { meta, dir, exit, result } = await runChild();
+    assert.equal(exit.how, "failed");
+    assert.equal(exit.code, 0);
+    assert.equal(exit.reason, "empty");
+    assert.equal(result, "");
+    assert.equal(readMeta(meta.id).fallback_from, "prov/model");
+    const log = readFileSync(join(dir, "events.jsonl"), "utf8");
+    assert.match(log, /usage limit/);
+    assert.match(log, /"type":"session"/);
+  } finally {
     cleanup(root);
   }
 });

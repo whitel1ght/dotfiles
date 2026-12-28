@@ -5,15 +5,31 @@ export const FALLBACK_MODEL = "opencode-go/deepseek-v4.1-flash";
 
 const QUOTA_ERROR = /usage limit|rate.?limit|quota|too many requests|\b429\b/i;
 
+/** Tracks the latest terminal assistant message across a streamed run. */
+export class QuotaFailureTracker {
+  private latest = false;
+
+  push(event: unknown): void {
+    const e = event as {
+      type?: unknown;
+      message?: { role?: unknown; stopReason?: unknown; errorMessage?: unknown };
+    } | null;
+    if (!e || e.type !== "message_end") return;
+    const m = e.message;
+    if (!m || m.role !== "assistant") return;
+    this.latest = m.stopReason === "error" && QUOTA_ERROR.test(String(m.errorMessage ?? ""));
+  }
+
+  get failure(): boolean {
+    return this.latest;
+  }
+}
+
 /** True when the terminal assistant message failed on provider quota/rate limit. */
 export function isQuotaFailure(events: object[]): boolean {
-  for (let i = events.length - 1; i >= 0; i--) {
-    const e = events[i] as { type?: string; message?: Record<string, unknown> };
-    if (e?.type !== "message_end" || e.message?.role !== "assistant") continue;
-    if (e.message.stopReason !== "error") return false;
-    return QUOTA_ERROR.test(String(e.message.errorMessage ?? ""));
-  }
-  return false;
+  const tracker = new QuotaFailureTracker();
+  for (const event of events) tracker.push(event);
+  return tracker.failure;
 }
 
 /** Rewrite `--provider`/`--model` in a child argv to FALLBACK_MODEL. */

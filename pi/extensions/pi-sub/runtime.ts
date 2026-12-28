@@ -3,17 +3,20 @@
 // process group. Pure logic plus process signalling — `send` and the clocks
 // are parameters, so Task 6 can wire this to the pi extension API.
 
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, readFileSync, statSync, watch } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, rmSync, statSync, watch } from "node:fs";
 import { join } from "node:path";
 
 import { byStartedAt, tailLines } from "./helpers.ts";
 import {
   atomicWrite,
+  atomicWriteNoReplace,
   isDelivered,
   listAgents,
   markDelivered,
   owned,
+  parseExit,
   readExit,
   readMeta,
   stateDir,
@@ -255,6 +258,8 @@ export function deliverPending(session: string, send: Send): string[] {
  * normally.
  */
 export function recordWrapperVanished(id: string, now: Date = new Date()): Exit {
+  const existing = readExit(id);
+  if (existing !== undefined) return existing;
   let ownerSession: string | undefined;
   try {
     const m = readMeta(id);
@@ -271,8 +276,39 @@ export function recordWrapperVanished(id: string, now: Date = new Date()): Exit 
     error: "wrapper vanished",
     ...(ownerSession !== undefined ? { owner_session: ownerSession } : {}),
   };
-  atomicWrite(join(agentDir(id), "exit.json"), `${JSON.stringify(exit, null, 2)}\n`);
-  return exit;
+  const path = join(agentDir(id), "exit.json");
+  const data = `${JSON.stringify(exit, null, 2)}\n`;
+  if (atomicWriteNoReplace(path, data)) return exit;
+  // Another writer published a record first; a valid exit always wins.
+  const raced = readExit(id);
+  if (raced !== undefined) return raced;
+  return replaceMalformedExit(id, path, data, exit);
+}
+
+/** Move a malformed exit aside, restore a valid raced write, else publish ours. */
+function replaceMalformedExit(id: string, path: string, data: string, exit: Exit): Exit {
+  const aside = `${path}.${process.pid}.${randomUUID()}.bad`;
+  try {
+    renameSync(path, aside);
+  } catch (err: any) {
+    if (err?.code === "ENOENT") return atomicWriteNoReplace(path, data) ? exit : (readExit(id) ?? exit);
+    throw err;
+  }
+  try {
+    let movedRaw: string | undefined;
+    try {
+      movedRaw = readFileSync(aside, "utf8");
+    } catch {
+      // Unreadable malformed file: safe to publish over it.
+    }
+    const moved = movedRaw === undefined ? undefined : parseExit(movedRaw);
+    if (moved !== undefined) {
+      return movedRaw !== undefined && atomicWriteNoReplace(path, movedRaw) ? moved : (readExit(id) ?? moved);
+    }
+    return atomicWriteNoReplace(path, data) ? exit : (readExit(id) ?? exit);
+  } finally {
+    rmSync(aside, { force: true });
+  }
 }
 
 /** mtime of events.jsonl, or the agent's start when no event ever arrived. */
@@ -413,7 +449,10 @@ export class Watcher {
         }
         return { changed: false };
       }
-      x = recordWrapperVanished(m.id, new Date(now));
+      // A real exit can land after this sweep's snapshot or while the failed
+      // pid check runs; re-read before writing a synthetic vanished record.
+      const raced = readExit(m.id);
+      x = raced ?? recordWrapperVanished(m.id, new Date(now));
     }
     if (x === undefined || isDelivered(m.id)) return { changed: false, exit: x };
     this.send(wakeText(m, x, ordinal));

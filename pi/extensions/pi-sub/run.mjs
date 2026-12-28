@@ -10,8 +10,8 @@ import { existsSync, openSync, readFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
 import { childLedger } from "./ledger.ts";
-import { finalReport, LineBuffer } from "./events.ts";
-import { fallbackArgv, FALLBACK_MODEL, isQuotaFailure } from "./fallback.ts";
+import { LineBuffer, TerminalReport } from "./events.ts";
+import { fallbackArgv, FALLBACK_MODEL, QuotaFailureTracker } from "./fallback.ts";
 import { atomicWrite, validOwnerSession } from "./state.ts";
 
 const dir = process.argv[2];
@@ -48,14 +48,17 @@ const stopPath = join(dir, "stop-request.json");
 // message_update carries every text/thinking chunk (45 MB for one agent),
 // while message_end already has the assembled text, which is all result.md
 // and the live activity need. Everything else is teed verbatim, line by line.
-const lines = new LineBuffer();
 const usage = process.argv[4] && childLedger({ date: process.argv[3], segment: process.argv[4] }, meta.id, meta.role);
 
-function writeEvent(line) {
+function writeEvent(line, terminal, quota) {
   try {
     const event = JSON.parse(line);
-    if (event.type === "message_update") return;
-    usage?.event(event);
+    if (event && typeof event === "object") {
+      if (event.type === "message_update") return;
+      terminal.push(event);
+      quota.push(event);
+      usage?.event(event);
+    }
   } catch {
     // Not parseable, so not known to be a delta: keep it exactly as it came.
   }
@@ -73,6 +76,9 @@ let ended = false;
 function startChild() {
   usage?.start();
   let childEnded = false;
+  const terminal = new TerminalReport();
+  const quota = new QuotaFailureTracker();
+  const lines = new LineBuffer();
   const child = spawn(piBin, meta.argv.slice(1), {
     cwd: meta.cwd,
     stdio: ["ignore", "pipe", err],
@@ -86,7 +92,7 @@ function startChild() {
   // 'error'/'close' handlers below still write result.md and exit.json.
   child.stdout.on("error", () => {});
   child.stdout.on("data", (chunk) => {
-    for (const line of lines.push(chunk)) writeEvent(line);
+    for (const line of lines.push(chunk)) writeEvent(line, terminal, quota);
   });
 
   child.on("error", (err) => {
@@ -107,9 +113,8 @@ function startChild() {
     if (ended || childEnded) return;
     childEnded = true;
     // A last record without its LF still belongs to the run.
-    for (const line of lines.flush()) writeEvent(line);
-    const events = readEvents(join(dir, "events.jsonl"));
-    const report = finalReport(events);
+    for (const line of lines.flush()) writeEvent(line, terminal, quota);
+    const report = terminal.result();
     let current = meta;
     try {
       current = JSON.parse(readFileSync(join(dir, "meta.json"), "utf8")) ?? meta;
@@ -124,7 +129,7 @@ function startChild() {
       !signal &&
       report.reason === "error" &&
       baseModel !== FALLBACK_MODEL &&
-      isQuotaFailure(events)
+      quota.failure
     ) {
       meta = {
         ...current,
@@ -173,16 +178,5 @@ function readStopBy(path) {
     return JSON.parse(readFileSync(path, "utf8")).by;
   } catch {
     return undefined;
-  }
-}
-
-function readEvents(path) {
-  try {
-    return readFileSync(path, "utf8")
-      .split("\n")
-      .filter((line) => line.trim().length > 0)
-      .map((line) => JSON.parse(line));
-  } catch {
-    return [];
   }
 }
