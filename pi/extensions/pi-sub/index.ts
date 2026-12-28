@@ -139,14 +139,21 @@ export default function piSub(pi: ExtensionAPI) {
   });
   let stopWatching: (() => void) | undefined;
   let session = "";
+  let currentCtx: any;
   let refreshFooter: (agents?: Meta[]) => void = () => {};
   const delivery = new DeliveryTracker();
+  let startGeneration = 0;
+  let idleStartFailures = 0;
+  let idleGuardSeq = 0;
+  const idleGuards = new Map<number, ReturnType<typeof setTimeout>>();
+  const IDLE_START_RETRY_BASE_MS = 1_000;
+  const IDLE_START_RETRY_MAX_MS = 30_000;
+  const IDLE_START_MAX_RETRIES = 5;
 
-  const send = (text: string, details?: WakeDetails) => {
-    pi.sendMessage(
-      { customType: WAKE_TYPE, content: text, display: true, ...(details ? { details } : {}) },
-      { triggerTurn: true, deliverAs: "followUp" },
-    );
+  const resetIdleRecovery = () => {
+    for (const timer of idleGuards.values()) clearTimeout(timer);
+    idleGuards.clear();
+    idleStartFailures = 0;
   };
 
   const branchOf = (ctx: any): readonly unknown[] => {
@@ -157,21 +164,74 @@ export default function piSub(pi: ExtensionAPI) {
     }
   };
 
-  const reconcile = (ctx: any): void => {
-    if (!delivery.hasSession(session)) return;
-    confirmPersistedWakes(session, branchOf(ctx), delivery);
+  const armIdleStartGuard = (
+    sentSession: string,
+    generation: number,
+    items: { id: string; ended_at: string }[],
+  ): void => {
+    if (idleStartFailures > IDLE_START_MAX_RETRIES) return;
+    const id = ++idleGuardSeq;
+    const delay = Math.min(IDLE_START_RETRY_MAX_MS, IDLE_START_RETRY_BASE_MS * 2 ** Math.min(idleStartFailures, 16));
+    const timer = setTimeout(() => {
+      idleGuards.delete(id);
+      if (session !== sentSession || generation !== startGeneration) return;
+      const ctx = currentCtx;
+      if (!ctx || ctx.sessionManager?.getSessionId?.() !== sentSession) return;
+      if (ctx.isIdle?.() !== true) {
+        armIdleStartGuard(sentSession, generation, items);
+        return;
+      }
+      try {
+        confirmPersistedWakes(sentSession, branchOf(ctx), delivery);
+        const remaining = items.filter((item) => delivery.has(sentSession, item.id, item.ended_at));
+        if (remaining.length === 0) {
+          idleStartFailures = 0;
+          return;
+        }
+        idleStartFailures++;
+        if (idleStartFailures > IDLE_START_MAX_RETRIES) return;
+        for (const item of remaining) delivery.forget(sentSession, item.id, item.ended_at);
+        deliverPending(sentSession, send, { delivery, getBranch: () => branchOf(ctx) });
+      } catch {
+        // The watcher's next sweep retries anything left unconfirmed.
+      }
+    }, delay);
+    idleGuards.set(id, timer);
+    timer.unref?.();
   };
 
-  pi.on("turn_end", (_event, ctx) => reconcile(ctx));
-  pi.on("agent_settled", (_event, ctx) => {
+  const send = (text: string, details?: WakeDetails) => {
+    const ctx = currentCtx;
+    const wasIdle = ctx?.isIdle?.() === true;
+    const sentSession = session;
+    const generation = startGeneration;
+    pi.sendMessage(
+      { customType: WAKE_TYPE, content: text, display: true, ...(details ? { details } : {}) },
+      { triggerTurn: true, deliverAs: "followUp" },
+    );
+    if (wasIdle && details?.blocks?.length) {
+      armIdleStartGuard(sentSession, generation, details.blocks.map((b) => ({ id: b.id, ended_at: b.ended_at })));
+    }
+  };
+
+  pi.on("agent_start", () => {
+    startGeneration++;
+    resetIdleRecovery();
+  });
+  pi.on("agent_settled", (event, ctx) => {
+    resetIdleRecovery();
     if (!delivery.hasSession(session)) return;
     confirmPersistedWakes(session, branchOf(ctx), delivery);
+    if (event?.aborted === true) return;
     if (ctx?.hasPendingMessages?.() === true) return;
     delivery.release(session);
   });
 
   pi.on("session_start", (_event, ctx) => {
     session = ctx.sessionManager.getSessionId();
+    currentCtx = ctx;
+    startGeneration++;
+    resetIdleRecovery();
     delivery.keepOnly(session);
     refreshFooter = (agents) => {
       if (!ctx.hasUI) return;
@@ -229,6 +289,8 @@ export default function piSub(pi: ExtensionAPI) {
     unsubscribe?.();
     stopWatching?.();
     stopWatching = undefined;
+    resetIdleRecovery();
+    currentCtx = undefined;
     delivery.clear();
     refreshFooter = () => {};
   });

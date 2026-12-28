@@ -962,6 +962,19 @@ test("DeliveryTracker release after a cleared queue allows a later sweep to reco
   }
 });
 
+test("DeliveryTracker forget can target one completion time without clearing others", () => {
+  const delivery = new DeliveryTracker();
+  delivery.add("sess-a", [
+    { id: "one", ended_at: "2026-10-14T10:00:00Z" },
+    { id: "one", ended_at: "2026-10-14T10:01:00Z" },
+    { id: "two", ended_at: "2026-10-14T10:00:00Z" },
+  ]);
+  delivery.forget("sess-a", "one", "2026-10-14T10:00:00Z");
+  assert.equal(delivery.has("sess-a", "one", "2026-10-14T10:00:00Z"), false);
+  assert.equal(delivery.has("sess-a", "one", "2026-10-14T10:01:00Z"), true);
+  assert.equal(delivery.has("sess-a", "two", "2026-10-14T10:00:00Z"), true);
+});
+
 test("subagent result details reject malformed/redacted authority and running terminal flags", () => {
   const good = { version: 1, id: "job1", terminal: true, status: "done", ended_at: "2026-10-14T10:04:12Z", complete: true, acknowledged: false };
   assert.deepEqual(parseSubagentResultDetails(good), good);

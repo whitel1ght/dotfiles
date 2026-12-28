@@ -436,9 +436,11 @@ export class DeliveryTracker {
     }
   }
 
-  forget(session: string, id: string): void {
+  forget(session: string, id: string, ended_at?: string): void {
     for (const [key, entry] of this.inflight) {
-      if (entry.session === session && entry.id === id) this.inflight.delete(key);
+      if (entry.session === session && entry.id === id && (ended_at === undefined || entry.ended_at === ended_at)) {
+        this.inflight.delete(key);
+      }
     }
   }
 

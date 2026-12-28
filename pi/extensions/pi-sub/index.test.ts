@@ -704,10 +704,11 @@ function sessionCtx(root: string, session: string, branch: unknown[], extra: Rec
   });
 }
 
-test("wake is confirmed only by the authoritative branch after turn_end, not enqueue", (t) => {
+test("wake is confirmed only by the authoritative branch at settlement, not enqueue or abort", (t) => {
   const root = sandbox(t);
   const { pi, handlers, sent } = stubPi();
   piSub(pi);
+  assert.equal(handlers.turn_end, undefined, "no per-turn boundary handler");
   const pending = meta({ id: "20261014-100000-21w", started_at: "2026-10-14T10:00:00Z" });
   writeMeta(pending);
   mark(pending.id, { exit: exit("done") });
@@ -717,12 +718,12 @@ test("wake is confirmed only by the authoritative branch after turn_end, not enq
     handlers.session_start({}, ctx);
     assert.equal(sent.length, 1);
     assert.ok(!isDelivered(pending.id));
-    // A turn ending without the persisted custom_message does not ack.
-    handlers.turn_end({}, ctx);
+    // Settlement without the persisted custom_message does not ack.
+    handlers.agent_settled({ aborted: true }, ctx);
     assert.ok(!isDelivered(pending.id));
-    // Persistence on the current branch followed by turn_end does.
+    // Reconciliation runs before abort handling, so persistence on the current branch acks.
     branch.push(persistedMessage(sent[0]));
-    handlers.turn_end({}, ctx);
+    handlers.agent_settled({ aborted: true }, ctx);
     assert.ok(isDelivered(pending.id));
   } finally {
     handlers.session_shutdown({});
@@ -753,13 +754,13 @@ test("startup reconciliation acks an unmarked persisted wake once without resend
   }
 });
 
-test("queued but not persisted wakes do not resend on sweeps and recover on restart or after cleared queues", async (t) => {
+test("queued but not persisted wakes survive abort until normal settlement or restart", async (t) => {
   const root = sandbox(t);
   const pending = meta({ id: "20261014-100000-23q", started_at: "2026-10-14T10:00:00Z" });
   writeMeta(pending);
   mark(pending.id, { exit: exit("done") });
   const branch: unknown[] = [];
-  const ctx = sessionCtx(root, "sess-main", branch);
+  const ctx = sessionCtx(root, "sess-main", branch, { hasPendingMessages: () => false });
 
   const first = stubPi();
   piSub(first.pi);
@@ -778,20 +779,23 @@ test("queued but not persisted wakes do not resend on sweeps and recover on rest
   // Restart: fresh extension state resends the still-unpersisted wake.
   const second = stubPi();
   piSub(second.pi);
+  const wakes = () => second.sent.filter((s) => /done in/.test(s.message.content)).length;
   try {
     second.handlers.session_start({}, ctx);
-    const wakes = second.sent.filter((s) => /done in/.test(s.message.content));
-    assert.equal(wakes.length, 1);
-    // Clearing the queue settles without persistence: release in-flight so the
-    // next watcher sweep recovers, not every tick while it is queued.
+    assert.equal(wakes(), 1);
+    // An abort can leave the custom follow-up queued even though
+    // hasPendingMessages() is false; retain it instead of resending a duplicate.
     second.handlers.agent_settled({ aborted: true }, ctx);
-    await waitFor("watch sweep resends after cleared queue", () =>
-      second.sent.filter((s) => /done in/.test(s.message.content)).length === 2);
+    await new Promise((r) => setTimeout(r, 1100));
+    assert.equal(wakes(), 1);
+    // The next normal settlement with no pending messages releases it for recovery.
+    second.handlers.agent_settled({ aborted: false }, ctx);
+    await waitFor("watch sweep resends after normal settlement", () => wakes() === 2);
     await new Promise((r) => setTimeout(r, 100));
-    assert.equal(second.sent.filter((s) => /done in/.test(s.message.content)).length, 2);
-    // Persist the latest wake and confirm.
+    assert.equal(wakes(), 2);
+    // Persist the latest wake and reconcile first even on an abort settlement.
     branch.push(persistedMessage(second.sent[second.sent.length - 1]));
-    second.handlers.turn_end({}, ctx);
+    second.handlers.agent_settled({ aborted: true }, ctx);
     assert.ok(isDelivered(pending.id));
   } finally {
     second.handlers.session_shutdown({});
@@ -827,7 +831,7 @@ test("stale-owner and session-switch wake entries do not ack or suppress the new
     assert.equal(sent.filter((s) => /done in/.test(s.message.content)).length, 1);
     assert.ok(!isDelivered(pending.id));
     newBranch.push(persistedMessage(sent[sent.length - 1]));
-    handlers.turn_end({}, ctx);
+    handlers.agent_settled({ aborted: true }, ctx);
     assert.ok(isDelivered(pending.id));
   } finally {
     handlers.session_shutdown({});
@@ -850,7 +854,6 @@ test("getBranch is only read when there is a pending wake", (t) => {
   });
   try {
     handlers.session_start({}, ctx);
-    handlers.turn_end({}, ctx);
     handlers.agent_settled({}, ctx);
     assert.equal(sent.length, 0);
     assert.equal(branches, 0);
@@ -860,6 +863,101 @@ test("getBranch is only read when there is a pending wake", (t) => {
     handlers.session_start({}, ctx);
     assert.equal(sent.length, 1);
     assert.equal(branches, 1);
+  } finally {
+    handlers.session_shutdown({});
+  }
+});
+
+test("failed idle-start wake retries with bounded exponential backoff", (t) => {
+  const root = sandbox(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = meta({ id: "20261014-100000-26i", started_at: "2026-10-14T10:00:00Z" });
+  writeMeta(pending);
+  mark(pending.id, { exit: exit("done") });
+  const ctx = sessionCtx(root, "sess-main", [], { isIdle: () => true, hasPendingMessages: () => false });
+  const { pi, handlers, sent } = stubPi();
+  piSub(pi);
+  const wakes = () => sent.filter((s) => /done in/.test(s.message.content)).length;
+  try {
+    handlers.session_start({}, ctx);
+    assert.equal(wakes(), 1);
+    let expected = 1;
+    for (const delay of [1000, 2000, 4000, 8000, 16000]) {
+      t.mock.timers.tick(delay - 1);
+      assert.equal(wakes(), expected, `waiting ${delay}ms`);
+      t.mock.timers.tick(1);
+      expected++;
+      assert.equal(wakes(), expected, `retry after ${delay}ms`);
+    }
+    assert.equal(wakes(), 6);
+    t.mock.timers.tick(29999);
+    assert.equal(wakes(), 6);
+    t.mock.timers.tick(1);
+    assert.equal(wakes(), 6, "retry budget is bounded");
+    t.mock.timers.tick(1_000_000);
+    assert.equal(wakes(), 6, "no replay storm after the bound");
+    assert.ok(!isDelivered(pending.id));
+  } finally {
+    handlers.session_shutdown({});
+  }
+});
+
+test("failed idle-start recovery guards active sends, agent starts, and session switches", (t) => {
+  const root = sandbox(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = meta({ id: "20261014-100000-27a", started_at: "2026-10-14T10:00:00Z" });
+  writeMeta(pending);
+  mark(pending.id, { exit: exit("done") });
+  let idle = true;
+  const ctx = sessionCtx(root, "sess-main", [], { isIdle: () => idle, hasPendingMessages: () => false });
+  const { pi, handlers, sent } = stubPi();
+  piSub(pi);
+  const wakes = () => sent.filter((s) => /done in/.test(s.message.content)).length;
+  try {
+    handlers.session_start({}, ctx);
+    assert.equal(wakes(), 1);
+    idle = false;
+    t.mock.timers.tick(1000);
+    assert.equal(wakes(), 1, "active or starting run is never timed out");
+    idle = true;
+    t.mock.timers.tick(999);
+    assert.equal(wakes(), 1);
+    t.mock.timers.tick(1);
+    assert.equal(wakes(), 2, "idle failure is released after the backoff");
+    handlers.agent_start({}, ctx);
+    t.mock.timers.tick(1_000_000);
+    assert.equal(wakes(), 2, "agent_start guards the send and clears recovery");
+
+    handlers.agent_settled({ aborted: false }, ctx);
+    const third = meta({ id: "20261014-100000-28b", started_at: "2026-10-14T10:01:00Z" });
+    writeMeta(third);
+    mark(third.id, { exit: exit("done") });
+    handlers.session_start({ reason: "new" }, sessionCtx(root, "sess-other", []));
+    assert.equal(wakes(), 2, "switching sessions does not send this session's wake");
+    t.mock.timers.tick(1_000_000);
+    assert.equal(wakes(), 2);
+  } finally {
+    handlers.session_shutdown({});
+  }
+});
+
+test("idle-start recovery reconciles a persisted wake before retrying", (t) => {
+  const root = sandbox(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = meta({ id: "20261014-100000-29p", started_at: "2026-10-14T10:00:00Z" });
+  writeMeta(pending);
+  mark(pending.id, { exit: exit("done") });
+  const branch: unknown[] = [];
+  const ctx = sessionCtx(root, "sess-main", branch, { isIdle: () => true, hasPendingMessages: () => false });
+  const { pi, handlers, sent } = stubPi();
+  piSub(pi);
+  try {
+    handlers.session_start({}, ctx);
+    assert.equal(sent.length, 1);
+    branch.push(persistedMessage(sent[0]));
+    t.mock.timers.tick(1000);
+    assert.equal(sent.length, 1, "persisted wake is acknowledged, not replayed");
+    assert.ok(isDelivered(pending.id));
   } finally {
     handlers.session_shutdown({});
   }
