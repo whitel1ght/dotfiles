@@ -447,7 +447,7 @@ components share one directory:
 ~/.claude/skills/           <- claude-components (whole directory)
 ├── commit-msg/             (work)
 ├── mr-review/              (work)
-└── ecfx-daily-commits/  -> ~/projects/dotfiles/claude/skills/ecfx-daily-commits
+└── vendor-skill/  -> ~/projects/dotfiles/claude/skills/vendor-skill
 ```
 
 ### Adding a personal skill
