@@ -6,8 +6,9 @@
 
 // Paths relative to the dotfiles checkout.
 const BRIEFS = ['claude/daily/templates/ticket-brief.md', 'claude/daily/templates/approach-brief.md', 'claude/daily/templates/review-round-brief.md', 'claude/daily/templates/review-brief.md']
-export const CLAUDE_PLAYBOOK = ['claude/daily/commands/run-day.md', ...BRIEFS]
-export const PI_PLAYBOOK = ['pi/prompts/run-day.md', ...BRIEFS]
+const RUN_DAY_BODY = 'claude/daily/templates/playbooks/run-day.md'
+export const CLAUDE_PLAYBOOK = ['claude/daily/commands/run-day.md', RUN_DAY_BODY, ...BRIEFS]
+export const PI_PLAYBOOK = ['pi/prompts/run-day.md', RUN_DAY_BODY, ...BRIEFS]
 
 // `/daily:run-day resume updated` (pi: `/run-day resume updated`): the playbook's resume path,
 // told that the plugin started it because the playbook changed.

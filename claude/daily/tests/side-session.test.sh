@@ -118,9 +118,10 @@ has "$F" "The kind is always passed explicitly" "day-note always gets --kind"
 
 echo "== contract with /run-day =="
 R="$C/run-day.md"
-has "$R" "owner=external:<KEY>" "run-day reads the owner /handoff writes"
-has "$R" "handoff/<KEY>.md" "run-day knows the hand-off note path"
-has "$R" "kind: done | progress | handback | offplan" "run-day reads the kinds /report-back writes"
+RB="$TEST_DIR/../templates/playbooks/run-day.md"
+has "$RB" "owner=external:<KEY>" "run-day reads the owner /handoff writes"
+has "$RB" "handoff/<KEY>.md" "run-day knows the hand-off note path"
+has "$RB" "kind: done | progress | handback | offplan" "run-day reads the kinds /report-back writes"
 
 echo "== fix wave: project inference, allowed-tools =="
 has "$F" "--project" "report-back passes --project"
@@ -167,10 +168,8 @@ has "$P/pickup.md" 'Never hand them to the main/day/owner session' "pi pickup: s
 has "$R" "daily:handoff" "run-day tells the day session to run the handoff itself"
 
 echo "== pre-run handoff promotion in both harnesses =="
-for f in "$R" "$P/run-day.md"; do
-  has "$f" '.pre-run.md' "promotes provisional state: $f"
-  has "$f" 'external rows unchanged' "preserves external rows through triage: $f"
-  has "$f" 'remove `triage=needed`' "clears pending triage: $f"
-done
+has "$RB" '.pre-run.md' "promotes provisional state: $RB"
+has "$RB" 'external rows unchanged' "preserves external rows through triage: $RB"
+has "$RB" 'remove `triage=needed`' "clears pending triage: $RB"
 
 finish

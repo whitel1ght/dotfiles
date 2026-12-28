@@ -442,7 +442,7 @@ assert_not_contains "$(errs)" "No such file" "and prints no cat error"
 
 prefix=$(sed -n 's/.*"\(\[approved by you[^"]*\)".*/\1/p' "$SCRIPT" | head -1)
 assert_eq "[approved by you — reply only, never review] " "$prefix" "the script's reply-only prefix (found in its source)"
-for pb in claude/daily/commands/run-day.md pi/prompts/run-day.md; do
+for pb in claude/daily/templates/playbooks/run-day.md; do
   assert_contains "$(cat "$TEST_DIR/../$pb")" "\`${prefix% }\`" "$pb quotes the same prefix the playbook rule keys on"
 done
 

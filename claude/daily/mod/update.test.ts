@@ -36,6 +36,8 @@ test('nothing changed, nothing recorded, another session, or the day over: no re
 test('each harness fingerprints its own playbook and the shared briefs', async () => {
   expect(CLAUDE_PLAYBOOK).toContain('claude/daily/commands/run-day.md')
   expect(PI_PLAYBOOK).toContain('pi/prompts/run-day.md')
+  expect(CLAUDE_PLAYBOOK).toContain('claude/daily/templates/playbooks/run-day.md')
+  expect(PI_PLAYBOOK).toContain('claude/daily/templates/playbooks/run-day.md')
   for (const t of ['ticket-brief.md', 'approach-brief.md', 'review-round-brief.md', 'review-brief.md']) {
     expect(CLAUDE_PLAYBOOK).toContain(`claude/daily/templates/${t}`)
     expect(PI_PLAYBOOK).toContain(`claude/daily/templates/${t}`)

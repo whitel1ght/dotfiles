@@ -1,46 +1,73 @@
 #!/usr/bin/env bash
-# Structure checks for commands/run-day.md: the rules the spec fixes, and the contracts with the mod.
+# Structure checks for the shared run-day playbook and its harness adapters:
+# the rules the spec fixes, and the contracts with the mod.
 set -uo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$TEST_DIR/lib.sh"
-F="$TEST_DIR/../commands/run-day.md"
-
-echo "== frontmatter =="
-frontmatter_has "$F" description
-frontmatter_has "$F" argument-hint
-
-echo "== before-yield marker checkpoint (both playbooks) =="
+C="$TEST_DIR/../commands/run-day.md"
 P="$TEST_DIR/../../../pi/prompts/run-day.md"
-for playbook in "$F" "$P"; do
-  has "$playbook" "Before yielding, compare visible markers" "checks marker drift"
-  has "$playbook" "never overwrite a user edit" "preserves user edits"
-  has "$playbook" "infer a cancellation" "does not infer cancellation"
-  has "$playbook" "recheck eligibility and capacity" "rechecks eligibility and capacity"
-  has "$playbook" "unless the user explicitly paused it" "respects an explicit pause"
-  has "$playbook" "User edits invalidate stale pending actions and decisions" "invalidates stale actions and decisions"
-  has "$playbook" "specific idle reason" "reports why idle"
-  has "$playbook" 'templates/run-day-legacy.md' "loads legacy instructions only for old days"
-  has "$playbook" 'day-agent drift <run-state-file>' "runs day-agent drift before yielding"
-  has "$playbook" 'exit 1 means visible markers disagree with' "reconciles visible-marker drift"
+B="$TEST_DIR/../templates/playbooks/run-day.md"
+BODY_FILES=("$B")
+
+echo "== adapters load the shared playbook =="
+playbook_loads "$C" "$B" '../templates/playbooks/run-day.md' '${CLAUDE_PLUGIN_ROOT}/templates/playbooks/run-day.md'
+playbook_loads "$P" "$B" '../../claude/daily/templates/playbooks/run-day.md' '~/projects/dotfiles/claude/daily/templates/playbooks/run-day.md'
+for f in "$C" "$P"; do
+  frontmatter_has "$f" description
+  frontmatter_has "$f" argument-hint
+  has "$f" 'Arguments: $ARGUMENTS' "$f passes arguments to the body"
+done
+frontmatter_has "$C" disable-model-invocation
+has "$C" "Work today's plan with parallel ticket agents" "claude: description preserved"
+has "$P" "Drive today's plan" "pi: description preserved"
+
+echo "== harness-only material stays in its adapter =="
+has "$P" 'run_day_watch' "pi: names its watcher tool"
+has "$P" '--v2' "pi: keeps the v2 mode flag"
+has "$P" '## V2 review lane and plan reconciliation' "pi: keeps the v2 lane section"
+has "$P" 'Planner advice (v2 only)' "pi: keeps planner advice"
+has "$P" 'prod_kube_read' "pi: keeps the pi production tool rule"
+has "$C" 'PushNotification' "claude: names its notification tool"
+has "$C" 'ToolSearch' "claude: loads the Chrome tools"
+has "$C" 'Duplo Cloud or production card' "claude: Duplo and production cards use the typed-line rule"
+has "$C" '/loop 5m' "claude: no-mod fallback polls the inbox"
+for f in "$B" "$C"; do
+  lacks "$f" 'run_day_watch' "$(basename "$(dirname "$f")"): no pi watcher tool in the shared body or Claude adapter"
+  lacks "$f" 'V2 review lane' "$(basename "$(dirname "$f")"): no v2 lane in the shared body or Claude adapter"
+  lacks "$f" '`# daily-action <KEY>` on its own line' "$(basename "$(dirname "$f")"): no daily-action guard instruction"
+  lacks "$f" 'The queue guard only checks marked daily-action lines' "$(basename "$(dirname "$f")"): no nonexistent queue guard"
+done
+for f in "$B" "$P"; do
+  lacks "$f" "thinking_level" "$(basename "$(dirname "$f")"): thinking is extension-driven, not a playbook rule"
 done
 
-echo "== daily-action guard, pause header and structured markers (both playbooks) =="
-P="$TEST_DIR/../../../pi/prompts/run-day.md"
-for doc in "$F" "$P"; do
-  n=$(basename "$(dirname "$doc")")
-  has "$doc" '`# daily-action <KEY>` on its own line' "$n: marks daily-action commands with their key"
-  has "$doc" 'add ` <D-n>` when acting on a decision card' "$n: names the decision suffix"
-  has "$doc" 'For a D-n run `decide show <D-n>` alone first' "$n: verifies a decision card before acting"
-  has "$doc" 'The queue guard only checks marked daily-action lines' "$n: names what the queue guard checks"
-  has "$doc" '`decide add --key`; other bash is unguarded' "$n: leaves other bash unguarded"
-  has "$doc" '`pause: all|<keys>`' "$n: names the pause header format"
-  has "$doc" 'enforced at dispatch' "$n: pause header is enforced at dispatch"
-  has "$doc" '`pause: all` pauses every item' "$n: pause all pauses every item"
-  has "$doc" '`pause: <keys>`' "$n: pause keys pause those items"
-  has "$doc" "day-agent mark <KEY> '<marker>' '<exact existing top-level line>'" "$n: marker changes use day-agent mark"
-  has "$doc" 'exit 2 means stale, ambiguous or refused' "$n: mark exit 2 means re-read, never force"
-  has "$doc" 'exit 3 means a legacy day' "$n: mark exit 3 follows the legacy day instructions"
-done
+echo "== before-yield marker checkpoint =="
+has "$B" "Before yielding, compare visible markers" "checks marker drift"
+has "$B" "never overwrite a user edit" "preserves user edits"
+has "$B" "infer a cancellation" "does not infer cancellation"
+has "$B" "recheck eligibility and capacity" "rechecks eligibility and capacity"
+has "$B" "unless the user explicitly paused it" "respects an explicit pause"
+has "$B" "User edits invalidate stale pending actions and decisions" "invalidates stale actions and decisions"
+has "$B" "specific idle reason" "reports why idle"
+has "$B" 'templates/run-day-legacy.md' "loads legacy instructions only for old days"
+has "$B" 'day-agent drift <run-state-file>' "runs day-agent drift before yielding"
+has "$B" 'exit 1 means visible markers disagree with' "reconciles visible-marker drift"
+
+echo "== daily-action guard, pause header and structured markers =="
+has "$P" '`# daily-action <KEY>` on its own line' "pi: marks daily-action commands with their key"
+has "$P" 'add ` <D-n>` when acting on a decision card' "pi: names the decision suffix"
+has "$P" 'For a D-n run `decide show <D-n>` alone first' "pi: verifies a decision card before acting"
+has "$P" 'The queue guard only checks marked daily-action lines' "pi: names what the queue guard checks"
+has "$P" '`decide add --key`; other bash is unguarded' "pi: leaves other bash unguarded"
+lacks "$C" '`# daily-action <KEY>` on its own line' "claude: queue guard is gone"
+lacks "$B" '`# daily-action <KEY>` on its own line' "body: queue guard is gone"
+has "$B" '`pause: all|<keys>`' "names the pause header format"
+has "$B" 'enforced at dispatch' "pause header is enforced at dispatch"
+has "$B" '`pause: all` pauses every item' "pause all pauses every item"
+has "$B" '`pause: <keys>`' "pause keys pause those items"
+has "$B" "day-agent mark <KEY> '<marker>' '<exact existing top-level line>'" "marker changes use day-agent mark"
+has "$B" 'exit 2 means stale, ambiguous or refused' "mark exit 2 means re-read, never force"
+has "$B" 'exit 3 means a legacy day' "mark exit 3 follows the legacy day instructions"
 L="$TEST_DIR/../templates/run-day-legacy.md"
 has "$L" 'first ` · `' "legacy evidence uses the first suffix"
 has "$L" 'After every diary edit run `diary-links`' "legacy links are normalized"
@@ -56,156 +83,146 @@ has "$L" '· note: review round declined by user' "legacy declined rounds keep t
 has "$L" '· handed back: <summary clip>' "legacy handback keeps its suffix"
 
 echo "== rules from the spec =="
-has "$F" "Subagents never write to \`~/wiki\`" "subagents never write the vault"
-has "$F" "except \`~/wiki/work/system/\` and \`~/wiki/tools/\`" "subagents may write the system and tools pages"
-has "$F" "<!-- start-day:start -->" "reads the start-day block"
-has "$F" "max_agents: 5" "new run state defaults to 5 agents"
-has "$F" "while fewer than \`max_agents\` agents are running" "dispatch cap reads the run state"
-has "$F" "\`[ ]\` todo, \`[/]\` in progress, \`[X]\` done (an older \`[x]\` counts too), \`[!]\` blocked, \`[>]\` deferred (due again on the next working day's plan" "marker legend"
-has "$F" "\`[-]\` dismissed (the user's call only)" "[-] is the user's dismissal"
-has "$F" "git -C <worktree> diff --stat" "check-before-tick reads the diff"
-has "$F" "Duplo Cloud or production card" "claude: Duplo and production cards use the typed-line rule"
-has "$F" "PushNotification" "second failure notifies"
-has "$F" "405" "merge 405 rule"
-has "$F" "/orchestrate" "reuses orchestrate by reference"
-has "$F" "wt add <repo> <KEY>" "worktrees via wt"
-has "$F" "\${CLAUDE_PLUGIN_ROOT}/templates/ticket-brief.md" "uses the ticket brief"
-has "$F" "\${CLAUDE_PLUGIN_ROOT}/templates/review-round-brief.md" "uses the review-round brief"
-has "$F" "no draft-only mode" "records the mr-review-response limitation"
-has "$F" '-F "body=@<reply file>"' "posts the reply with glab api"
-has "$F" "file the round as a decision (section 9)" "one decision per round"
-has "$F" "option 1 is \`yes\`, option 3 is \`no\`" "maps the answer onto yes / no / edit"
-has "$F" "markdown link with the repo in the link text" "MR link rule"
-has "$F" "dry run: nothing created" "dry-run ending line"
-has "$F" "changes-since --cursor run-day >/dev/null" "seeds the watcher cursor right after creating the run state"
-has "$F" "PROJECT_PATH=" "derives the glab project path from the event url"
-has "$F" "_templates/decision.md" "decision frontmatter comes from the vault template"
+has "$B" "Subagents never write to \`~/wiki\`" "subagents never write the vault"
+has "$B" "except \`~/wiki/work/system/\` and \`~/wiki/tools/\`" "subagents may write the system and tools pages"
+has "$B" "<!-- start-day:start -->" "reads the start-day block"
+has "$B" "max_agents: 5" "new run state defaults to 5 agents"
+has "$B" "while fewer than \`max_agents\` agents are running" "dispatch cap reads the run state"
+has "$B" "\`[ ]\` todo, \`[/]\` in progress, \`[X]\` done (an older \`[x]\` counts too), \`[!]\` blocked, \`[>]\` deferred (due again on the next working day's plan" "marker legend"
+has "$B" "\`[-]\` dismissed (the user's call only)" "[-] is the user's dismissal"
+has "$B" "git -C <worktree> diff --stat" "check-before-tick reads the diff"
+has "$C" "Duplo Cloud or production card" "claude: Duplo and production cards use the typed-line rule"
+has "$C" "PushNotification" "second failure notifies"
+has "$B" "405" "merge 405 rule"
+has "$B" "/orchestrate" "reuses orchestrate by reference"
+has "$B" "wt add <repo> <KEY>" "worktrees via wt"
+has "$C" "\${CLAUDE_PLUGIN_ROOT}/templates/ticket-brief.md" "uses the ticket brief"
+has "$C" "\${CLAUDE_PLUGIN_ROOT}/templates/review-round-brief.md" "uses the review-round brief"
+has "$B" "no draft-only mode" "records the mr-review-response limitation"
+has "$B" '-F "body=@<reply file>"' "posts the reply with glab api"
+has "$B" "file the round as a decision (section 9)" "one decision per round"
+has "$B" "option 1 is \`yes\`, option 3 is \`no\`" "maps the answer onto yes / no / edit"
+has "$B" "markdown link with the repo in the link text" "MR link rule"
+has "$B" "dry run: nothing created" "dry-run ending line"
+has "$B" "changes-since --cursor run-day >/dev/null" "seeds the watcher cursor right after creating the run state"
+has "$B" "PROJECT_PATH=" "derives the glab project path from the event url"
+has "$B" "_templates/decision.md" "decision frontmatter comes from the vault template"
+has "$B" "post in #flyway goes out without asking" "a #flyway post needs no yes"
 
 echo "== contract with the mod =="
-has "$F" "[daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>" "event line format matches mod/events.ts formatPrompt"
-has "$F" "empty fields omitted; the wait suffix, when present, follows the URL" "event fields are optional and a wait suffix follows the URL"
-has "$F" "[+N chars: <filename>]" "inbox wake packet truncation marker is named"
-has "$F" "including YAML frontmatter" "inbox wake packet keeps full content including frontmatter"
-has "$F" "open the full file only for a" "full inbox file is opened only on the truncation marker"
-has "$F" "[daily-event:info]" "informational lines"
-line="$(grep -m1 '^- ecfx-18169 | class=auto' "$F")"
+has "$B" "[daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>" "event line format matches mod/events.ts formatPrompt"
+has "$B" "empty fields omitted; the wait suffix, when present, follows the URL" "event fields are optional and a wait suffix follows the URL"
+has "$B" "[+N chars: <filename>]" "inbox wake packet truncation marker is named"
+has "$B" "including YAML frontmatter" "inbox wake packet keeps full content including frontmatter"
+has "$B" "open the full file only for a" "full inbox file is opened only on the truncation marker"
+has "$B" "[daily-event:info]" "informational lines"
+line="$(grep -m1 '^- ecfx-18169 | class=auto' "$B")"
 order="$(printf '%s' "$line" | tr '|' '\n' | sed -n 's/^ *\([a-z_]*\)=.*/\1/p' | tr '\n' ' ' | sed 's/ $//')"
 [ "$order" = "class agent round worktree mr retries needs_you owner" ] && pass "run-state example has the fields mod/runstate.ts reads, in order" \
   || fail "run-state field order" "got [$order]"
-has "$F" "inbox: <N> new" "handles the mod's inbox prompt"
-has "$F" "**Unplanned**" "uses the group name mod/view.ts orders last"
-has "$F" "owner=external:<KEY>" "writes the owner the mod parser reads"
+has "$B" "inbox: <N> new" "handles the mod's inbox prompt"
+has "$B" "**Unplanned**" "uses the group name mod/view.ts orders last"
+has "$B" "owner=external:<KEY>" "writes the owner the mod parser reads"
 W="$TEST_DIR/../mod/wake.ts"
-has "$F" "[daily-wake] woke after" "handles the wake prompt of mod/wake.ts wakePrompt"
+has "$B" "[daily-wake] woke after" "handles the wake prompt of mod/wake.ts wakePrompt"
 has "$W" '${WAKE_PREFIX} woke after ' "wakePrompt still says woke after"
-has "$F" "[daily-wake] stuck: <KEY> <id>, …" "handles the stuck prompt of mod/wake.ts stuckPrompt"
+has "$B" "[daily-wake] stuck: <KEY> <id>, …" "handles the stuck prompt of mod/wake.ts stuckPrompt"
 has "$W" '${WAKE_PREFIX} stuck: ${rows.map(r => `${r.key} ${r.id}`).join('"', '"')}' "stuckPrompt still lists key and id"
 has "$W" "Run the Wake check of /daily:run-day (section 10)" "the wake prompts name section 10"
-has "$F" "## 10. Wake check" "section 10 is the Wake check"
-has "$F" "~/.local/state/run-day/\$(date +%F).agents" "reads the agents file register.tsx writes"
-has "$F" "Header \`# agents <ISO time>\`" "agents-file header as mod/wake.ts formatAgents writes it"
+has "$B" "## 10. Wake check" "section 10 is the Wake check"
+has "$C" "~/.local/state/run-day/\$(date +%F).agents" "claude: reads the agents file register.tsx writes"
+has "$C" "Header \`# agents <ISO time>\`" "agents-file header as mod/wake.ts formatAgents writes it"
 has "$W" '`# agents ${new Date(now).toISOString()}`' "formatAgents still writes the ISO header"
-has "$F" "\`<key> | ticket|round | <id> | <status> | quiet=<minutes|-> | <transcript|->\`" "agents-file row as mod/wake.ts formatAgents writes it"
+has "$C" "\`<key> | ticket|round | <id> | <status> | quiet=<minutes|-> | <transcript|->\`" "agents-file row as mod/wake.ts formatAgents writes it"
 has "$W" '`${r.key} | ${r.kind} | ${r.id} | ${r.status} | quiet=${quiet} | ${r.transcript || '"'-'"'}`' "formatAgents still writes that row"
 
 echo "== inbox (spec 4.9) =="
-has "$F" "~/.local/state/run-day/inbox/" "reads the inbox directory"
-has "$F" '`done`, `progress`, `handback`, `offplan`' "knows the four kinds"
-has "$F" "oldest first" "processes oldest first"
-has "$F" 'inbox/done/$T/' "moves processed messages to done/<date>"
-has "$F" "inbox/bad/" "moves malformed messages to bad/"
-has "$F" "a key that is not on the plan" "a done for an unplanned key becomes off-plan work"
-has "$F" "worktree is gone" "recovers a handback whose worktree was deleted"
-has "$F" "second message for the same key" "two messages for one key update one line"
-has "$F" "never downgrade" "a late progress never reopens a ticked line"
-has "$F" 'apply the `memory:` block (section 4)' "every kind applies the memory block"
-has "$F" "do not spawn a review-round agent for it" "no review round for an item in a side session"
-has "$F" "handling any other event or agent report" "checks the inbox on every event"
-has "$F" "/loop 5m" "no-mod fallback polls the inbox"
-has "$F" "owner=main" "a handback returns the item to the main session"
+has "$B" "~/.local/state/run-day/inbox/" "reads the inbox directory"
+has "$B" '`done`, `progress`, `handback`, `offplan`' "knows the four kinds"
+has "$B" "oldest first" "processes oldest first"
+has "$B" 'inbox/done/$T/' "moves processed messages to done/<date>"
+has "$B" "inbox/bad/" "moves malformed messages to bad/"
+has "$B" "a key that is not on the plan" "a done for an unplanned key becomes off-plan work"
+has "$B" "worktree is gone" "recovers a handback whose worktree was deleted"
+has "$B" "second message for the same key" "two messages for one key update one line"
+has "$B" "never downgrade" "a late progress never reopens a ticked line"
+has "$B" 'apply the `memory:` block (section 4)' "every kind applies the memory block"
+has "$B" "do not spawn a review-round agent for it" "no review round for an item in a side session"
+has "$B" "handling any other event or agent report" "checks the inbox on every event"
+has "$C" "/loop 5m" "no-mod fallback polls the inbox"
+has "$B" "owner=main" "a handback returns the item to the main session"
 
 echo "== fix round 1 =="
-has "$F" "not mentioned in any output, even if they appear in \`ls\`" "non-message files are never named in output"
-has "$F" "merged in the UI by you" "dry run states merge rows are merged in the UI"
-has "$F" 'with the branch from `glab mr view`' "wt add with the MR branch for items that have one"
-has "$F" "an old decision's \`status\` (only to \`superseded\`)" "write rules allow superseding an old decision"
+has "$B" "not mentioned in any output, even if they appear in \`ls\`" "non-message files are never named in output"
+has "$B" "merged in the UI by you" "dry run states merge rows are merged in the UI"
+has "$B" 'with the branch from `glab mr view`' "wt add with the MR branch for items that have one"
+has "$B" "an old decision's \`status\` (only to \`superseded\`)" "write rules allow superseding an old decision"
 has "$L" "\`done\` replaces any existing" "done replaces earlier evidence suffixes"
-has "$F" "no run-state line" "inbox keys without a run-state line"
-has "$F" "comes from the agent's \`discussion:\` report line" "discussion id source"
-has "$F" "grep -c '{{'\` on the filled review-round brief" "review-round brief leftover check"
-has "$F" "{{REPLY_FILE}}, {{REPO}}, {{WORKTREE}}" "lists all ten placeholders"
+has "$B" "no run-state line" "inbox keys without a run-state line"
+has "$B" "comes from the agent's \`discussion:\` report line" "discussion id source"
+has "$B" "grep -c '{{'\` on the filled review-round brief" "review-round brief leftover check"
+has "$B" "{{REPLY_FILE}}, {{REPO}}, {{WORKTREE}}" "lists all ten placeholders"
 
 echo "== shell state: every Bash call is a new shell =="
-has "$F" "Each Bash call is a new shell" "states the fresh-shell rule"
-has "$F" "Batch independent work" "states the batching rule"
-has "$F" "Unknown CLI syntax" "states the unknown-CLI probe rule"
-has "$F" "batch the catch-up reads" "states the wake-batching rule"
-has "$F" "wake packet" "wake reads come from the packet"
-has "$F" "Fold sparingly" "states the fold-discipline rule"
+has "$B" "Each Bash call is a new shell" "states the fresh-shell rule"
+has "$B" "Batch independent work" "states the batching rule"
+has "$B" "Unknown CLI syntax" "states the unknown-CLI probe rule"
+has "$B" "batch the catch-up reads" "states the wake-batching rule"
+has "$B" "wake packet" "wake reads come from the packet"
+has "$B" "Fold sparingly" "states the fold-discipline rule"
 # every fenced block that uses a variable must also set it
 block_sets() { awk -v use="$2" -v set="$3" '/^```/{if(inb){if(u&&!d)bad=1;inb=0;u=d=0}else inb=1;next} inb&&index($0,use){u=1} inb&&index($0,set){d=1} END{exit bad}' "$1"; }
 for pair in 'LOGF=|P=' 'LOGF=|Q=' '$ENC|ENC=' '$IID|IID=' '$INBOX|INBOX=' '$T/|T=' '$f"|f='; do
   u="${pair%%|*}"; d="${pair##*|}"
-  block_sets "$F" "$u" "$d" && pass "blocks using $u set $d" || fail "blocks using $u set $d" "a Bash block relies on $d from another call"
+  block_sets "$B" "$u" "$d" && pass "blocks using $u set $d" || fail "blocks using $u set $d" "a Bash block relies on $d from another call"
 done
 
 
 echo "== keep busy: reviews are agent work, the sprint fills free slots (2026-10-29) =="
-B="$TEST_DIR/../mod/busy.ts"
-has "$F" "**review**: someone else's MR to review or re-review" "triage has a review class"
-has "$F" "\${CLAUDE_PLUGIN_ROOT}/templates/review-brief.md" "uses the review brief"
-has "$F" "\`<repo letters>-<iid>\`" "tracks a review without a ticket key"
-has "$F" "e.g. \`claudecomponents-55\`" "the review key passes the inbox key check"
-lacks "$F" "its key is \`review-" "no review key the inbox check would reject"
-printf 'claudecomponents-55\n' | grep -Eq '^[A-Za-z][A-Za-z0-9]*-[0-9]+$' && pass "example review key matches the inbox key pattern" || fail "review key pattern" "claudecomponents-55"
-has "$F" "ready locally, waiting on Take it" "a not-yours-yet report is not checked for an MR"
-has "$F" "-f sha=<reviewed sha>" "approval is pinned to the reviewed head"
-has "$F" "Post the review of" "posting a review is one decision"
-has "$F" "## 11. Keep busy" "section 11 is Keep busy"
-has "$F" "Never end a turn saying the rest is the user's" "no idle hand-back while work remains"
-has "$F" "jt --list -m" "reads the user's sprint tickets"
-has "$F" "Before pulling: \`backpressure\` — log only, never a gate" "logs backpressure before the sprint"
-has "$F" "jt --list -u" "reads the team's unassigned sprint tickets"
-has "$F" "**From the sprint**" "pulled tickets get their own plan group"
-has "$F" "Take <KEY> from the sprint?" "an unassigned ticket is taken on the user's yes"
-has "$F" "[daily-idle] no agent running" "handles the idle prompt"
-has "$B" "run Keep busy of /daily:run-day (section 11)" "busy.ts still names section 11"
-has "$F" "Keep busy (section 11) found nothing" "finish only after the sprint is empty"
-P="$TEST_DIR/../../../pi/prompts/run-day.md"
-has "$F" "answer with the numbered steps first" "testing steps come before agent status"
-has "$P" "batch the catch-up reads" "pi: states the wake-batching rule"
-has "$P" "wake packet" "pi: wake reads come from the packet"
-has "$P" "[+N chars: <filename>]" "pi: names the inbox truncation marker"
-has "$P" "[daily-event] <kind> | <repo>!<iid> | <TICKET> | <at> | <summary> | <url>" "pi: event line format matches mod/events.ts formatPrompt"
-has "$P" "Fold sparingly" "pi: states the fold-discipline rule"
-lacks "$P" "thinking_level" "pi: thinking is extension-driven, not a playbook rule"
-has "$P" "answer with the numbered steps first" "pi: testing steps come before agent status"
-has "$P" "## 11. Keep busy" "pi: section 11 is Keep busy"
-has "$P" "Never end a turn saying the rest is the user's" "pi: no idle hand-back while work remains"
-has "$P" "jt --list -m" "pi: reads the sprint"
-has "$P" "Before pulling: \`backpressure\` — log only, never a gate" "pi: logs backpressure before the sprint"
+BU="$TEST_DIR/../mod/busy.ts"
+has "$B" "**review**: someone else's MR to review or re-review" "triage has a review class"
+has "$C" "\${CLAUDE_PLUGIN_ROOT}/templates/review-brief.md" "uses the review brief"
 has "$P" "templates/review-brief.md" "pi: uses the review brief"
-has "$P" "[daily-idle] no agent running" "pi: handles the idle prompt"
-has "$B" "run Keep busy of /run-day (section 11)" "busy.ts pi prompt still names section 11"
+has "$B" "\`<repo letters>-<iid>\`" "tracks a review without a ticket key"
+has "$B" "e.g. \`claudecomponents-55\`" "the review key passes the inbox key check"
+lacks "$B" "its key is \`review-" "no review key the inbox check would reject"
+printf 'claudecomponents-55\n' | grep -Eq '^[A-Za-z][A-Za-z0-9]*-[0-9]+$' && pass "example review key matches the inbox key pattern" || fail "review key pattern" "claudecomponents-55"
+has "$B" "ready locally, waiting on Take it" "a not-yours-yet report is not checked for an MR"
+has "$B" "-f sha=<reviewed sha>" "approval is pinned to the reviewed head"
+has "$B" "Post the review of" "posting a review is one decision"
+has "$B" "## 11. Keep busy" "section 11 is Keep busy"
+has "$B" "Never end a turn saying the rest is the user's" "no idle hand-back while work remains"
+has "$B" "jt --list -m" "reads the user's sprint tickets"
+has "$B" "Before pulling: \`backpressure\` — log only, never a gate" "logs backpressure before the sprint"
+has "$B" "jt --list -u" "reads the team's unassigned sprint tickets"
+has "$B" "**From the sprint**" "pulled tickets get their own plan group"
+has "$B" "Take <KEY> from the sprint?" "an unassigned ticket is taken on the user's yes"
+has "$B" "[daily-idle] no agent running" "handles the idle prompt"
+has "$BU" "run Keep busy of /daily:run-day (section 11)" "busy.ts still names section 11"
+has "$B" "Keep busy (section 11) found nothing" "finish only after the sprint is empty"
+has "$B" "answer with the numbered steps first" "testing steps come before agent status"
+has "$BU" "run Keep busy of /run-day (section 11)" "busy.ts pi prompt still names section 11"
 
 echo "== one agent cap from the run state (D-1624) =="
-for doc in "$F" "$P"; do
+for doc in "${BODY_FILES[@]}"; do
+  has "$doc" "max_agents: 5" "a new run state defaults to 5 agents"
+  has "$doc" "max_agents\` is the run state's header" "the run-state header is the source of truth"
+  has "$doc" "under the same cap of \`max_agents\`" "review dispatch reads the header"
+  has "$doc" "counts toward the cap of \`max_agents\`" "a review round counts toward the header"
+  has "$doc" "within the cap of \`max_agents\`" "a pipeline fix counts toward the header"
+  has "$doc" "While fewer than \`max_agents\` agents run (ticket, review and round agents all count; the run" "Keep busy counts ticket, review and round agents"
+done
+for doc in "$B" "$C" "$P"; do
   n=$(basename "$(dirname "$doc")")
-  has "$doc" "max_agents: 5" "$n: a new run state defaults to 5 agents"
-  has "$doc" "max_agents\` is the run state's header" "$n: the run-state header is the source of truth"
-  has "$doc" "under the same cap of \`max_agents\`" "$n: review dispatch reads the header"
-  has "$doc" "counts toward the cap of \`max_agents\`" "$n: a review round counts toward the header"
-  has "$doc" "within the cap of \`max_agents\`" "$n: a pipeline fix counts toward the header"
-  has "$doc" "While fewer than \`max_agents\` agents run (ticket, review and round agents all count; the run" "$n: Keep busy counts ticket, review and round agents"
   lacks "$doc" "max_agents: 3" "$n: no literal default of 3"
   lacks "$doc" "cap of 3" "$n: no literal cap of 3"
   lacks "$doc" "fewer than **3**" "$n: no literal Keep busy cap of 3"
 done
-has "$F" "while fewer than \`max_agents\` agents are running (ticket, review and round agents all count; \`max_agents\` is the run state's header)" "claude: the dispatch cap names the header and every agent kind"
+has "$B" "while fewer than \`max_agents\` agents are running (ticket, review and round agents all count; \`max_agents\` is the run state's header)" "claude: the dispatch cap names the header and every agent kind"
 has "$P" "At most \`max_agents\` agents at once, ticket, review, review-round and fix agents included" "pi: the dispatch cap names the header and every agent kind"
 
 echo "== child steps are run-day's to keep true and to dispatch (D-407, 2026-11-05) =="
-for doc in "$F" "$P"; do
+for doc in "${BODY_FILES[@]}"; do
   n=$(basename "$(dirname "$doc")")
   lacks "$doc" "user's breakdown" "$n: children are no longer ignored"
   has "$doc" "children under" "$n: names child steps"
@@ -240,24 +257,25 @@ ROOT="$TEST_DIR/../../.."
 for doc in claude/commands/start-day.md pi/prompts/start-day.md claude/commands/watch-mrs.md pi/prompts/watch-mrs.md claude/CLAUDE.md; do
   has "$ROOT/$doc" "no finding, no question and no action asked of us" "$doc: a note that asks nothing gets nothing"
 done
-for doc in claude/daily/commands/run-day.md pi/prompts/run-day.md claude/daily/templates/ticket-brief.md claude/CLAUDE.md; do
+for doc in claude/daily/templates/playbooks/run-day.md claude/daily/templates/ticket-brief.md claude/CLAUDE.md; do
   has "$ROOT/$doc" "post in #flyway goes out without asking" "$doc: a #flyway post needs no yes"
 done
 
 echo "== live updates: a changed playbook resumes the day (decision 0005) =="
 U="$TEST_DIR/../mod/update.ts"
 has "$U" "export const UPDATE_ARGS = 'resume updated'" "update.ts still sends resume updated"
-has "$F" "argument is \`resume updated\`" "Claude playbook handles the update resume"
-lacks "$F" "3. When the argument is \`resume updated\`" "the update resume is part of step 2, not a step every resume lands on"
-has "$F" "before the Wake check, say in one line what changed" "says what changed before resuming"
-has "$F" "follow this text, not the copy you read earlier" "the new text replaces the old"
-has "$P" "argument is \`resume updated\`" "pi playbook handles the update resume"
-has "$P" "follow this text, not the copy you read earlier" "pi: the new text replaces the old"
+has "$U" "claude/daily/templates/playbooks/run-day.md" "the shared run-day body is fingerprinted"
+has "$B" "argument is \`resume updated\`" "Claude playbook handles the update resume"
+lacks "$B" "3. When the argument is \`resume updated\`" "the update resume is part of step 2, not a step every resume lands on"
+has "$B" "before the Wake check, say in one line what changed" "says what changed before resuming"
+has "$B" "follow this text, not the copy you read earlier" "the new text replaces the old"
+has "$B" "argument is \`resume updated\`" "pi playbook handles the update resume"
+has "$B" "follow this text, not the copy you read earlier" "pi: the new text replaces the old"
 
 echo "== human plan: notes, evidence and MR links go to the agent file (2026-11-05) =="
 # section_has/lacks: <file> <heading regex> <fixed string> <label>, scoped to one "## " section
 section() { awk -v h="$2" '/^## /{f=($0 ~ h)} f' "$1"; }
-for doc in "$F" "$P"; do
+for doc in "${BODY_FILES[@]}"; do
   n=$(basename "$(dirname "$doc")")
   has "$doc" "day-agent note <key> done" "$n: evidence goes to the agent file before ticking"
   has "$doc" "day-agent note <key> progress" "$n: progress goes to the agent file"
@@ -313,35 +331,34 @@ done
 
 echo "== post-deploy verification contract (2026-12-18) =="
 contract_rule() { awk '/^[*][*]Post-deploy verification contract[.][*][*]/{f=1} f&&/^$/{exit} f' "$1" | tr '\n' ' ' | tr -s '[:space:]' ' '; }
-rule_a="$(contract_rule "$F")"
-rule_b="$(contract_rule "$P")"
-[ -n "$rule_a" ] && [ "$rule_a" = "$rule_b" ] && pass "the contract rule is identical in both playbooks" || fail "the contract rule is identical in both playbooks" "claude and pi text differ"
-for doc in "$F" "$P"; do
+rule_a="$(contract_rule "$B")"
+[ -n "$rule_a" ] && pass "the contract rule is in the shared body" || fail "the contract rule is in the shared body" "missing"
+for doc in "${BODY_FILES[@]}"; do
   n=$(basename "$(dirname "$doc")")
   has "$doc" 'verify: measure' "$n: the contract action starts with verify: measure"
 done
 
 echo "== decision queue =="
-has "$F" "## 9. Decisions" "has a decisions section"
-has "$F" "decide add --key" "files decisions with decide add"
-has "$F" "decision D-<n> queued: <question>" "one thread line per decision"
-has "$F" "never ask the question in the thread" "no questions in the thread"
-has "$F" "\`done\`, \`progress\`, \`handback\`, \`offplan\`, \`service\`, \`decision\`, \`clarify\`" "inbox accepts the two new kinds"
-has "$F" "\`decision\`: run \`decide show <id>\`" "applies an answer"
-has "$F" "\`clarify\`: answer with \`decide reply <id> " "answers a question back in the decision"
-has "$F" "For every kind but \`service\`, \`decision\` and \`clarify\`" "no memory block for the new kinds"
+has "$B" "## 9. Decisions" "has a decisions section"
+has "$B" "decide add --key" "files decisions with decide add"
+has "$B" "decision D-<n> queued: <question>" "one thread line per decision"
+has "$B" "never ask the question in the thread" "no questions in the thread"
+has "$B" "\`done\`, \`progress\`, \`handback\`, \`offplan\`, \`service\`, \`decision\`, \`clarify\`" "inbox accepts the two new kinds"
+has "$B" "\`decision\`: run \`decide show <id>\`" "applies an answer"
+has "$B" "\`clarify\`: answer with \`decide reply <id> " "answers a question back in the decision"
+has "$B" "For every kind but \`service\`, \`decision\` and \`clarify\`" "no memory block for the new kinds"
 
 echo "== decision queue: review fixes =="
-has "$F" "no diary change and no Unplanned line, whatever the key" "answers never write diary lines"
-has "$F" "withdraw and close the old decision first" "edit after a question back does not deadlock"
-has "$F" "The agent changes the reply first (add a note with n)" "option 2 names the popup's note key"
-lacks "$F" "on their yes" "resume re-dispatch is a decision"
-lacks "$F" "ask the user for the MR link" "a missing MR link is a decision"
-lacks "$F" "post it only if the user says so" "the Jira one-liner is a decision"
-lacks "$F" "offer to add the ticket to today's plan; on yes" "a new assignment is a decision"
+has "$B" "no diary change and no Unplanned line, whatever the key" "answers never write diary lines"
+has "$B" "withdraw and close the old decision first" "edit after a question back does not deadlock"
+has "$B" "The agent changes the reply first (add a note with n)" "option 2 names the popup's note key"
+lacks "$B" "on their yes" "resume re-dispatch is a decision"
+lacks "$B" "ask the user for the MR link" "a missing MR link is a decision"
+lacks "$B" "post it only if the user says so" "the Jira one-liner is a decision"
+lacks "$B" "offer to add the ticket to today's plan; on yes" "a new assignment is a decision"
 
 echo "== a merged Bug moves with a drafted Resolution Summary (decision 0017) =="
-for f in "$F" "$P"; do
+for f in "${BODY_FILES[@]}"; do
   side="$(basename "$(dirname "$f")")"
   has "$f" "Resolution Summary set, Ready for QA" "$side: the merge move drafts and sets the summary"
   has "$f" "rs-<key>.txt" "$side: the summary goes to a scratch file"
@@ -349,7 +366,7 @@ for f in "$F" "$P"; do
 done
 
 echo "== Tuesday/Thursday merge eligibility =="
-for doc in "$F" "$P"; do
+for doc in "${BODY_FILES[@]}"; do
   n=$(basename "$(dirname "$doc")")
   has "$doc" "On Tuesday or Thursday, recommend/offers to merge only if" "$n: weekday recommendation requires eligibility"
   has "$doc" "small," "$n: eligible fix is small"
@@ -363,7 +380,7 @@ for doc in "$F" "$P"; do
 done
 
 echo "== priority lock: named priorities come first (2026-12-03) =="
-for doc in "$F" "$P"; do
+for doc in "${BODY_FILES[@]}"; do
   n=$(basename "$(dirname "$doc")")
   has "$doc" "priority: -" "$n: run state carries a priority header"
   has "$doc" "**Priority lock.**" "$n: names the priority lock"
@@ -381,7 +398,7 @@ for doc in "$F" "$P"; do
   has "$doc" "never start other work on your own while the" "$n: no self-release of the lock"
   has "$doc" "The priority lock is the one exception" "$n: the lock overrides the never-idle rule"
 done
-has "$P" 'echo "priority: -"' "pi: creation writes the priority header"
+has "$B" 'echo "priority: -"' "creation writes the priority header"
 
 # F-251: one open priority key locks dispatch to that item; a notes line is not a header.
 QUEUE="$TEST_DIR/../../../pi/extensions/daily/queue.ts" node --input-type=module <<'NODE'
@@ -404,10 +421,9 @@ NODE
 
 echo "== reported commit check (F-367) =="
 commit_rule() { awk '/^[*][*]Reported commit check[.][*][*]/{f=1} f&&/^$/{exit} f' "$1" | tr '\n' ' ' | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//'; }
-rule_a="$(commit_rule "$F")"
-rule_b="$(commit_rule "$P")"
-[ -n "$rule_a" ] && [ "$rule_a" = "$rule_b" ] && pass "the reported commit check is identical in both playbooks" || fail "the reported commit check is identical in both playbooks" "claude and pi text differ"
-for doc in "$F" "$P"; do
+rule_a="$(commit_rule "$B")"
+[ -n "$rule_a" ] && pass "the reported commit check is in the shared body" || fail "the reported commit check is in the shared body" "missing"
+for doc in "${BODY_FILES[@]}"; do
   n=$(basename "$(dirname "$doc")")
   has "$doc" 'commit-claim <worktree> <reported commit SHA>' "$n: names the tested commit-claim command"
   has "$doc" 'Exit 0 only when the exact reported hexadecimal commit' "$n: accepts only the exact reported commit"
