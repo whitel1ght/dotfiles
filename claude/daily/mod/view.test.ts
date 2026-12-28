@@ -32,12 +32,17 @@ test('statusLine shows day done/total and only non-zero segments', async () => {
   expect(statusLine([])).toBe('day 0/0')
 })
 
-test('panelGroups orders Merge, First, Today, If time and badges rows', async () => {
+test('panelGroups orders known groups, then Waiting, and badges rows', async () => {
   const groups = panelGroups(joinRows(items, runs, [{ id: 'a1b2c3', description: '', status: 'running' }]))
-  expect(groups.map(g => g.group).join(',')).toBe('Merge,First,Today,If time')
-  const today = groups[2].rows[0]
+  expect(groups.map(g => g.group).join(',')).toBe('First,Today,If time,Waiting')
+  const today = groups[1].rows[0]
   expect(today.needsYou).toBe(true)
   expect(today.badges.join('|')).toBe('\u{f013} running|\u{f256} needs you|ecfx/ecfx-dashboard!2231')
+})
+
+test('panelGroups keeps non-waiting Merge, First, Today, If time order', async () => {
+  const md = '<!-- start-day:start -->\n**Merge**\n- [ ] m\n**First**\n- [ ] f\n**Today**\n- [ ] t\n**If time**\n- [ ] i\n<!-- start-day:end -->'
+  expect(panelGroups(joinRows(parseItems(md), [], [])).map(g => g.group).join(',')).toBe('Merge,First,Today,If time')
 })
 
 test('items outside the known groups sort last', async () => {
@@ -64,11 +69,30 @@ test('the Unplanned group comes after the known groups and its rows count in the
   expect(statusLine(rows)).toBe('day 2/9')
 })
 
-test('an item handed to a side session carries an external badge and is not running', async () => {
+test('an item handed to a side session is in Waiting with external and with-you badges, not running', async () => {
   const handed = runs.map(r => (r.key === 'ecfx-18171' ? { ...r, owner: 'external:ECFX-18171' } : r))
   const rows = joinRows(items, handed, [])
-  expect(panelGroups(rows).find(g => g.group === 'If time')?.rows[0].badges.join('|')).toBe('\u{f08e} with you')
+  const waiting = panelGroups(rows).find(g => g.group === 'Waiting')
+  expect(waiting?.rows.find(r => r.text === 'ecfx-18171 pick up: problems-only filter (utf-8 safe)')?.badges.join('|'))
+    .toBe('waiting: external:ECFX-18171; next: handoff inbox|\u{f08e} with you')
   expect(rows.find(r => r.key === 'ecfx-18171')?.running).toBe(false)
+})
+
+test('Waiting keeps exact text, IDs, children and source order; clearing the wait restores the original group', async () => {
+  const md = '<!-- start-day:start -->\n**First**\n- [ ] ECFX-11 exact text <!-- p1 -->\n  - [ ] Child A\n    detail stays\n- [ ] ready\n**Today**\n- [/] ECFX-12 external one <!-- p2 -->\n<!-- start-day:end -->'
+  const run = [
+    '- ecfx-11 | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main | waiting=merge',
+    '- ecfx-12 | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=external:ECFX-12',
+  ].join('\n')
+  const waiting = panelGroups(joinRows(parseItems(md), parseRunState(run), [])).find(g => g.group === 'Waiting')!
+  expect(waiting.rows.map(r => r.text)).toEqual([
+    'ECFX-11 exact text <!-- p1 -->\n  - [ ] Child A\n    detail stays',
+    'ECFX-12 external one <!-- p2 -->',
+  ])
+  expect(waiting.rows[0].badges[0]).toBe('waiting: merge; next: merge event')
+  expect(waiting.rows[1].badges[0]).toBe('waiting: external:ECFX-12; next: handoff inbox')
+  const cleared = panelGroups(joinRows(parseItems(md), parseRunState(run.replace('waiting=merge', '')), []))
+  expect(cleared.map(g => g.group).join(',')).toBe('First,Waiting')
 })
 
 test('an external-owned item is never running, even with a live joined agent', async () => {

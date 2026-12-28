@@ -108,6 +108,41 @@ rm -f "$DIARY/$TODAY.md"
 run --bogus; assert_eq "1" "$?" "an unknown option is an error"
 assert_contains "$("$SCRIPT" -h)" "day-plan [--wait]" "-h prints the usage"
 
+echo "day-plan — --view read-only Waiting projection"
+STATE="$SANDBOX/state"; mkdir -p "$STATE"
+cat > "$DIARY/$TODAY.md" <<'FIXTURE'
+<!-- start-day:start -->
+**First**
+- [ ] ecfx-11 active <!-- p1 -->
+- [ ] ecfx-12 waiting <!-- p2 -->
+  - [ ] child A
+    detail stays
+<!-- start-day:end -->
+FIXTURE
+cat > "$STATE/$TODAY.md" <<'FIXTURE'
+# run-day TODAYDATE
+max_agents: 3
+priority: -
+- ecfx-11 | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main | stage=simple
+- ecfx-12 | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main | waiting=merge
+FIXTURE
+sed -i.bak "s/TODAYDATE/$TODAY/" "$STATE/$TODAY.md"; rm -f "$STATE/$TODAY.md.bak"
+before="$(cat "$DIARY/$TODAY.md")"
+out=$(PATH="$BIN:$PATH" DIARY_DIR="$DIARY" RUN_DAY_STATE_DIR="$STATE" "$SCRIPT" --view); rc=$?
+assert_eq "0" "$rc" "--view exits 0"
+assert_contains "$out" "- [ ] ecfx-11 active <!-- p1 -->" "keeps the active line verbatim"
+assert_contains "$out" "- [ ] ecfx-12 waiting <!-- p2 -->" "keeps the waiting line and its ID"
+assert_contains "$out" "  - [ ] child A" "keeps the child line"
+assert_contains "$out" "  Waiting: merge; next: merge event" "shows reason and trigger"
+[ "$(printf '%s\n' "$out" | grep -n '\*\*Waiting\*\*' | cut -d: -f1)" -gt "$(printf '%s\n' "$out" | grep -n 'ecfx-11 active' | cut -d: -f1)" ] && pass "Waiting comes after active items" || fail "Waiting order" "$out"
+assert_eq "$before" "$(cat "$DIARY/$TODAY.md")" "--view does not write the diary"
+rm -f "$DIARY/$TODAY.md"
+out=$(DIARY_DIR="$DIARY" RUN_DAY_STATE_DIR="$STATE" "$SCRIPT" --view 2>&1); rc=$?
+assert_eq "1" "$rc" "--view missing diary exits 1"
+assert_contains "$out" "no diary at" "--view names the missing diary"
+out=$(DIARY_DIR="$DIARY" RUN_DAY_STATE_DIR="$STATE" "$SCRIPT" --view extra 2>&1); rc=$?
+assert_eq "2" "$rc" "--view rejects extra arguments"
+
 echo
 echo "passed: $PASS  failed: $FAIL"
 [ "$FAIL" -eq 0 ]

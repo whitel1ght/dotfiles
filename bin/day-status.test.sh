@@ -344,6 +344,75 @@ out=$(run --date 2020-01-02); rc=$?
 [ "$rc" -ne 0 ] && pass "no plan block: non-zero" || fail "no plan block: non-zero" "rc=$rc"
 assert_contains "$out" "no plan block" "no plan block: clear message"
 
+echo "Waiting subsection is read-only and preserves source lines, children and order"
+cat > "$DIARY/2026-12-01.md" <<'FIXTURE'
+<!-- start-day:start -->
+**First**
+- [ ] ecfx-31001 active <!-- p1 -->
+- [ ] ecfx-31002 waiting <!-- p2 -->
+  - [ ] child A
+    detail stays
+**Today**
+- [ ] ecfx-31003 user <!-- p3 -->
+- [X] ecfx-31004 done <!-- p4 -->
+<!-- start-day:end -->
+FIXTURE
+cat > "$STATE/2026-12-01.md" <<'FIXTURE'
+# run-day 2026-12-01
+max_agents: 3
+priority: -
+- ecfx-31001 | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main | stage=simple
+- ecfx-31002 | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main | waiting=merge
+- ecfx-31003 | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=yes | owner=main | stage=simple
+FIXTURE
+before="$(cat "$DIARY/2026-12-01.md")"
+out=$(run --date 2026-12-01); rc=$?
+assert_eq 0 "$rc" "waiting view exits 0"
+assert_contains "$out" "Waiting" "text has a Waiting subsection"
+assert_contains "$out" "- [ ] ecfx-31002 waiting <!-- p2 -->" "waiting source line keeps ID and text"
+assert_contains "$out" "  - [ ] child A" "waiting child is preserved"
+assert_contains "$out" "    detail stays" "child detail is preserved"
+assert_contains "$out" "Waiting: merge; next: merge event" "shows waiting reason and trigger"
+assert_contains "$out" "Waiting: user action; next: user decision" "shows user block reason and trigger"
+active=$(printf '%s\n' "$out" | grep -n 'ECFX-31001' | head -1 | cut -d: -f1)
+closed=$(printf '%s\n' "$out" | grep -ni 'ecfx-31004 done' | head -1 | cut -d: -f1)
+heading=$(printf '%s\n' "$out" | grep -n '^Waiting$' | head -1 | cut -d: -f1)
+wait1=$(printf '%s\n' "$out" | grep -n 'ecfx-31002 waiting' | head -1 | cut -d: -f1)
+wait2=$(printf '%s\n' "$out" | grep -n 'ecfx-31003 user' | head -1 | cut -d: -f1)
+[ "$active" -lt "$heading" ] && [ "$closed" -lt "$heading" ] && pass "non-waiting items stay in plan order before Waiting" || fail "plan order" "$out"
+[ "$heading" -lt "$wait1" ] && [ "$wait1" -lt "$wait2" ] && pass "Waiting keeps source order" || fail "waiting order" "$out"
+assert_eq "$before" "$(cat "$DIARY/2026-12-01.md")" "day-status never writes the diary"
+js=$(run --date 2026-12-01 --json)
+assert_eq "4" "$(jq length <<<"$js")" "json: one entry per top-level item"
+assert_eq "- [ ] ecfx-31002 waiting <!-- p2 -->" "$(jq -r '.[1].source_line' <<<"$js")" "json: waiting source_line keeps text and ID"
+assert_eq "  - [ ] child A" "$(jq -r '.[1].children[0]' <<<"$js")" "json: waiting children preserved"
+assert_eq "merge" "$(jq -r '.[1].waiting' <<<"$js")" "json: waiting reason"
+assert_eq "merge event" "$(jq -r '.[1].trigger' <<<"$js")" "json: waiting trigger"
+assert_eq "Waiting" "$(jq -r '.[1].view_group' <<<"$js")" "json: Waiting group projection"
+assert_eq "" "$(jq -r '.[0].waiting' <<<"$js")" "json: active item is not waiting"
+
+# A dismissed marker is still parsed as one top-level item in the JSON projection.
+sed -i.bak 's/- \[X\] ecfx-31004 done/- [-] ecfx-31004 done/' "$DIARY/2026-12-01.md"; rm -f "$DIARY/2026-12-01.md.bak"
+js=$(run --date 2026-12-01 --json)
+assert_eq "4" "$(jq length <<<"$js")" "json: dismissed line is included"
+assert_eq "dismissed" "$(jq -r '.[3].state' <<<"$js")" "json: dismissed marker state"
+
+# A closed diary row with a stale wait stays out of Waiting.
+cat > "$DIARY/2026-12-02.md" <<'FIXTURE'
+<!-- start-day:start -->
+- [X] ecfx-32001 closed
+<!-- start-day:end -->
+FIXTURE
+cat > "$STATE/2026-12-02.md" <<'FIXTURE'
+# run-day 2026-12-02
+max_agents: 3
+priority: -
+- ecfx-32001 | class=auto | agent=- | round=- | worktree=- | mr=- | retries=0 | needs_you=no | owner=main | waiting=merge | check=2026-12-03
+FIXTURE
+out=$(run --date 2026-12-02)
+assert_lacks "$out" "Waiting" "closed diary stale wait is not shown in Waiting"
+assert_eq "" "$(run --date 2026-12-02 --json | jq -r '.[0].waiting')" "closed diary stale wait is not waiting in JSON"
+
 echo "help"
 out=$("$SCRIPT" --help); rc=$?
 assert_eq 0 "$rc" "--help exits 0"

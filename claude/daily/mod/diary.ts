@@ -30,7 +30,10 @@ export function parseItems(md: string): Item[] {
       continue
     }
     const m = ITEM.exec(line)
-    if (!m) continue
+    if (!m) {
+      if (/^[ \t]+\S/.test(line) && items.length) (items[items.length - 1].children ??= []).push(line)
+      continue
+    }
     const marker = (m[1] === 'X' ? 'x' : m[1]) as Marker
     const body = m[2]
     const cut = body.indexOf(' · ')

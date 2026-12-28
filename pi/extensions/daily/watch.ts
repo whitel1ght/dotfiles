@@ -2,6 +2,7 @@
 // hooks/register.tsx (watch, watchInbox), on the same harness-free parsers, so
 // both harnesses turn changes-since output into identical [daily-event] lines.
 // The session that runs the day starts it with the run_day_watch tool (index.ts).
+import { closedRunKeys, type Queue } from "./queue.ts";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 
 import { agentMrKeys, agentPath } from "./mod/agentfile.ts";
@@ -52,6 +53,7 @@ export type WatchDeps = {
   };
   v2?: () => boolean;
   idle?: () => boolean;
+  reconciliation?: () => Queue;
   suppressed?: () => void;
   /** changes-since --cursor run-day */
   changes: () => Promise<Exec>;
@@ -91,6 +93,7 @@ export class DayWatcher {
   private blindProbes = 0;
   private lastPlan?: string;
   private lastIdle?: string;
+  private closure = { revision: "", attempts: 0, total: 0, next: 0 };
   private previousEvents = new Set<string>();
   private busyNudged = false;
   private busyAgentAt = 0;
@@ -115,12 +118,18 @@ export class DayWatcher {
       if (!entry) continue;
       if (kind === "i") this.seen.push(entry);
       else if (kind === "p") this.planSeen.push(entry);
+      else if (kind === "c") {
+        try {
+          const c = JSON.parse(entry);
+          if (typeof c.revision === "string" && [c.attempts, c.total, c.next].every(n => Number.isSafeInteger(n) && n >= 0)) this.closure = c;
+        } catch { /* ignore an incomplete marker */ }
+      }
     }
   }
 
   private saveSeen(): void {
     try {
-      writeFileSync(this.deps.paths().seen, [...this.seen.map((s) => `i ${s}`), ...this.planSeen.map((s) => `p ${s}`)].join("\n"));
+      writeFileSync(this.deps.paths().seen, [...this.seen.map((s) => `i ${s}`), ...this.planSeen.map((s) => `p ${s}`), `c ${JSON.stringify(this.closure)}`].join("\n"));
     } catch {
       // the next tick retries; announcement state is not worth failing a day over
     }
@@ -346,7 +355,9 @@ export class DayWatcher {
     const p = this.deps.paths();
     if (readOr(p.diary).includes(REPORT_MARK)) return null;
     try {
-      const due = recheckDue(parseRunState(readOr(p.runState)), date);
+      const runs = parseRunState(readOr(p.runState));
+      const closed = closedRunKeys(readOr(p.diary), runs);
+      const due = recheckDue(runs.filter(r => !closed.has(r.key.toLowerCase())), date);
       if (due.length === 0) return null;
       if (existsSync(p.recheckMarker)) return null;
       writeFileSync(p.recheckMarker, `${date}\n`);
@@ -362,11 +373,34 @@ export class DayWatcher {
   }
 
   /**
-   * Called on the 30 s tick: the Keep busy prompt when the watching session has had no agent
-   * outstanding for the whole window (mod/busy.ts), once per idle stretch.
+   * Called on the 30 s tick, between turns. In v2 the queue decides: stranded actionable /
+   * reconcile work wakes with a bounded per-revision and daily budget, while valid waits stay
+   * quiet. v1 keeps the 10-minute one-shot Keep busy nudge (mod/busy.ts).
    */
   checkBusy(now: number, a: { turnRunning: boolean; userWrote: boolean }): string | null {
     const p = this.deps.paths();
+    if (this.deps.v2?.() && this.deps.reconciliation && this.deps.holdsLock() && this.active() &&
+      !readOr(p.diary).includes(REPORT_MARK) && !a.turnRunning) {
+      this.ensureSeen();
+      const q = this.deps.reconciliation();
+      const needsReconcile = q.pendingActions.some(d => d.kind === "reconcile" || d.reason !== "dispatch next");
+      if (!q.pauseAll && q.pendingActions.length && (needsReconcile || q.free > 0 || q.occupied === 0)) {
+        if (q.revision !== this.closure.revision) this.closure = { ...this.closure, revision: q.revision, attempts: 0 };
+        if (this.closure.attempts < 3 && this.closure.total < 12 && now >= this.closure.next) {
+          this.closure = { revision: q.revision, attempts: this.closure.attempts + 1, total: this.closure.total + 1, next: now + 600_000 };
+          this.saveSeen();
+          const last = this.closure.attempts === 3 || this.closure.total === 12;
+          const text = `[daily-idle] Plan reconciliation ${this.closure.attempts}/3 (${this.closure.total}/12 today): ` +
+            q.pendingActions.map(d => `${d.key}: ${d.reason}`).join("; ") +
+            ". Complete actionable work or record a real reason and trigger; waiting is not done. Never auto-dismiss or defer." +
+            (last ? " Nudge budget exhausted: explicitly report stranded items and the exact blocker; they remain unresolved in daily_queue." : "");
+          if (last) this.deps.notify("run-day: unresolved plan items remain; reconciliation nudge budget exhausted", "warning");
+          return text;
+        }
+      }
+      // Queue reconciliation replaces the one-shot busy nudge, including valid waits.
+      return null;
+    }
     const out = this.active() ? outstanding(parseRunState(readOr(p.runState))).length : 0;
     this.busyNudged = nextNudged(this.busyNudged, { outstanding: out, userWrote: a.userWrote });
     this.busyAgentAt = nextAgentAt(this.busyAgentAt, now, out);

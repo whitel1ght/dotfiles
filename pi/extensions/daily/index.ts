@@ -8,6 +8,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 // harnesses read and write byte-identical state. Only the glue is pi-specific.
 import { queueText, reconcileQueue, resultCurrent, validReservation, type Reservation } from "./queue.ts";
 import { assessHandoff, cancelAdvice, decideAdvice, deliverAdvice, emptyAdvice, parseConsultTask, requestConsult, validAdviceState, CONSULT_CAP, type AdviceState } from "./advice.ts";
+import { reserveReview, reviewCurrent, validReviews, REVIEW_CAP, type Review } from "./reviews.ts";
 import { listAgents, readExit, stateDir } from "../pi-sub/state.ts";
 import { agentPath, itemKey } from "./mod/agentfile.ts";
 import { extractBlock, mrKeysOf, parseItems, ticketKey } from "./mod/diary.ts";
@@ -16,6 +17,7 @@ import type { OnBlock } from "./mod/guard.ts";
 import { messageFiles } from "./mod/inbox.ts";
 import { ownerPath, parseOwner, receivesPings } from "./mod/owner.ts";
 import { parseRunState } from "./mod/runstate.ts";
+import { planViewText } from "./mod/view.ts";
 import { acquireLock, DayWatcher, INBOX_MS, releaseLock, watchHolder, WATCH_MS, type Exec } from "./watch.ts";
 import { slackPath } from "./mod/slack.ts";
 import { obligationMarkerPath, obligationsPath, runDayStateDir } from "./mod/obligations.ts";
@@ -229,12 +231,13 @@ function readApproaches(p: Paths) {
   return out;
 }
 
-function readQueue(p: Paths, session: string, pool: string[], reservations: Reservation[], approved: boolean, gates: string[], models: DailyModels, mode: DayMode = "v2", observedPlan?: string) {
+function readQueue(p: Paths, session: string, pool: string[], reservations: Reservation[], approved: boolean, gates: string[], models: DailyModels, mode: DayMode = "v2", observedPlan?: string, reviews: Review[] = []) {
   const agents = listAgents().filter(m => m.owner_session === session);
   return reconcileQueue({ today: p.today, diary: readIfExists(p.diary), state: readIfExists(p.runState),
     provisional: readIfExists(join(p.stateDir, `${p.today}.pre-run.md`)), notes: readIfExists(agentPath(p.diary)),
     pool, reservations, approved, gates, approaches: readApproaches(p), models, mode, observedPlan,
-    running: agents.filter(m => !readExit(m.id)).map(m => ({ id: m.id, label: m.label })),
+    running: agents.filter(m => !readExit(m.id) && !reviews.some(r => r.id === m.id || r.label === m.label?.toLowerCase()))
+      .map(m => ({ id: m.id, label: m.label })),
     finished: reservations.flatMap(h => h.id && readExit(h.id) ? [h.id] : []) });
 }
 
@@ -253,11 +256,11 @@ function readSavedQueue(ctx: ExtensionContext, today: string, session: string) {
   const last = entries.findLast(e => e.type === "custom" && e.customType === "daily-queue" &&
     (e.data as { date?: unknown; session?: unknown })?.date === today && (e.data as { session?: unknown })?.session === session);
   if (!last || last.type !== "custom") return undefined;
-  const data = last.data as { segment?: unknown; approved?: unknown; reservations?: unknown };
+  const data = last.data as { segment?: unknown; approved?: unknown; reservations?: unknown; reviews?: unknown };
   if (typeof data.approved !== "boolean" || !Array.isArray(data.reservations) || !data.reservations.every(validReservation) ||
-    (data.segment !== undefined && typeof data.segment !== "string"))
+    (data.segment !== undefined && typeof data.segment !== "string") || !validReviews(data.reviews ?? []))
     throw new Error("Invalid daily queue state; reconcile before dispatch");
-  return { segment: data.segment, approved: data.approved, reservations: data.reservations as Reservation[] };
+  return { segment: data.segment, approved: data.approved, reservations: data.reservations as Reservation[], reviews: (data.reviews ?? []) as Review[] };
 }
 
 /** True when this session owns the day; the run state reaches no other session. */
@@ -289,7 +292,7 @@ export function runStateSection(snapshot = false): string | null {
 
   const blockHead = `\n\n## Diary plan block (${p.diary})\n`;
   let stateText = `\n\n## Run state (${p.runState})\n${readFileSync(p.runState, "utf8")}`;
-  let block = extractBlock(readIfExists(p.diary)) ?? "";
+  let block = planViewText(readIfExists(p.diary), parseRunState(readIfExists(p.runState)));
 
   // The run state is the tail and must survive: trim the diary block first.
   let room = MAX_CHARS - head.length - stateText.length - blockHead.length - 40;
@@ -569,7 +572,7 @@ type Think = (level: ThinkingPhase) => void;
  */
 function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => string, think: Think,
   current: () => DayControl | undefined, setWatching: (watching: boolean) => void,
-  idle: () => boolean, outcome: (kind: "wake" | "suppressed") => void) {
+  idle: () => boolean, outcome: (kind: "wake" | "suppressed") => void, reconciliation: () => ReturnType<typeof reconcileQueue>) {
   let timers: ReturnType<typeof setInterval>[] = [];
   let userTurn = false;
   let backgroundWake = false;
@@ -613,6 +616,7 @@ function registerWatch(pi: ExtensionAPI, getUi: () => Ui, getSession: () => stri
     holdsLock,
     v2: () => current()?.mode === "v2",
     idle,
+    reconciliation,
     suppressed: () => outcome("suppressed"),
     lidAndGraphics,
     wake: (t) => send(t, true),
@@ -824,6 +828,7 @@ export default function daily(pi: ExtensionAPI) {
     catch { ui?.notify?.("Daily outcome not recorded", "warning"); }
   };
   let reservations: Reservation[] = [];
+  let reviews: Review[] = [];
   let observedPlan = "";
   const shown = new Map<string, { key: string; revision: string; card: string }>();
   let approved = false;
@@ -838,11 +843,13 @@ export default function daily(pi: ExtensionAPI) {
   const pendingVerified = new Map<string, string[]>(); // toolCallId -> guarded diary tick keys
   const saveQueue = () => {
     if (!active) return;
-    pi.appendEntry("daily-queue", { date: active.date, session, segment: active.segment, approved, reservations });
+    pi.appendEntry("daily-queue", { date: active.date, session, segment: active.segment, approved, reservations, reviews });
   };
-  const queue = (pool: string[] = [], checkPlan = false) => {
+  let lastPool: string[] = [];
+  const queue = (pool: string[] = lastPool, checkPlan = false) => {
+    if (pool.length) lastPool = pool;
     const q = readQueue(paths(), session, pool, reservations, active?.mode === "v1" || approved, [...gates], config,
-      active?.mode, checkPlan ? observedPlan : undefined);
+      active?.mode, checkPlan ? observedPlan : undefined, reviews);
     if (JSON.stringify(q.reservations) !== JSON.stringify(reservations)) {
       reservations = q.reservations;
       saveQueue();
@@ -908,6 +915,7 @@ export default function daily(pi: ExtensionAPI) {
     shown.clear();
     // Jobs survive profile switches. Only advice and approval are segment-specific.
     reservations = restored?.reservations ?? [];
+    reviews = restored?.reviews ?? [];
     if (mode === "v2") {
       approved = !!restored && restored.segment === control.segment && restored.approved;
       saveQueue();
@@ -1053,6 +1061,24 @@ export default function daily(pi: ExtensionAPI) {
     void pi.sendUserMessage(`/run-day ${UPDATE_ARGS}`, { expandPromptTemplates: true, deliverAs: "followUp" });
   });
 
+  pi.registerCommand("daily-review", {
+    description: "Release a finished/stale or verified unlaunched review reservation: /daily-review release <call-or-id>",
+    handler: async (args, ctx) => {
+      try {
+        current();
+        if (!ownsDay(session) || reconcile || selecting) throw new Error("Reconcile day ownership first");
+        const [verb, id, extra] = args.trim().split(/\s+/);
+        const r = reviews.find(r => r.call === id || r.id === id);
+        if (verb !== "release" || !id || extra || !r) throw new Error("usage: /daily-review release <call-or-id>");
+        if (r.id ? !readExit(r.id) : listAgents().some(a => a.owner_session === session && a.label.toLowerCase() === r.label))
+          throw new Error("Review job exists or is uncertain; reconcile its ID, never release a running job");
+        reviews = reviews.map(h => h === r ? { ...h, consumed: true } : h);
+        saveQueue();
+        ctx.ui.notify("Review reservation released; no result applied and no job stopped", "info");
+      } catch (error) { ctx.ui.notify(String(error), "warning"); }
+    },
+  });
+
   // Manual consultation commands: `consult` arms one planner launch for a key (the parent
   // may also auto-launch on an explicit trigger in an active user turn); `adopt`/`reject`
   // record the user's decision on delivered advice; `cancel` clears an uncertain launch.
@@ -1110,7 +1136,7 @@ export default function daily(pi: ExtensionAPI) {
       }
     },
   });
-  const watch = registerWatch(pi, () => ui, () => session, think, current, setWatching, () => queue().idle, outcome);
+  const watch = registerWatch(pi, () => ui, () => session, think, current, setWatching, () => queue().idle, outcome, () => queue());
 
   // Every session's questions go to the decisions deck (ask.ts, mod/ask.ts); subagents ask nobody.
   let followupTimer: ReturnType<typeof setInterval> | undefined;
@@ -1239,6 +1265,8 @@ export default function daily(pi: ExtensionAPI) {
   };
   const readQueueSection = (ctx: ExtensionContext) => {
     return queueText(queue(liveModels(ctx))) +
+      `\nReview lane: ${reviews.filter(r => !r.consumed).length}/${REVIEW_CAP} reserved (independent of work slots).` +
+      reviews.filter(r => !r.consumed).map(r => `\n${r.label}: ${r.id ? `${r.id}${readExit(r.id) ? " finished; read subagent_result" : " outstanding"}` : "launch uncertain; reconcile, never retry"}`).join("") +
       `\nPlanner advice: ${advice.consultations}/${CONSULT_CAP} consultations today; planner ${liveModels(ctx).includes(config.planner) ? `${config.planner} available` : `${config.planner} unavailable (affected question parked)`}. Advice is not approval; a fallback model is never planner advice.`;
   };
 
@@ -1341,6 +1369,25 @@ export default function daily(pi: ExtensionAPI) {
         if (event.isError) gates.delete(mr); else gates.add(mr);
       }
     }
+    const review = reviews.find(r => event.toolName === "subagent" ? r.call === event.toolCallId : r.id === (event.input as { id?: string })?.id);
+    if (review && event.toolName === "subagent_result") {
+      if (!event.isError && review.id && readExit(review.id) && !review.consumed) {
+        reviews = reviews.map(r => r === review ? { ...r, consumed: true } : r);
+        saveQueue();
+      }
+      return;
+    }
+    if (review && event.toolName === "subagent") {
+      const id = (event.details as { id?: string })?.id;
+      if (event.isError && !review.id) reviews = reviews.filter(r => r !== review);
+      else if (!event.isError && !review.id && id && /^[\w-]+$/.test(id) &&
+        !reviews.some(r => r.id === id) && !reservations.some(r => r.id === id)) {
+        reviews = reviews.map(r => r === review ? { ...r, id } : r);
+        outcome("dispatch");
+      } else return;
+      saveQueue();
+      return;
+    }
     if (event.toolName === "subagent" && event.isError) {
       // A synchronous tool error is known-not-launched (no job exists): release the
       // reservation/consultation created at tool_call so the key/question is not wedged.
@@ -1430,7 +1477,7 @@ export default function daily(pi: ExtensionAPI) {
       if (delivered.action !== "delivered") { outcome(delivered.action === "rejected" ? "rejected" : "stale"); return stale(delivered.reason); }
       return part;
     };
-    if (active.mode === "v1" && !reservations.length) {
+    if (active.mode === "v1" && !reservations.length && !reviews.length) {
       const content = m.content.split(/\n\n(?=\[pi-sub\] #)/).map(part => advicePart(part) ?? part).join("\n\n");
       return content !== m.content ? { message: { ...m, content } } : undefined;
     }
@@ -1439,10 +1486,12 @@ export default function daily(pi: ExtensionAPI) {
       const advised = advicePart(part);
       if (advised !== undefined) return advised;
       const id = /\nresult: .*\/([\w-]+)\/result\.md[ \t]+activity: .*\/events\.jsonl(?:\r?\n)?$/.exec(part)?.[1];
-      if (!id || active?.mode === "v1" && !reservations.some(h => h.id === id)) return part;
+      if (!id || active?.mode === "v1" && !reservations.some(h => h.id === id) && !reviews.some(r => r.id === id)) return part;
       try {
         current();
-        if (resultCurrent(queue(), id)) return part;
+        const q = queue();
+        const review = reviews.find(r => r.id === id);
+        if (review ? reviewCurrent(q, review) : resultCurrent(q, id)) return part;
       } catch { /* report remains on disk for reconciliation */ }
       outcome("stale");
       return `[pi-sub] ${id}: stale or unmatched completion; reconcile IDs, do not apply or relaunch.`;
@@ -1450,7 +1499,9 @@ export default function daily(pi: ExtensionAPI) {
     if (content !== m.content) return { message: { ...m, content } };
   });
 
+  const rejectedCalls = new Set<string>();
   pi.on("tool_call", (event, ctx) => {
+    const verdict = (() => {
     const rawPath = String((event.input as { path?: unknown })?.path ?? "");
     const targetPath = rawPath.startsWith("~/") ? join(process.env.HOME ?? "", rawPath.slice(2)) : rawPath;
     const p = paths();
@@ -1494,7 +1545,8 @@ export default function daily(pi: ExtensionAPI) {
       }
     }
     const resultId = (event.input as { id?: string })?.id;
-    const guardedResult = event.toolName === "subagent_result" && (active?.mode === "v2" || active && reservations.some(h => h.id && h.id === resultId));
+    const guardedResult = event.toolName === "subagent_result" && (active?.mode === "v2" ||
+      active && (reservations.some(h => h.id && h.id === resultId) || reviews.some(r => r.id && r.id === resultId)));
     if ((active || reloadError || selectionFailed || missingMarker) && (event.toolName === "subagent" || event.toolName === "subagent_stop" || guardedResult)) {
       if (reconcile || selecting) return { block: true, reason: "Reconcile the profile switch before changing jobs" };
       try {
@@ -1541,8 +1593,7 @@ export default function daily(pi: ExtensionAPI) {
           saveAdvice();
           if (consulted.action === "reuse" && consulted.record?.advice)
             return { block: true, reason: `Unchanged planner advice reused, no new consultation: ${consulted.record.advice.slice(0, 1200)}` };
-          if (["blocked", "flagged"].includes(consulted.action)) outcome("rejected");
-          return { block: true, reason: consulted.reason };
+                    return { block: true, reason: consulted.reason };
         }
         const control = current();
         if (control && event.toolName !== "subagent_stop") {
@@ -1577,7 +1628,8 @@ export default function daily(pi: ExtensionAPI) {
             q = queue(legacy ? [] : liveModels(ctx), event.toolName === "subagent");
           }
           if (event.toolName === "subagent_result") {
-            if (resultCurrent(q, input.id)) return;
+            const review = reviews.find(r => r.id === input.id);
+            if (review ? reviewCurrent(q, review) : resultCurrent(q, input.id)) return;
             outcome("stale");
             return { block: true, reason: "Stale result; reconcile current ownership, revision and IDs" };
           }
@@ -1585,6 +1637,12 @@ export default function daily(pi: ExtensionAPI) {
             `${ctx.model?.provider}/${ctx.model?.id}` !== config.orchestrator ||
             !ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === config.orchestrator)))
             return { block: true, reason: "Check v2 watcher, ownership and parent model" };
+          if (!legacy && (label.startsWith("review:") || !["worker", "researcher"].includes(input.role))) {
+            if (reservations.some(r => r.call === event.toolCallId)) throw new Error("Duplicate daily call ID");
+            reviews = [...reviews, reserveReview(q, reviews, event.toolCallId, input, liveModels(ctx))];
+            saveQueue();
+            return;
+          }
           const next = q.eligible[0];
           const approach = legacy && next?.route === "ticket" && !next.run?.stage && label === `${next.key}-approach` && input.role === "researcher";
           if (!next || (!approach && (next.label.toLowerCase() !== label || next.role !== input.role)) ||
@@ -1630,5 +1688,25 @@ export default function daily(pi: ExtensionAPI) {
       return; // a throwing guard must never block an unrelated edit
     }
     return reason ? { block: true, reason } : undefined;
+    })();
+    if (event.toolName === "subagent" && event.toolCallId) {
+      if (verdict?.block) {
+        if (!rejectedCalls.has(event.toolCallId)) {
+          rejectedCalls.add(event.toolCallId);
+          if (rejectedCalls.size > 500) rejectedCalls.delete(rejectedCalls.values().next().value!);
+          outcome("rejected");
+        }
+      } else rejectedCalls.delete(event.toolCallId);
+    }
+    return verdict;
+  });
+  pi.on("tool_execution_end", event => {
+    // Later guards can block an admitted call; Pi skips tool_result for these.
+    if (event.toolName !== "subagent" || !event.isError || event.durationMs !== undefined || !event.toolCallId || rejectedCalls.has(event.toolCallId)) return;
+    rejectedCalls.add(event.toolCallId);
+    outcome("rejected");
+    const before = reviews.length;
+    reviews = reviews.filter(r => r.call !== event.toolCallId || !!r.id);
+    if (before !== reviews.length) saveQueue();
   });
 }

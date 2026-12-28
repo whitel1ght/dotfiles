@@ -9,6 +9,7 @@ export type Item = {
   evidence: string
   line: string
   index: number
+  children?: string[]
 }
 
 export type RunItem = {

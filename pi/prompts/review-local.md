@@ -105,7 +105,12 @@ runs them in parallel; there is no workflow form. Every call uses the lens's rol
 read-only file in `~/.pi/agent/agents/`: `security-compliance-reviewer`, `prod-readiness`,
 `vue-expert`, …; plain `reviewer` when no specialist fits), an explicit live-list `model`,
 and `cwd` set to the first MR's worktree (reviewers read absolute paths, so one cwd is
-enough). Record each returned agent id against its lens. Use this short `task`; do not
+enough). In a v2 day session, use `label: review:<plan-key>:<lens>` (multiple plan targets:
+`review:<key>+<key>:<lens>`). Six review slots are independent of ticket/work slots; never substitute
+a worker when the panel is blocked. Use the exact existing specialist and its agent-file tools and
+instructions; an unavailable specialist is an explicit blocker, not permission for a generic substitute.
+Record each returned agent id against its lens, not in ticket `agent=`/`round=` fields. Read finished
+results with `subagent_result` to release review reservations. Use this short `task`; do not
 inline the brief:
 
 > Read `$RUN/brief.md` (your review instructions) and `$RUN/context.md` (the change).

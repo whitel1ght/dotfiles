@@ -173,7 +173,7 @@ test("Pi replay: inert dry, trusted go, simultaneous launches, duplicate callbac
   assert.equal(a.handlers.message_end(wake), undefined);
   writeFileSync(diary, fixture.diary.replace("fix", "changed"));
   assert.doesNotMatch(a.handlers.message_end(wake).message.content, /secret report/);
-  assert.deepEqual(outcomes.map(o => o.kind), ["dispatch", "wake", "wake", "stale"]);
+  assert.deepEqual(outcomes.map(o => o.kind), ["rejected", "rejected", "rejected", "rejected", "dispatch", "rejected", "wake", "wake", "stale"]);
   assert.ok(outcomes.every(o => o.segment && Object.keys(o).length === 2));
   await a.input("/run-day --v1");
   assert.ok(a.call("P1").block);

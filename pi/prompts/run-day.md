@@ -77,6 +77,35 @@ written.
   specific idle reason. User edits invalidate stale pending actions and decisions: re-read and
   re-evaluate before acting on them, without inferring cancellation of running work or decisions.
 
+## V2 review lane and plan reconciliation
+
+The goal is to complete **every actionable item in today's plan**, not merely keep workers busy.
+After reports, answered decisions and relevant events, reconcile every `daily_queue` disposition.
+Missing triage/stage/evidence, `needs_you`, `class=me/wait`, an invalid wait or a due check is not a
+completed disposition: do the next safe step or record the real blocker, owner and observable event
+or `check=YYYY-MM-DD`. Confirm user blocks against the decisions deck; never invent a deferral,
+dismiss an item, or count waiting as done. A closed diary marker wins: clear stale `waiting`/`check`
+from its main-owned run row without reopening it, changing ownership or dropping outstanding IDs.
+The existing watcher sends at most three reconciliation nudges per revision, ten minutes apart,
+and twelve per day; the last explicitly reports stranded work. Resolve the cause, not the counter.
+No new end-day gate is added. A valid future/observable wait stays quiet.
+
+For `/review-local`, use its existing panel and the **exact named specialist roles**, each with its
+agent file's own instructions and tools. Never replace the panel with a worker. In v2 label each
+call `review:<plan-key>:<lens>` (multiple targets: `review:<key>+<key>:<lens>`), with an explicit live
+model. There are **six independent review slots**; saturated work slots cannot block reviews and
+reviewers never consume `max_agents`. Ownership, priority, pause, plan revision and planner gates
+still apply. Do not write reviewer IDs into ticket `agent=`/`round=` fields. Read finished results
+with `subagent_result` to release their review slots; duplicate callbacks never launch twice.
+An uncertain launch remains reserved across reload; reconcile it rather than retrying. For a
+finished stale job or a verified unlaunched call, `/daily-review release <call-or-id>` releases only
+the reservation, never stops a job or applies its result. The day allows at most 100 review calls.
+
+Summaries and `day-plan --view`/`day-status` show a separate **Waiting** subsection with each reason
+and next trigger, retaining the original text, IDs, children and relative order. This is display-only:
+never move diary source rows; dispatch still follows the original plan. List actionable/reconcile
+items separately before Waiting, and never describe the unfinished plan as complete.
+
 ## Write rules
 
 - Subagents never write `~/wiki`, except `~/wiki/work/system/` and `~/wiki/tools/` when they change one of
@@ -666,8 +695,10 @@ It sorts the events the way Claude Code's daily plugin does (same code), and sen
   their content (frontmatter included), capped at 1,000 chars per file and 4,000 total. A
   truncated or omitted file ends with `[+N chars: <filename>]` (N remaining chars); open that
   full file only when the marker appears.
-- `[daily-idle] no agent running: run Keep busy of /run-day (section 11).` once per idle stretch,
-  after 10 minutes with no agent outstanding and no turn running.
+- `[daily-idle] no agent running: run Keep busy of /run-day (section 11).` once per idle stretch
+  in v1, after 10 minutes with no agent outstanding and no turn running. In v2 the same watcher
+  sends `[daily-idle] Plan reconciliation …` for stranded actionable/reconcile dispositions
+  (at most three per revision, ten minutes apart, twelve per day); valid waits stay quiet.
 - A notice (not a message) when event checks start failing, and again when they work again.
 
 On every wake — a watcher message or a `[pi-sub]` agent report — process the fresh inbox
@@ -709,7 +740,7 @@ Then:
 - Parking an item: record why in `waiting=` and, when the watcher cannot observe it (`decision`, `external-session`, `human-response`, `scheduled`, `release`), the date to look again in `check=YYYY-MM-DD`. Observable waits (`approval`, `merge`, `pipeline`) need no `check`: the event wake names them. Do not poll an item whose `check` is later than today; drop both fields when it resumes.
 - GitLab or Jira unavailable (5xx, timeout, connection refused; not 401/403/404) → no retry. Park the item with `waiting=scheduled`, `check=` tomorrow and `day-agent note <key> blocked "<service> down"`, run `wait-for <service> --detach --key <KEY>` (no-op if one is waiting) and move on. A sub-agent that hits it reports back; park its item the same way and set its `agent=` or `round=` to `-` (step 3). An item parked this way whose `wait-for` lock (`~/.local/state/wait-for/<service>.lock`, a pid that is a running `wait-for`) is gone was given up on: treat it as `gave up` (`needs_you=yes`, `day-agent note <key> blocked "<service> down"`).
 - `inbox: N new` → step 7.
-- `[daily-idle] no agent running: …` → step 11.
+- `[daily-idle] …` → step 11; reconcile the named dispositions or complete the next action, never dismiss or defer without the user's word.
 - `[daily-plan] <N> new plan line…` (between turns, once per line with no run-state line) → step 11.
 - `[daily-slack] check <N>/20: run /slack-check.` (between turns, from 15:00 local time every 20 min, 20 checks, the last at 21:20) → follow `/slack-check` (`~/projects/dotfiles/pi/prompts/slack-check.md`): it ticks plan lines whose Slack message the user has sent and puts new requests on the plan.
 
@@ -822,7 +853,9 @@ is deferred, what needs the user.
 
 While any item is `[ ]` or `[/]`, never say the queue is clear, nothing is left, or the day is
 done (2026-11-05, D-407: the session said "the queue is clear" with four tickets and their release
-steps open). When agents have nothing to do, say so and then list what is open, in plan order:
+steps open). When agents have nothing to do, say so and then list what is open: list actionable
+or reconcile items first, then a separate **Waiting** subsection in source order with each item's
+reason and next trigger; preserve the original text, IDs and children; waiting is not done.
 `Agents have nothing to do; open:`, one line per open item with its unticked children
 joined by `;`, the MR links per the rule above. Only a merge or direct communication with a teammate
 is called the user's: an item waiting on a pipeline, a deploy, a decision or another person

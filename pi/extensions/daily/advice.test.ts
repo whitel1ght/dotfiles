@@ -295,11 +295,12 @@ test("v2 replay: armed planner consultation, fallback rejected, valid advice ado
   assert.doesNotMatch(lateWake.message.content, /recommendation/);
   assert.match(lateWake.message.content, /rollback/);
   assert.deepEqual(outcomes.filter(k => ["consult", "adopted", "rejected", "stale"].includes(k)),
-    // unarmed refused, Q1 consult + fallback rejected, Q2 adopted, failed planner rejected +
-    // retry/release/relaunch, Alpha/Beta by id adopted, third stale, fourth after rollback
+    // unarmed refused, Q1 consult + duplicate + fallback rejected, Q2 adopted, failed planner
+    // rejected + retry/release/relaunch, Alpha/Beta by id adopted with duplicate/reuse launches
+    // rejected, third stale, fourth after rollback
     ["rejected", "consult", "rejected", "rejected", "consult", "adopted",
-     "consult", "rejected", "consult", "consult", "consult", "consult", "adopted",
-     "consult", "stale", "consult"]);
+     "consult", "rejected", "consult", "consult", "consult", "consult",
+     "rejected", "rejected", "adopted", "consult", "rejected", "stale", "consult"]);
 
   // Consultation cap is per day: rollback to a new v2 segment keeps the count (8 spent
   // above: Q1, Q2, Failed x2 net after release-refund, Alpha, Beta, Third, Fourth), records dropped.

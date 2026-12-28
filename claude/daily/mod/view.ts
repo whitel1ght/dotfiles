@@ -1,4 +1,5 @@
-import { ticketKey, UNPLANNED } from './diary.ts'
+import { extractBlock, mrKeysOf, parseItems, ticketKey, UNPLANNED } from './diary.ts'
+import { itemKey } from './agentfile.ts'
 import type { AgentLite, Item, PanelGroup, Row, RunItem } from './types.ts'
 
 const LIVE = new Set(['pending', 'running', 'waiting'])
@@ -12,10 +13,62 @@ function byKey(agents: AgentLite[], key: string): AgentLite | null {
   return hits.find(a => LIVE.has(a.status)) ?? hits[0] ?? null
 }
 
+export function runForItem(item: Item, runs: RunItem[]): RunItem | null {
+  const mr = mrKeysOf(item.line)[0]
+  const keys = [ticketKey(item.text), itemKey(item), mr?.replaceAll('-', '').replace('!', '-')]
+    .filter(Boolean).map(k => k!.toLowerCase())
+  return runs.find(r => keys.includes(r.key.toLowerCase())) ?? null
+}
+
+export function waitingReason(item: Item, run: RunItem | null): string {
+  if (!' /!'.includes(item.marker) || !run) return ''
+  if (run.owner.startsWith('external:')) return run.owner
+  if (run.agent || run.round) return ''
+  return run.waiting || (run.needsYou || run.cls === 'me' ? 'user action' : run.cls === 'wait' ? 'unspecified wait' : '')
+}
+
+export function waitingTrigger(run: RunItem): string {
+  if (run.check) return `check ${run.check}`
+  if (['approval', 'merge', 'pipeline'].includes(run.waiting)) return `${run.waiting} event`
+  if (run.owner.startsWith('external:')) return 'handoff inbox'
+  if (!run.waiting && (run.needsYou || run.cls === 'me')) return 'user decision'
+  return 'trigger missing — reconcile'
+}
+
+/** A display projection only: keep each parent and its children byte-for-byte, in source order. */
+export function planView(md: string, runs: RunItem[]) {
+  const lines = (extractBlock(md) ?? '').split('\n')
+  const items = parseItems(md)
+  let cursor = 0
+  return items.map(item => {
+    const start = lines.indexOf(item.line, cursor)
+    cursor = start + 1
+    let end = start + 1
+    while (end < lines.length && (/^[ \t]/.test(lines[end]) || !lines[end].trim())) end++
+    while (end > start + 1 && !lines[end - 1].trim()) end--
+    const run = runForItem(item, runs)
+    const reason = waitingReason(item, run)
+    return { item, line: item.line, children: lines.slice(start + 1, end), reason,
+      trigger: reason && run ? waitingTrigger(run) : '', group: reason ? 'Waiting' : item.group }
+  })
+}
+
+export function planViewText(md: string, runs: RunItem[]): string {
+  const rows = planView(md, runs)
+  const out: string[] = []
+  let group: string | undefined
+  for (const r of [...rows.filter(r => !r.reason), ...rows.filter(r => r.reason)]) {
+    if (r.group !== group) { group = r.group; out.push(`\n**${group || 'Plan'}**`) }
+    out.push(r.line, ...r.children)
+    if (r.reason) out.push(`  Waiting: ${r.reason}; next: ${r.trigger}`)
+  }
+  return out.join('\n')
+}
+
 export function joinRows(items: Item[], runs: RunItem[], agents: AgentLite[]): Row[] {
   return items.map(item => {
     const key = ticketKey(item.text)
-    const run = key ? (runs.find(r => r.key === key) ?? null) : null
+    const run = runForItem(item, runs)
     const agent = run
       ? (agents.find(a => run.agent !== '' && a.id === run.agent) ?? byKey(agents, run.key))
       : null
@@ -42,8 +95,10 @@ export function statusLine(rows: Row[], inbox = 0): string {
 }
 
 export function panelGroups(rows: Row[]): PanelGroup[] {
-  const names = [...new Set(rows.map(r => r.item.group))]
+  const groupOf = (r: Row) => waitingReason(r.item, r.run) ? 'Waiting' : r.item.group
+  const names = [...new Set(rows.map(groupOf))]
   names.sort((a, b) => {
+    if (a === 'Waiting' || b === 'Waiting') return a === b ? 0 : a === 'Waiting' ? 1 : -1
     const ia = ORDER.indexOf(a)
     const ib = ORDER.indexOf(b)
     return (ia < 0 ? ORDER.length : ia) - (ib < 0 ? ORDER.length : ib)
@@ -51,18 +106,23 @@ export function panelGroups(rows: Row[]): PanelGroup[] {
   return names.map(group => ({
     group: group || 'Other',
     rows: rows
-      .filter(r => r.item.group === group)
-      .map(r => ({
-        marker: r.item.marker,
-        text: r.item.text.replace(/\s*<!-- p\d+ -->\s*$/, ''),
-        needsYou: r.needsYou,
-        badges: [
-          ...(r.running ? [`${ICON.running} running`] : []),
-          ...(r.needsYou ? [`${ICON.needsYou} needs you`] : []),
-          ...(r.run && r.run.owner.startsWith('external:') ? [`${ICON.withYou} with you`] : []),
-          ...(r.run && r.run.mrs.length > 0 ? [r.run.mrs[0]] : []),
-        ],
-      })),
+      .filter(r => groupOf(r) === group)
+      .map(r => {
+        const waiting = waitingReason(r.item, r.run)
+        return {
+          marker: r.item.marker,
+          text: waiting ? [r.item.line.slice(6), ...(r.item.children ?? [])].join('\n') :
+            r.item.text.replace(/\s*<!-- p\d+ -->\s*$/, ''),
+          needsYou: r.needsYou,
+          badges: [
+            ...(waiting && r.run ? [`waiting: ${waiting}; next: ${waitingTrigger(r.run)}`] : []),
+            ...(r.running ? [`${ICON.running} running`] : []),
+            ...(r.needsYou ? [`${ICON.needsYou} needs you`] : []),
+            ...(r.run && r.run.owner.startsWith('external:') ? [`${ICON.withYou} with you`] : []),
+            ...(r.run && r.run.mrs.length > 0 ? [r.run.mrs[0]] : []),
+          ],
+        }
+      }),
   }))
 }
 

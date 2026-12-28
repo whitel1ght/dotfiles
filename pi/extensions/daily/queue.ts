@@ -17,8 +17,23 @@ export type QueueInput = {
 type Candidate = {
   key: string; route: Route; label: string; role: "worker" | "researcher"; model: string | undefined;
   revision: string; blocked: string; reason: string; actionBlock: string; aliases: string[]; run: Row | undefined; text: string;
+  closed: boolean;
 };
 export type Queue = ReturnType<typeof reconcileQueue>;
+
+export function closedRunKeys(diary: string, runs: readonly { key: string; cls: string }[] = []): Set<string> {
+  const keys = new Set<string>();
+  for (const item of parseItems(diary)) {
+    if (" /!".includes(item.marker)) continue;
+    const ticket = ticketKey(item.text);
+    const [mr] = mrKeysOf(item.line);
+    const reviewKey = mr ? mr.replaceAll("-", "").replace("!", "-").toLowerCase() : "";
+    const review = !ticket || /^review\b/i.test(item.text) || runs.some(r => r.key === reviewKey && r.cls === "review");
+    for (const key of [ticket, itemKey(item), review ? reviewKey : "", review ? mr : ""])
+      if (key) keys.add(key.toLowerCase());
+  }
+  return keys;
+}
 
 const routes: readonly Route[] = ["ticket", "approach", "review", "round", "child"];
 export function validReservation(value: unknown): value is Reservation {
@@ -185,7 +200,8 @@ export function reconcileQueue(input: QueueInput) {
     !stateRows.parsed.every(r => r.valid) || !preRows.parsed.every(r => r.valid) ||
     pre.some(r => !r.owner.startsWith("external:")) || provisional && !pre.length ||
     new Set(ids).size !== ids.length || reservationError) error = "reconcile malformed state or duplicate IDs";
-  const due = recheckDue(runs.filter(r => r.valid), today);
+  const closedKeys = closedRunKeys(diary, runs);
+  const due = recheckDue(runs.filter(r => r.valid && !closedKeys.has(r.key)), today);
   let unclassified = false;
   const candidates: Candidate[] = plan.map(({ item, aliases, key, matches, open }) => {
     const [run] = matches;
@@ -226,7 +242,7 @@ export function reconcileQueue(input: QueueInput) {
     if (!blocked && unclassified) blocked = "triage earlier line";
     if (!blocked && !model && input.mode !== "v1") blocked = "no live worker";
     if (open && !side && (!run || ambiguous || blocked === "classify simple or approach")) unclassified = true;
-    return { key, route, label, role, model, revision, blocked, reason, actionBlock, aliases, run, text: item.text };
+    return { key, route, label, role, model, revision, blocked, reason, actionBlock, aliases, run, text: item.text, closed: !open };
   });
   // Keep busy order: queued items in plan order, then open children in plan order.
   const ordered = candidates.filter(c => !c.blocked).sort((a, b) => Number(a.route === "child") - Number(b.route === "child"));
@@ -236,10 +252,35 @@ export function reconcileQueue(input: QueueInput) {
     if (!c.blocked.startsWith("waiting ") || !c.run || !waits.has(c.run.waiting)) return false;
     const checkOk = c.run.check === "" || validDate(c.run.check);
     if (!checkOk) return false;
-    return observableWaits.has(c.run.waiting) || c.run.check !== "";
+    return !due.some(d => d.key === c.key) && (observableWaits.has(c.run.waiting) || c.run.check !== "");
   };
   const idle = !error && !due.length && !occupied.size && !openChild(block ?? "") && candidates.every(c => c.reason !== "reservation conflict" && settled(c));
-  return { error, candidates, eligible, reservations, due, free, idle, external: [...external].sort(), occupied: occupied.size, pauseAll: pauseRaw === "all" };
+  const holdFor = (c: Candidate) => reservations.find(h => !h.recorded &&
+    (h.key.toLowerCase() === c.key.toLowerCase() || c.aliases.some(k => k.toLowerCase() === h.key.toLowerCase())));
+  const dispositions = candidates.map(c => {
+    if (c.closed) {
+      if (c.run?.waiting || c.run?.check)
+        return { key: c.key, kind: "reconcile", reason: "closed diary; clear stale waiting/check (do not reopen)" };
+      const closedHold = holdFor(c);
+      if (closedHold) return { key: c.key, kind: "reconcile", reason: `reservation ${closedHold.id || "launch uncertain"}; reconcile, do not retry` };
+      return { key: c.key, kind: "closed", reason: "closed" };
+    }
+    const hold = holdFor(c);
+    if (hold) return { key: c.key, kind: "reconcile", reason: `reservation ${hold.id || "launch uncertain"}; reconcile, do not retry` };
+    const kind = c.blocked === "outstanding" ? "outstanding" : settled(c) ? "waiting" : "actionable";
+    return { key: c.key, kind, reason: c.blocked || "dispatch next" };
+  });
+  for (const hold of reservations.filter(h => !h.recorded)) {
+    if (dispositions.some(d => d.key.toLowerCase() === hold.key.toLowerCase())) continue;
+    dispositions.push({ key: hold.key, kind: "reconcile", reason: `reservation ${hold.id || "launch uncertain"}; reconcile, do not retry` });
+  }
+  const pendingActions = dispositions.filter(d => d.kind === "actionable" || d.kind === "reconcile");
+  const goal = { closed: dispositions.filter(d => d.kind === "closed").length,
+    waiting: dispositions.filter(d => d.kind === "waiting").length,
+    outstanding: dispositions.filter(d => d.kind === "outstanding").length, pending: pendingActions.length };
+  const revision = digest(JSON.stringify([error, dispositions, candidates.map(c => [c.key, c.revision]), free]));
+  return { error, candidates, eligible, reservations, due, free, idle: idle && !pendingActions.length, dispositions, pendingActions, goal, revision,
+    external: [...external].sort(), occupied: occupied.size, pauseAll: pauseRaw === "all" };
 }
 
 export function queueText(q: Queue, dry = false) {
@@ -252,7 +293,9 @@ export function queueText(q: Queue, dry = false) {
   const pending = q.reservations.filter(h => !h.recorded).map(h => `Reconcile ${h.key}: ${h.id || "launch uncertain"}; do not retry`);
   const next = q.eligible.map(c => lines[q.candidates.indexOf(c)]);
   const blocked = lines.filter((_, i) => !q.eligible.includes(q.candidates[i]));
-  return [`v2 queue: ${q.free} free; ${q.occupied} reserved. ${q.error}`.trimEnd(), ...pending,
+  return [`v2 queue: ${q.free} free; ${q.occupied} reserved. ${q.error}`.trimEnd(),
+    `Plan: ${q.goal.closed} closed; ${q.goal.outstanding} outstanding; ${q.goal.waiting} waiting (not done); ${q.goal.pending} need action/reconciliation.`,
+    ...q.pendingActions.map(d => `Action ${d.key}: ${d.reason}`), ...pending,
     ...(dry ? lines : [...next, ...blocked.slice(0, 6)])].join("\n");
 }
 

@@ -148,7 +148,7 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   assert.ok(a.call("ECFX-63", "worker", v2Defaults.worker, "call-3").block, "cap reached");
   a.result("call-1", "jobA"); a.result("call-1", "jobA");
   a.result("call-2", "jobB"); a.result("call-2", "jobB");
-  assert.deepEqual(slice(0), ["dispatch", "dispatch"], "duplicate callbacks dispatch zero extra");
+  assert.deepEqual(slice(0), ["rejected", "rejected", "rejected", "dispatch", "dispatch"], "blocked launches rejected; duplicate callbacks dispatch zero extra");
   assert.deepEqual(ticketDispatches, ["ECFX-60-approach", "ECFX-61"]);
 
   // Current completion passes; after the diary line changes it is stale, and a
@@ -159,7 +159,7 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   writeDiary(diary0.replace("gated fix", "changed fix"));
   assert.doesNotMatch(a.h.message_end(jobAWake).message.content, /result\.md/);
   assert.ok(a.boot("subagent_result", { id: "jobA" }).block);
-  assert.deepEqual(slice(2), ["wake", "wake", "stale", "stale"]);
+  assert.deepEqual(slice(5), ["wake", "wake", "stale", "stale"]);
   writeDiary(diary0); // evidence restored before the slot frees
 
   // Interrupt promotion (pure queue): a running approach holds the slot; once the
@@ -194,7 +194,7 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   assert.equal(idleWatcher.checkBusy(1, { turnRunning: false, userWrote: false }), null);
   assert.equal(idleWatcher.checkBusy(600001, { turnRunning: false, userWrote: false }), null);
   assert.equal(sentWakes, 1, "known no-op idle sends no wake");
-  assert.equal(kinds().length, 6, "pure watcher checks emit no live outcomes");
+  assert.equal(kinds().length, 9, "pure watcher checks emit no live outcomes");
 
   // Slots free (finished exits on disk), diary reordered with a priority lock:
   // ECFX-63 jumps the queue and dispatches next.
@@ -211,7 +211,7 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   assert.equal(a.call("ECFX-63", "worker", v2Defaults.worker, "call-3"), undefined);
   a.result("call-3", "jobC");
   assert.deepEqual(ticketDispatches, ["ECFX-60-approach", "ECFX-61", "ECFX-63"]);
-  assert.deepEqual(slice(6), ["dispatch"]);
+  assert.deepEqual(slice(9), ["dispatch"]);
 
   // Advice: unarmed launch after agent_end refused, armed planner launch goes stale when
   // evidence changes mid-consultation, and a DeepSeek fallback reply is never planner advice.
@@ -240,10 +240,10 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   assert.deepEqual(slice(from), ["rejected", "consult", "rejected", "wake", "stale", "consult", "wake", "rejected"]);
 
   // Hand-counted live ledger for the whole v2 segment.
-  const hand = { handoff: 0, dispatch: 3, wake: 4, stale: 3, consult: 2, rejected: 3 };
+  const hand = { handoff: 0, dispatch: 3, wake: 4, stale: 3, consult: 2, rejected: 6 };
   const counted = Object.fromEntries(Object.entries(hand).map(([k]) => [k, kinds().filter(x => x === k).length]));
   assert.deepEqual(counted, hand);
-  assert.equal(outcomes.length, 15);
+  assert.equal(outcomes.length, 18);
   assert.ok(outcomes.every(o => o.segment === segments[0].segment && Object.keys(o).sort().join() === "kind,segment"));
   const segmentId = segments[0].segment as string;
 
@@ -259,7 +259,8 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   assert.equal(dayControl({ stateDir: root, today }, "owner")?.mode, "v1");
   const lateAdvice = b.h.message_end(b.wake("advice:ecfx-63", v2Defaults.planner, "jobQ9", "recommendation: late"), ctx);
   assert.match(lateAdvice.message.content, /do not apply/);
-  assert.equal(kinds().length, 15, "v1 records no v2 outcomes");
+  assert.equal(kinds().length, 19, "the pre-rollback blocked launch records one rejected; v1 records no further v2 outcomes");
+  const ledgerHand = { ...hand, rejected: hand.rejected + 1 };
   b.h.agent_settled(); // settles the rollback reconcile window
   assert.equal(b.call("anything"), undefined, "v1 dispatch guard back to v1 behavior, no relaunch needed");
 
@@ -296,9 +297,9 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   const jsonl = join(root, "pi-metrics", `${today}.jsonl`);
   const rows = readFileSync(jsonl, "utf8").trim().split("\n").map(l => JSON.parse(l));
   assert.deepEqual(rows.flatMap(r => r.phase ?? []), ["start", "resume", "resume", "end"]);
-  const ledgerOutcomes = Object.fromEntries(Object.keys(hand).map(k =>
+  const ledgerOutcomes = Object.fromEntries(Object.keys(ledgerHand).map(k =>
     [k, rows.filter(r => r.outcome === k).length]));
-  assert.deepEqual(ledgerOutcomes, hand, "ledger totals match the hand-counted live outcomes");
+  assert.deepEqual(ledgerOutcomes, ledgerHand, "ledger totals match the hand-counted live outcomes");
   const samples = rows.filter(r => r.phase).map(r => r.samples);
   assert.deepEqual(samples.map(s => s[0]?.windows?.[0]?.used ?? null), [40, 41, null, 3]);
   assert.equal(samples[2].length, 0, "missing source is recorded empty, not zero-filled");
@@ -330,7 +331,7 @@ test("v2 integrated replay: plan -> reservation -> dry -> dispatch -> advice -> 
   const report = JSON.parse(out);
   assert.equal(report.segments, 1);
   assert.equal(report.mixed_v1, true);
-  for (const [k, v] of Object.entries(hand)) assert.equal(report.outcomes_observed[k] ?? null, v === 0 ? null : v, k);
+  for (const [k, v] of Object.entries(ledgerHand)) assert.equal(report.outcomes_observed[k] ?? null, v === 0 ? null : v, k);
   const fiveHour = report.allowance.samples.filter((s: any) => s.window === "5-hour");
   assert.deepEqual(fiveHour.map((s: any) => s.used_pct), [40, 41, 3]);
   assert.deepEqual(fiveHour.map((s: any) => s.change_pp), [null, 1, null], "no subtraction across the reset");
