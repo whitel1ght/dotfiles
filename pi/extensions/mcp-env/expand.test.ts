@@ -33,7 +33,7 @@ function committed(): unknown {
 
 test("the committed mcp-servers.json names its secrets only as variables", () => {
   const out = expandServers(committed(), {});
-  assert.deepEqual(out.servers.map((s) => s.name), ["decisions", "mixpanel", "chrome-devtools"]);
+  assert.deepEqual(out.servers.map((s) => s.name), ["decisions", "mixpanel", "epictime", "chrome-devtools"]);
   assert.deepEqual(out.skipped, [
     { name: "slack", missing: ["SLACK_MCP_CLIENT_ID", "SLACK_MCP_CLIENT_SECRET"] },
   ]);
@@ -61,6 +61,17 @@ test("mixpanel is the Claude OAuth endpoint, deferred, with no credentials", () 
       url: "https://mcp.mixpanel.com/mcp",
       description: "Query Mixpanel product analytics",
       exposure: "deferred",
+    },
+  });
+});
+
+test("epictime is the EpicTime OAuth endpoint, with no credentials", () => {
+  const { servers } = expandServers(committed(), {});
+  assert.deepEqual(servers.find((s) => s.name === "epictime"), {
+    name: "epictime",
+    config: {
+      url: "https://time.epicmax.co/mcp",
+      description: "EpicTime: track time and read reports as you (replaces Harvest from the new year; Harvest still works until then)",
     },
   });
 });

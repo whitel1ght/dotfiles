@@ -25,6 +25,10 @@
       "description": "Query Mixpanel product analytics",
       "exposure": "deferred"
     },
+    "epictime": {
+      "url": "https://time.epicmax.co/mcp",
+      "description": "EpicTime: track time and read reports as you (replaces Harvest from the new year; Harvest still works until then)"
+    },
     "chrome-devtools": {
       "command": "npx",
       "args": [
