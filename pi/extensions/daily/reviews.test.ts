@@ -25,6 +25,7 @@ test("review admission preserves exact roles and tools, capacity, ownership, pau
   const file = join(root, specialist + ".md");
   const body = "---\ntools: read, grep, find, ls\n---\nExact security instructions";
   writeFileSync(file, body);
+  writeFileSync(join(root, "regression-reviewer.md"), "---\ntools: read, grep, find, ls\n---\nCheck before/after behavior");
   const q = reconcileQueue({ ...base, running: [{ id: "work", label: "ECFX-11" }] });
   assert.equal(q.free, 0);
   const r = reserveReview(q, [], "a", input, base.pool);
@@ -32,6 +33,10 @@ test("review admission preserves exact roles and tools, capacity, ownership, pau
   assert.equal(readFileSync(file, "utf8"), body);
   assert.ok(validReviews([r]));
   assert.ok(reviewCurrent(q, r));
+  assert.equal(REVIEW_CAP, 7);
+  const regression = reserveReview(q, [], "reg", { ...input, role: "regression-reviewer", label: "review:ecfx-11:regression-reviewer" }, base.pool);
+  assert.equal(regression.role, "regression-reviewer");
+  assert.ok(validReviews([regression]));
   assert.throws(() => reserveReview(q, [r], "b", input, base.pool), /Duplicate/);
   assert.throws(() => reserveReview(q, [r], "a", { ...input, label: "review:ecfx-11:other" }, base.pool), /Duplicate/);
   const multi = reserveReview(q, [], "multi", { ...input, label: "review:ecfx-11+ecfx-12:security" }, base.pool);
@@ -40,9 +45,15 @@ test("review admission preserves exact roles and tools, capacity, ownership, pau
   const aliasQ = reconcileQueue({ ...base, diary: diary.replace("ECFX-11 fix", "ECFX-11 fix <!-- p1 -->") });
   assert.throws(() => reserveReview(aliasQ, [], "dup-canonical", { ...input, label: "review:ecfx-11+p1:security" }, base.pool), /Duplicate/);
   assert.ok(!reviewCurrent(reconcileQueue({ ...base, diary: diary.replace("ECFX-12 fix", "ECFX-12 changed") }), multi));
-  const full = Array.from({ length: REVIEW_CAP }, (_, i) => ({ ...r, call: `c${i}`, label: `review:ecfx-11:l${i}` }));
-  assert.throws(() => reserveReview(q, full, "next", input, base.pool), /full/);
+  const six = Array.from({ length: 6 }, (_, i) => ({ ...r, call: `c${i}`, label: `review:ecfx-11:l${i}` }));
+  const seventh = reserveReview(q, six, "c6", { ...input, label: "review:ecfx-11:l6" }, base.pool);
+  assert.equal(seventh.call, "c6");
+  const seven = [...six, seventh];
+  assert.ok(validReviews(seven));
+  assert.throws(() => reserveReview(q, seven, "c7", { ...input, label: "review:ecfx-11:l7" }, base.pool), /full/);
   for (const role of ["worker", "planner", "researcher", "unknown"]) assert.throws(() => reserveReview(q, [], "a", { ...input, role }, base.pool));
+  assert.throws(() => reserveReview(q, [], "unknown-lens", { ...input, role: "unknown-lens", label: "review:ecfx-11:unknown-lens" }, base.pool), /existing review-local specialist role/);
+  assert.ok(!validReviews([{ ...r, role: "unknown-lens" }]));
   rmSync(file);
   assert.throws(() => reserveReview(q, [], "a", input, base.pool), /unknown role/);
   writeFileSync(file, body);
@@ -77,7 +88,7 @@ test("named review lifecycle: saturated work, parallel panel, result, reload, st
   Object.assign(process.env, env); delete process.env.PI_SUBAGENT;
   mkdirSync(join(root, "diary")); mkdirSync(env.PI_SUB_AGENTS_DIR);
   writeFileSync(join(root, "diary", today + ".md"), diary); writeFileSync(join(root, today + ".md"), state);
-  for (const role of [specialist, "prod-readiness", "invent-simplify-reviewer", "vue-expert", "typescript-expert", "reviewer"])
+  for (const role of [specialist, "prod-readiness", "invent-simplify-reviewer", "regression-reviewer", "vue-expert", "typescript-expert", "reviewer"])
     writeFileSync(join(env.PI_SUB_AGENTS_DIR, role + ".md"), `---\ntools: read, grep, find, ls\n---\n${role} own instructions`);
   const entries: any[] = [], outcomes: string[] = [], notices: string[] = [];
   const parent = { provider: "opencode-go", id: "deepseek-v4.1-flash" };
@@ -113,15 +124,15 @@ test("named review lifecycle: saturated work, parallel panel, result, reload, st
   assert.ok(a.call("before-watch").block);
   await a.watch();
   assert.equal(a.call("work", { ...input, role: "worker", label: "ECFX-11" }), undefined);
-  for (const [i, role] of [specialist, "prod-readiness", "invent-simplify-reviewer", "vue-expert", "typescript-expert", "reviewer"].entries()) {
+  for (const [i, role] of [specialist, "prod-readiness", "invent-simplify-reviewer", "regression-reviewer", "vue-expert", "typescript-expert", "reviewer"].entries()) {
     assert.equal(a.call(`r${i}`, { ...input, role, label: `review:ecfx-11:l${i}` }), undefined);
     a.result(`r${i}`, `review${i}`); a.result(`r${i}`, `review${i}`);
   }
-  assert.equal(outcomes.filter(k => k === "dispatch").length, 6);
+  assert.equal(outcomes.filter(k => k === "dispatch").length, 7);
   const sections: any = {};
   a.fire("before_agent_start", { systemPromptOptions: { sections } });
   assert.match(sections.daily_queue, /v2 queue: 0 free; 1 reserved/);
-  assert.match(sections.daily_queue, /Review lane: 6\/6 reserved \(independent of work slots\)/);
+  assert.match(sections.daily_queue, /Review lane: 7\/7 reserved \(independent of work slots\)/);
   assert.ok(a.call("overflow").block);
   assert.ok(a.call("planner", { ...input, role: "planner" }).block);
   // A generic worker substitute, unknown role, or missing role is denied and each blocked call

@@ -2,9 +2,9 @@ import { loadRole } from "../pi-sub/roles.ts";
 import type { Queue } from "./queue.ts";
 
 // review-local's largest panel; independent of max_agents (including unread results).
-export const REVIEW_CAP = 6;
+export const REVIEW_CAP = 7;
 const roles = new Set([
-  "reviewer", "invent-simplify-reviewer", "prod-readiness", "security-compliance-reviewer",
+  "reviewer", "invent-simplify-reviewer", "prod-readiness", "security-compliance-reviewer", "regression-reviewer",
   "java-micronaut-dev", "aws-cloud-architect", "duplo-infra-specialist", "git-gitlab-expert",
   "gradle-jib-deployer", "jreleaser-maven-expert", "java-clean-code-purist", "vue-expert",
   "vuetify-expert", "typescript-expert", "styling-expert", "frontend-architect", "flask-expert",

@@ -24,9 +24,11 @@ and the digest renewed.
 
 - `command:restart-day` — accepted: superseded by pi's `/daily-update`, which reloads the extension and resumes the day in place; delete `claude/daily/commands/restart-day.md` on the Claude side.
 - `command:unpublish` — accepted, Claude-only: deleting a published claude.ai page needs Claude's Artifact tool, which pi does not have, so `claude/daily/commands/unpublish.md` stays in Claude and is not ported.
+- `command:review-local` — intentional pi-only divergence (2026-12-28): adds the always-on `regression-reviewer` lens and per-lens finding metrics (`review.md` table + `~/.local/state/review-metrics/` JSONL); Claude twin unchanged pending proven usefulness.
 
-Both are accepted for different reasons: `restart-day` is replaced by `/daily-update` and can go;
-`unpublish` has no pi counterpart because the published-page deletion itself stays in Claude.
+These three are accepted for different reasons: `restart-day` is replaced by `/daily-update` and can go;
+`unpublish` has no pi counterpart because the published-page deletion itself stays in Claude;
+`review-local` is an intentional pi-only divergence, not a Claude-only gap — port it to claude-components later if the lens proves useful.
 
 ## Hooks
 

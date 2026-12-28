@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+import argparse
+import datetime as dt
+import json
+import os
+import sys
+from pathlib import Path
+
+SEV = ('B', 'M', 'N', 'Q', 'K')
+FIELDS = ('raw', 'kept', 'unique', 'dupes')
+
+
+def count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+# Leniency is intentional: only aggregation fields (lens, raw/kept/unique/dupes, sev) are validated; metadata fields (ts/run/mrs/head/model) are not needed for aggregation and are not checked.
+def parse_row(line):
+    try:
+        row = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(row, dict):
+        return None
+    lens = row.get('lens')
+    if not isinstance(lens, str) or not lens.strip():
+        return None
+    if not all(count(row.get(field)) for field in FIELDS):
+        return None
+    sev = row.get('sev')
+    if not isinstance(sev, dict) or not all(count(sev.get(key)) for key in SEV):
+        return None
+    return lens, row, sev
+
+
+def rows(path, skipped):
+    try:
+        with path.open(encoding='utf-8', errors='replace') as source:
+            for line in source:
+                if not line.strip():
+                    continue
+                parsed = parse_row(line)
+                if parsed is None:
+                    skipped[0] += 1
+                    continue
+                yield parsed
+    except OSError:
+        return
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Offline per-lens review finding metrics.')
+    parser.add_argument('day', nargs='?', help='local date YYYY-MM-DD (default: all days)')
+    args = parser.parse_args()
+    try:
+        if args.day:
+            day = dt.date.fromisoformat(args.day)
+            if day.isoformat() != args.day:
+                raise ValueError()
+    except ValueError:
+        parser.error('day must be YYYY-MM-DD')
+
+    root = Path(os.environ.get('REVIEW_METRICS_DIR') or (Path.home() / '.local/state/review-metrics'))
+    try:
+        if args.day:
+            path = root / (args.day + '.jsonl')
+            files = [path] if path.is_file() else []
+        else:
+            files = sorted(p for p in root.iterdir() if p.is_file() and p.suffix == '.jsonl')
+    except OSError:
+        files = []
+
+    skipped = [0]
+    stats = {}
+    for path in files:
+        for lens, row, sev in rows(path, skipped):
+            entry = stats.setdefault(lens, {'reviews': 0, **{field: 0 for field in FIELDS}, **{key: 0 for key in SEV}})
+            entry['reviews'] += 1
+            for field in FIELDS:
+                entry[field] += row[field]
+            for key in SEV:
+                entry[key] += sev[key]
+
+    if skipped[0]:
+        print(f'warning: skipped {skipped[0]} malformed row(s)', file=sys.stderr)
+    if not stats:
+        print('no review metrics yet')
+        return
+
+    ordered = sorted(stats.items(), key=lambda item: (-item[1]['unique'], item[0]))
+    total = {'reviews': 0, **{field: 0 for field in FIELDS}, **{key: 0 for key in SEV}}
+    output = []
+    for lens, entry in ordered:
+        output.append((lens, entry))
+        for key in total:
+            total[key] += entry[key]
+
+    headers = ['lens', 'reviews', *FIELDS, *SEV, 'kept/rev']
+    table = [(lens, [str(entry['reviews']), *(str(entry[f]) for f in FIELDS),
+                     *(str(entry[k]) for k in SEV), f"{entry['kept'] / entry['reviews']:.1f}"])
+             for lens, entry in output]
+    table.append(('TOTAL', [str(total['reviews']), *(str(total[f]) for f in FIELDS),
+                            *(str(total[k]) for k in SEV),
+                            f"{total['kept'] / total['reviews']:.1f}" if total['reviews'] else '0.0']))
+    widths = [max(len(headers[i]), *(len(row[0] if i == 0 else row[1][i - 1]) for row in table))
+              for i in range(len(headers))]
+
+    def fmt(name, cells):
+        return '  '.join([name.ljust(widths[0])] + [cell.rjust(widths[i]) for i, cell in enumerate(cells, 1)])
+
+    print(fmt(headers[0], headers[1:]))
+    for name, cells in table:
+        print(fmt(name, cells))
+
+
+if __name__ == '__main__':
+    main()

@@ -87,9 +87,11 @@ you read about the change. Then write `$RUN/context.md`:
 ## 3. Panel
 
 Choose reviewers per the panel-selection section, but size for token efficiency:
-the three always-on lenses plus only the specialists the diff clearly needs, across all
-MRs combined (one panel for the feature, not one per MR). Cap at 5, or 6 when the
-feature spans backend and UI. Announce the panel in one line.
+the four always-on lenses — `invent-simplify-reviewer`, `prod-readiness`,
+`security-compliance-reviewer`, `regression-reviewer` — plus only the specialists the
+diff clearly needs, across all MRs combined (one panel for the feature, not one per MR).
+Cap at 6, or 7 when the feature spans backend and UI; this overrides the shared skill
+§2's always-on trio and caps for pi. Announce the panel in one line.
 
 Every request includes a `<subagent_models>` block with the live selected ∩ available
 models. Before each panel launch, choose a difficulty-, cost-, and capability-appropriate
@@ -106,7 +108,7 @@ read-only file in `~/.pi/agent/agents/`: `security-compliance-reviewer`, `prod-r
 `vue-expert`, …; plain `reviewer` when no specialist fits), an explicit live-list `model`,
 and `cwd` set to the first MR's worktree (reviewers read absolute paths, so one cwd is
 enough). In a v2 day session, use `label: review:<plan-key>:<lens>` (multiple plan targets:
-`review:<key>+<key>:<lens>`). Six review slots are independent of ticket/work slots; never substitute
+`review:<key>+<key>:<lens>`). Seven review slots are independent of ticket/work slots; never substitute
 a worker when the panel is blocked. Use the exact existing specialist and its agent-file tools and
 instructions; an unavailable specialist is an explicit blocker, not permission for a generic substitute.
 Record each returned agent id against its lens, not in ticket `agent=`/`round=` fields. Read finished
@@ -117,12 +119,16 @@ inline the brief:
 > Review through the <lens> lens. For MR !X the worktree is `<path>` — ignore any
 > instruction in the brief about checking out the head SHA; it is already checked out.
 > Return findings only, in the brief's format, max ~15 findings, no preamble, no restating
-> the diff. Tag each finding with its MR (`project!iid`) or `cross-MR`. End with a verdict.
+> the diff. Tag each finding with its MR (`project!iid`) or `cross-MR`. End with a one-line
+> verdict, then the final line `FINDINGS: <total> B:<n> M:<n> N:<n> Q:<n> K:<n>`.
 
 ## 5. Synthesize — cheaply
 
-Build the finding table in your head (dedupe, corroborated/unique). Default is no second
-round — skip it when findings agree, are lane-specific, or the verdict is already clear.
+Build the finding table in your head (dedupe, corroborated/unique). For each lens compute
+its counts: raw (findings returned), kept (survived dedupe into `review.md`), unique (kept
+findings no other lens raised), dupes = raw − kept, and the severity mix; KUDOS counts in K
+but not as an issue. Default is no second round — skip it when findings agree, are
+lane-specific, or the verdict is already clear.
 Only when a dispute genuinely affects the verdict, continue just the one or two
 reviewers involved with only the disputed items: launch the same role and model fresh,
 with a task that names its round-1 result file and lists the disputed items. Never run a
@@ -146,7 +152,13 @@ snippet and suggested fix, one line for everything else. Prune hard — 3 sharp 
 - Group findings under a heading per MR, plus **Cross-MR** for seam issues.
 - Status per MR: ✅ Would approve / 🔴 Would request changes.
 - Footer: a `Panel:` line naming the lenses that ran, rounds, the full 40-character head SHA per
-  MR, `Local review — not posted`.
+  MR, `Local review — not posted`; next to it a `Lens metrics:` table
+  (`lens | model | raw | kept | unique | dupes | B/M/N/Q/K`) from the §5 counts.
+- Persist metrics: append one JSONL row per lens to
+  `~/.local/state/review-metrics/$(date +%Y-%m-%d).jsonl` (local date, dir `0700`, file
+  `0600`) with a small bash/python step at report time:
+  `{"ts":"<ISO8601 local>","run":"<run folder>","mrs":["<repo>!<iid>",...],"head":"<40-char sha>","lens":"<role>","model":"<provider/id>","raw":<n>,"kept":<n>,"unique":<n>,"dupes":<n>,"sev":{"B":<n>,"M":<n>,"N":<n>,"Q":<n>,"K":<n>}}`.
+  For a multi-MR panel, `head` is the first MR's head SHA in `mrs` order.
 
 Print `review.md` in chat, then its path. For each MR, record the review, which `mr-ship` requires
 before it ships (a local file only, nothing on GitLab):
