@@ -29,6 +29,12 @@
       "url": "https://time.epicmax.co/mcp",
       "description": "EpicTime: track time and read reports as you (replaces Harvest from the new year; Harvest still works until then)"
     },
+    "radius": {
+      "url": "https://radius.pi.dev/mcp",
+      "auth": {
+        "provider": "radius"
+      }
+    },
     "chrome-devtools": {
       "command": "npx",
       "args": [

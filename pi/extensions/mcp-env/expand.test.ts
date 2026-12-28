@@ -33,7 +33,7 @@ function committed(): unknown {
 
 test("the committed mcp-servers.json names its secrets only as variables", () => {
   const out = expandServers(committed(), {});
-  assert.deepEqual(out.servers.map((s) => s.name), ["decisions", "mixpanel", "epictime", "chrome-devtools"]);
+  assert.deepEqual(out.servers.map((s) => s.name), ["decisions", "mixpanel", "epictime", "radius", "chrome-devtools"]);
   assert.deepEqual(out.skipped, [
     { name: "slack", missing: ["SLACK_MCP_CLIENT_ID", "SLACK_MCP_CLIENT_SECRET"] },
   ]);
@@ -72,6 +72,17 @@ test("epictime is the EpicTime OAuth endpoint, with no credentials", () => {
     config: {
       url: "https://time.epicmax.co/mcp",
       description: "EpicTime: track time and read reports as you (replaces Harvest from the new year; Harvest still works until then)",
+    },
+  });
+});
+
+test("radius uses pi's Radius auth provider without environment variables", () => {
+  const { servers } = expandServers(committed(), {});
+  assert.deepEqual(servers.find((s) => s.name === "radius"), {
+    name: "radius",
+    config: {
+      url: "https://radius.pi.dev/mcp",
+      auth: { provider: "radius" },
     },
   });
 });
