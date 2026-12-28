@@ -751,8 +751,9 @@ for p in .githooks/commit-msg claude/settings.json pi/extensions/claude-hooks/in
   claude/CLAUDE.md pi/AGENTS.md bin/secret bin/secrets bin/secrets-sync pi/extensions/mcp-env/index.ts \
   bin/coach-fix bin/friction-ledger bin/wiki-commit bin/pi-parity \
   claude/commands/start-day.md pi/prompts/start-day.md claude/daily/commands/fix-friction.md pi/prompts/fix-friction.md \
-  claude/daily/templates/playbooks/fix-friction.md \
-  claude/commands/end-day.md pi/prompts/end-day.md .gitattributes .gitmodules git/.gitconfig \
+  claude/daily/templates/playbooks/fix-friction.md claude/daily/templates/playbooks/start-day.md \
+  claude/commands/end-day.md pi/prompts/end-day.md claude/daily/templates/playbooks/end-day.md \
+  .gitattributes .gitmodules git/.gitconfig \
   .claude/commands/x.md .claude/agents/a.md .claude/settings.local.json pi/mcp-servers.json .mcp.json claude/daily/.mcp.json \
   pi/APPEND_SYSTEM.md pi/extensions/herdr-agent-state.ts pi/extensions/daily/index.ts; do
   setup
