@@ -206,13 +206,19 @@ export function hasFullResultReceipt(
   m: Meta,
   x: Exit,
   resultText: string | undefined,
+  ordinal?: number,
 ): boolean {
-  if (!session || session !== m.owner_session || x.how !== "done") return false;
+  if (!validOwnerSession(m.owner_session) || !session || session !== m.owner_session || x.how !== "done") return false;
   const body = fullResultBody(resultText);
   if (body === undefined) return false;
-  const rank = owned(listAgents(), session).sort(byStartedAt).findIndex((a) => a.id === m.id);
-  if (rank < 0) return false;
-  const canonical = wakeTextWithTail(m, x, rank + 1, body);
+  let n = ordinal;
+  if (n === undefined) {
+    const rank = owned(listAgents(), session).sort(byStartedAt).findIndex((a) => a.id === m.id);
+    if (rank < 0) return false;
+    n = rank + 1;
+  }
+  if (!Number.isInteger(n) || n < 1) return false;
+  const canonical = wakeTextWithTail(m, x, n, body);
   for (const raw of branch) {
     if (!raw || typeof raw !== "object") continue;
     const entry = raw as { type?: unknown; customType?: unknown; content?: unknown; details?: unknown };
@@ -704,11 +710,14 @@ export class Watcher {
     ordinal: number,
     now: number,
     exit: Exit | undefined,
+    eventAt: (m: Meta) => number,
+    delivered: (id: string) => boolean,
   ): { changed: boolean; exit?: Exit; wake?: Pending } {
     let x = exit;
     if (x === undefined && !this.stopping.has(m.id)) {
       if (this.isWrapperOurs(m, now)) {
-        const limits = checkLimits(m, lastEventAt(m), now, this.flagged.get(m.id));
+        const lastEvent = eventAt(m);
+        const limits = checkLimits(m, lastEvent, now, this.flagged.get(m.id));
         if (limits.timeout) {
           this.stopping.add(m.id);
           // Fire and forget: the next sweeps deliver the exit the wrapper
@@ -720,7 +729,7 @@ export class Watcher {
         }
         if (limits.idle) {
           this.flagged.set(m.id, now);
-          const minutes = Math.max(0, Math.floor((now - lastEventAt(m)) / 60_000));
+          const minutes = Math.max(0, Math.floor((now - lastEvent) / 60_000));
           this.send(idleText(m, ordinal, minutes));
           return { changed: true };
         }
@@ -728,7 +737,7 @@ export class Watcher {
       }
       x = recordWrapperVanished(m.id, new Date(now));
     }
-    if (x === undefined || isDelivered(m.id)) return { changed: false, exit: x };
+    if (x === undefined || delivered(m.id)) return { changed: false, exit: x };
     if (this.delivery.has(this.session, m.id, x.ended_at)) return { changed: false, exit: x };
     return { changed: false, exit: x, wake: { m, x, ordinal } };
   }
@@ -761,12 +770,32 @@ export class Watcher {
         }
       });
       const ordinals = new Map([...mine].sort(byStartedAt).map((m, index) => [m.id, index + 1]));
+      // Per-sweep reads only: lastEventAt and delivered are shared within this
+      // sweep, never cached across sweeps.
+      const eventTimes = new Map<string, number>();
+      const eventAt = (m: Meta): number => {
+        let t = eventTimes.get(m.id);
+        if (t === undefined) {
+          t = lastEventAt(m);
+          eventTimes.set(m.id, t);
+        }
+        return t;
+      };
+      const deliveredIds = new Map<string, boolean>();
+      const delivered = (id: string): boolean => {
+        let d = deliveredIds.get(id);
+        if (d === undefined) {
+          d = isDelivered(id);
+          deliveredIds.set(id, d);
+        }
+        return d;
+      };
       const wakes: Pending[] = [];
       for (const m of mine) {
         // One bad agent dir (corrupt files, a throwing send) must not stop
         // the others.
         try {
-          const result = this.handleAgent(m, ordinals.get(m.id)!, now, exits.get(m.id));
+          const result = this.handleAgent(m, ordinals.get(m.id)!, now, exits.get(m.id), eventAt, delivered);
           exits.set(m.id, result.exit);
           if (result.changed) changed = true;
           if (result.wake) wakes.push(result.wake);
@@ -799,11 +828,11 @@ export class Watcher {
       let running = 0;
       // Anything new (events, exits, deliveries, idle flags) notifies the UI.
       for (const m of mine) {
-        if (isDelivered(m.id)) continue;
+        if (delivered(m.id)) continue;
         active.add(m.id);
         const exit = exits.get(m.id);
         if (exit === undefined) running++;
-        const sig = `${lastEventAt(m)}|${exit?.how ?? "run"}`;
+        const sig = `${eventAt(m)}|${exit?.how ?? "run"}`;
         if (this.seen.get(m.id) !== sig) {
           this.seen.set(m.id, sig);
           changed = true;

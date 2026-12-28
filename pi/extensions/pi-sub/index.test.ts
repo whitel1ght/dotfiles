@@ -1189,6 +1189,36 @@ test("subagent_result acknowledge requires a canonical unredacted full-result v2
   assert.equal(ackMixed.details.complete, true);
 });
 
+test("subagent_result acknowledge reuses the header ordinal with one agent listing", async (t) => {
+  const root = sandbox(t);
+  clearSubagentEnv(t);
+  const { pi, tools } = stubPi();
+  piSub(pi);
+  const m = meta({ id: "20261014-100000-56one", pid: DEAD_PID, label: "one" });
+  writeMeta(m);
+  mark(m.id, { exit: exit("done") });
+  writeFileSync(join(stateDir(), m.id, "result.md"), "complete result\n");
+  const wake = wakeMessage([{ m, x: readExit(m.id)!, ordinal: 1 }]);
+  const ctx = sessionCtx(root, "sess-main", [
+    { type: "custom_message", customType: WAKE_CUSTOM_TYPE, content: wake.text, details: wake.details },
+  ]);
+  const original = fs.readdirSync;
+  let scans = 0;
+  fs.readdirSync = ((...args: any[]) => {
+    scans++;
+    return (original as any)(...args);
+  }) as typeof fs.readdirSync;
+  syncBuiltinESMExports();
+  try {
+    const ack = await exec(tools[2], { id: m.id, acknowledge: true }, ctx);
+    assert.equal(ack.details.acknowledged, true);
+    assert.equal(scans, 1, "header ordinal and receipt check share one owning-agent listing");
+  } finally {
+    fs.readdirSync = original;
+    syncBuiltinESMExports();
+  }
+});
+
 test("registers ctrl+space and /agents", (t) => {
   clearSubagentEnv(t);
   const { pi, shortcuts, commands } = stubPi();

@@ -26,6 +26,7 @@ import {
   DeliveryTracker,
   flagText,
   formatDur,
+  hasFullResultReceipt,
   idleText,
   ownsPid,
   parseSubagentResultDetails,
@@ -155,6 +156,156 @@ test("historical agents require one snapshot per sweep and recovery", async () =
     console.log(`historical 120: sweep ${sweepScans} scans ${sweepMs.toFixed(1)}ms; recovery ${scans} scans ${recoveryMs.toFixed(1)}ms`);
     assert.equal(sweepScans, 1);
     assert.equal(scans, 1);
+  } finally {
+    fs.readdirSync = original;
+    syncBuiltinESMExports();
+    cleanup(root);
+  }
+});
+
+test("Watcher shares lastEventAt and delivered reads within a sweep, never across sweeps", async () => {
+  const root = sandbox();
+  const origStat = fs.statSync;
+  const origExists = fs.existsSync;
+  const eventStats: Record<string, number> = {};
+  const deliveredChecks: Record<string, number> = {};
+  try {
+    const ids = ["run", "idl", "ext", "del"];
+    const base = new Date().toISOString();
+    const running = meta({ id: "run", pid: process.pid, pgid: process.pid, started_at: base, idle_minutes: 0, max_minutes: 60 });
+    const idle = meta({ id: "idl", pid: process.pid, pgid: process.pid, started_at: base, idle_minutes: 0.001, max_minutes: 60 });
+    const exited = meta({ id: "ext", started_at: base, idle_minutes: 0 });
+    const done = meta({ id: "del", started_at: base, idle_minutes: 0 });
+    for (const m of [running, idle, exited, done]) writeMeta(m);
+    for (const id of ["run", "idl", "ext"]) touchEvents(id);
+    writeExit("ext", { code: 0, signal: null, ended_at: base, how: "done" });
+    writeExit("del", { code: 0, signal: null, ended_at: base, how: "done" });
+    markDelivered("del");
+
+    fs.statSync = ((path: any, ...rest: any[]) => {
+      const text = String(path);
+      if (text.endsWith("/events.jsonl")) {
+        const id = text.split("/").slice(-2)[0]!;
+        eventStats[id] = (eventStats[id] ?? 0) + 1;
+      }
+      return (origStat as any)(path, ...rest);
+    }) as typeof fs.statSync;
+    fs.existsSync = ((path: any) => {
+      const text = String(path);
+      if (text.endsWith("/delivered")) {
+        const id = text.split("/").slice(-2)[0]!;
+        deliveredChecks[id] = (deliveredChecks[id] ?? 0) + 1;
+      }
+      return (origExists as any)(path);
+    }) as typeof fs.existsSync;
+    syncBuiltinESMExports();
+
+    const sent: SentWake[] = [];
+    const now = Date.now() + 10_000;
+    const watcher = new Watcher("sess-a", () => {}, (text, details) => sent.push({ text, details }), {
+      pollMs: 3_600_000,
+      now: () => now,
+      ps: () => ids.map((id) => `PI_SUB_ID=${id}`).join(" "),
+    });
+    try {
+      await (watcher as any).sweep();
+      assert.deepEqual(eventStats, { run: 1, idl: 1, ext: 1 });
+      assert.deepEqual(deliveredChecks, { run: 1, idl: 1, ext: 1, del: 1 });
+      assert.equal(sent.length, 2, "one idle notice and one completion wake");
+
+      await (watcher as any).sweep();
+      assert.deepEqual(eventStats, { run: 2, idl: 2, ext: 2 });
+      assert.deepEqual(deliveredChecks, { run: 2, idl: 2, ext: 2, del: 2 });
+      assert.equal(sent.length, 2, "idle notice and in-flight wake are not resent");
+    } finally {
+      fs.statSync = origStat;
+      fs.existsSync = origExists;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    fs.statSync = origStat;
+    fs.existsSync = origExists;
+    syncBuiltinESMExports();
+    cleanup(root);
+  }
+});
+
+test("Watcher aggregate N simultaneous completions: one batched wake vs old one per agent", async () => {
+  const root = sandbox();
+  const originalReaddir = fs.readdirSync;
+  const originalExists = fs.existsSync;
+  try {
+    const N = 64;
+    for (let i = 0; i < N; i++) {
+      const id = `20261014-1015${String(i).padStart(2, "0")}-${String(i).padStart(4, "0")}`;
+      writeMeta(meta({ id, label: `job-${i}`, started_at: `2026-10-14T10:${String(i).padStart(2, "0")}:00Z` }));
+      writeFileSync(join(stateDir(), id, "result.md"), `answer ${i}\n`);
+      writeExit(id, { code: 0, signal: null, ended_at: "2026-10-14T11:00:00Z", how: "done" });
+    }
+    let scans = 0;
+    let deliveredReads = 0;
+    fs.readdirSync = ((...args: any[]) => {
+      scans++;
+      return (originalReaddir as any)(...args);
+    }) as typeof fs.readdirSync;
+    fs.existsSync = ((path: any) => {
+      if (String(path).endsWith("/delivered")) deliveredReads++;
+      return (originalExists as any)(path);
+    }) as typeof fs.existsSync;
+    syncBuiltinESMExports();
+    const sent: SentWake[] = [];
+    const watcher = new Watcher("sess-a", () => {}, (text, details) => sent.push({ text, details }), {
+      pollMs: 3_600_000,
+      ps: () => "",
+    });
+    try {
+      await (watcher as any).sweep();
+      const oldPerAgentWakes = N;
+      console.log(
+        `Watcher aggregate ${N} simultaneous completions: ${sent.length} wake vs ${oldPerAgentWakes} old per-agent wakes; ` +
+          `${scans} scan, ${deliveredReads} delivered reads`,
+      );
+      assert.equal(sent.length, 1, "same-sweep completions aggregate into one wake");
+      assert.equal(sent[0].details?.blocks.length, N);
+      assert.equal(scans, 1, "one metadata snapshot for the sweep");
+      assert.equal(deliveredReads, N, "one delivered marker read per agent");
+      assert.ok(sent.length < oldPerAgentWakes);
+    } finally {
+      fs.readdirSync = originalReaddir;
+      fs.existsSync = originalExists;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    fs.readdirSync = originalReaddir;
+    fs.existsSync = originalExists;
+    syncBuiltinESMExports();
+    cleanup(root);
+  }
+});
+
+test("hasFullResultReceipt rejects missing owners and accepts a supplied ordinal without listing", () => {
+  const root = sandbox();
+  const original = fs.readdirSync;
+  try {
+    const m = meta({ id: "20261014-101500-owner" });
+    writeMeta(m);
+    writeFileSync(join(stateDir(), m.id, "result.md"), "ok\n");
+    const x: Exit = { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" };
+    const wake = wakeMessage([{ m, x, ordinal: 1 }]);
+    const branch = [persistedWake(wake.text, wake.details)];
+    let scans = 0;
+    fs.readdirSync = ((...args: any[]) => {
+      scans++;
+      return (original as any)(...args);
+    }) as typeof fs.readdirSync;
+    syncBuiltinESMExports();
+    assert.equal(hasFullResultReceipt("sess-a", branch, { ...m, owner_session: "" }, x, "ok\n", 1), false);
+    assert.equal(hasFullResultReceipt("sess-a", branch, { ...m, owner_session: undefined as any }, x, "ok\n", 1), false);
+    assert.equal(hasFullResultReceipt("", branch, { ...m, owner_session: "" }, x, "ok\n", 1), false);
+    assert.equal(hasFullResultReceipt("sess-a", branch, m, x, "ok\n", 1), true);
+    assert.equal(scans, 0, "the tool-header ordinal needs no second listing");
+    assert.equal(hasFullResultReceipt("sess-a", branch, m, x, "ok\n"), true);
+    assert.equal(scans, 1, "the fallback still lists once when no ordinal is supplied");
   } finally {
     fs.readdirSync = original;
     syncBuiltinESMExports();

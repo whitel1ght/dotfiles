@@ -422,7 +422,8 @@ export default function piSub(pi: ExtensionAPI) {
       const acknowledge = p.acknowledge === true;
       const full = p.full === true;
       const reason = x?.reason ? ` (${x.reason})` : "";
-      const head = `#${ordinalOf(m.owner_session, m.id)} ${m.role} (${m.model}) ${status}${reason} · ${m.label}`;
+      const ordinal = ordinalOf(m.owner_session, m.id);
+      const head = `#${ordinal} ${m.role} (${m.model}) ${status}${reason} · ${m.label}`;
       let body: string;
       let complete = false;
       let acknowledged = false;
@@ -433,7 +434,7 @@ export default function piSub(pi: ExtensionAPI) {
         } catch {
           currentSession = "";
         }
-        acknowledged = x !== undefined && hasFullResultReceipt(currentSession, branchOf(ctx), m, x, resultText);
+        acknowledged = x !== undefined && hasFullResultReceipt(currentSession, branchOf(ctx), m, x, resultText, ordinal);
         body = acknowledged
           ? "(acknowledged; full result already received)"
           : `(${status}; not acknowledged — call subagent_result with full: true to retrieve the whole result)`;
