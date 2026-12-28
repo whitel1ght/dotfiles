@@ -139,21 +139,19 @@ assert_eq "yes" "$(grep -q '^2 new$' "$SANDBOX/2026-02-01.md" && grep -q -- '- r
 printf '' | "$SCRIPT" friction 2026-02-01 >/dev/null 2>&1; assert_eq "1" "$?" "empty stdin is refused"
 printf 'x\n' | "$SCRIPT" friction 2026-02-02 >/dev/null 2>&1; assert_eq "1" "$?" "no diary for the day is refused"
 
-echo "end-day words"
-printf 'Words: 2 reviewed, 1 new, 3 known of 40 · streak 4 days\n' | "$SCRIPT" words 2026-02-01 >/dev/null
-assert_eq "<!-- words:start -->|Words: 2 reviewed, 1 new, 3 known of 40 · streak 4 days|<!-- words:end -->" "$(tail -3 "$SANDBOX/2026-02-01.md" | paste -sd '|' -)" "the words line goes at the end, between its own markers"
-printf 'Words: 3 reviewed, 1 new, 3 known of 40 · streak 4 days\n' | "$SCRIPT" words 2026-02-01 >/dev/null
-assert_eq "1|1" "$(grep -c 'words:start' "$SANDBOX/2026-02-01.md")|$(grep -c '^Words: 3 reviewed' "$SANDBOX/2026-02-01.md")" "a re-run replaces it"
-assert_eq "yes" "$(grep -q '^2 new$' "$SANDBOX/2026-02-01.md" && grep -q -- '- report v2' "$SANDBOX/2026-02-01.md" && echo yes || echo no)" "the friction block and the report are untouched"
-save 2026-02-01 "- report v3"
-assert_eq "1" "$(grep -c '^Words: 3 reviewed' "$SANDBOX/2026-02-01.md")" "re-saving the report leaves the words block alone"
-assert_eq "" "$(sed -n '/<!-- daily-report:start -->/,/<!-- daily-report:end -->/p' "$SANDBOX/2026-02-01.md" | grep 'Words:')" "the words line is never inside the report"
+echo "end-day — historical learning blocks"
+HISTORICAL='<!-- words:start -->
+Words: 2 reviewed, 1 new, 3 known of 40 · streak 4 days
+<!-- words:end -->
 
-echo "end-day drills"
-printf 'Drills: 4 right of 5 · streak 2 days\n' | "$SCRIPT" drills 2026-02-01 >/dev/null
-assert_eq "<!-- drills:start -->|Drills: 4 right of 5 · streak 2 days|<!-- drills:end -->" "$(tail -3 "$SANDBOX/2026-02-01.md" | paste -sd '|' -)" "the drills line goes at the end, between its own markers"
-printf 'Drills: 5 right of 5 · streak 2 days\n' | "$SCRIPT" drills 2026-02-01 >/dev/null
-assert_eq "1|1|1" "$(grep -c 'drills:start' "$SANDBOX/2026-02-01.md")|$(grep -c '^Drills: 5 right' "$SANDBOX/2026-02-01.md")|$(grep -c '^Words: 3 reviewed' "$SANDBOX/2026-02-01.md")" "a re-run replaces it and leaves the words block"
+<!-- drills:start -->
+Drills: 4 right of 5 · streak 2 days
+<!-- drills:end -->'
+printf '\n%s\n' "$HISTORICAL" >> "$SANDBOX/2026-02-01.md"
+save 2026-02-01 "- report v3"
+assert_eq "$HISTORICAL" "$(tail -7 "$SANDBOX/2026-02-01.md")" "re-saving the report preserves both historical blocks"
+printf '## Friction\n\n3 new\n' | "$SCRIPT" friction 2026-02-01 >/dev/null
+assert_eq "$HISTORICAL" "$(tail -7 "$SANDBOX/2026-02-01.md")" "re-saving friction preserves both historical blocks"
 
 echo "end-day obligations and end-run"
 rm -rf "$RUN_DAY_STATE_DIR"; mkdir -p "$RUN_DAY_STATE_DIR"
