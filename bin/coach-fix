@@ -615,7 +615,8 @@ safety_path() { # path
       bin/secret | bin/secrets | bin/secrets-* | \
       bin/coach-fix | bin/friction-ledger | bin/wiki-commit | bin/pi-parity | \
       claude/commands/start-day.md | pi/prompts/start-day.md | claude/daily/commands/fix-friction.md | \
-      pi/prompts/fix-friction.md | claude/commands/end-day.md | pi/prompts/end-day.md | .git* | */.git*)
+      pi/prompts/fix-friction.md | claude/daily/templates/playbooks/fix-friction.md | \
+      claude/commands/end-day.md | pi/prompts/end-day.md | .git* | */.git*)
       return 0 ;;
   esac
   return 1

@@ -91,12 +91,12 @@ class Insights(unittest.TestCase):
         self.assertEqual(report['scan_gaps']['malformed_records'], 1)
         self.assertEqual(report['scan_gaps']['unlinked_daily_events'], 1)
 
-    def test_review_twins(self):
-        for path in ('pi/prompts/review.md', 'claude/daily/commands/review.md'):
-            brief = (ROOT / path).read_text().split('**Month only**')[1].split('4. ')[0]
-            for phrase in ('bin/pi-insights <id>', '### Pi daily Insights', 'two distinct dates',
-                           'keep / cut / add / enforce', 'or change rules'):
-                self.assertIn(phrase, brief)
+    def test_review_playbook(self):
+        path = ROOT / 'claude/daily/templates/playbooks/review.md'
+        brief = path.read_text().split('**Month only**')[1].split('4. ')[0]
+        for phrase in ('bin/pi-insights <id>', '### Pi daily Insights', 'two distinct dates',
+                       'keep / cut / add / enforce', 'or change rules'):
+            self.assertIn(phrase, brief)
 
 
 if __name__ == '__main__':
