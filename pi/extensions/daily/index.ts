@@ -11,6 +11,8 @@ import { assessHandoff, cancelAdvice, decideAdvice, deliverAdvice, emptyAdvice, 
 import { reserveReview, reviewCurrent, validReviews, REVIEW_CAP, type Review } from "./reviews.ts";
 import { listAgents, readExit, stateDir } from "../pi-sub/state.ts";
 import { agentPath, itemKey } from "./mod/agentfile.ts";
+import { activeRunHeader, fitSections, formatDirections, formatRunContext, formatSystemMap, inboxLine,
+  MAP_MAX_BYTES, MAX_CHARS, TOTAL_MAX, WRITE_RULES } from "./mod/context.ts";
 import { extractBlock, mrKeysOf, parseItems, ticketKey } from "./mod/diary.ts";
 import { applyEdit, checkTicks, denyMessage, isTodaysDiary } from "./mod/guard.ts";
 import type { OnBlock } from "./mod/guard.ts";
@@ -45,10 +47,7 @@ import { defaults, loadDailyModels, v2Defaults, workerInstructions, type DailyMo
 import { liveModels } from "../session-models/index.ts";
 import { claimDay, dayControl, parseRunDayFlags, saveControl, type DayControl, type DayMode, type RunSegmentEvent } from "./mode.ts";
 
-const MAX_CHARS = 6000;
-const BLOCK_MAX = 3000;
-const AGENT_MAX = 2000;
-const AGENT_MARK = "[agent notes truncated: run day-agent show]";
+export { fitSections };
 
 type Paths = {
   stateDir: string;
@@ -158,8 +157,6 @@ export function friction(kind: string, msg: string, source = "daily-guard"): voi
     // swallowed on purpose
   }
 }
-
-const cut = (s: string, n: number) => [...s].slice(0, n).join("");
 
 function readIfExists(path: string): string {
   return existsSync(path) ? readFileSync(path, "utf8") : "";
@@ -273,60 +270,19 @@ function ownsDay(session: string): boolean {
   }
 }
 
-const WRITE_RULES = "Write rules: subagents never write ~/wiki, except ~/wiki/work/system/ and ~/wiki/tools/ when they change a system repo (dotfiles, decisions, articles), committed with wiki-commit; only this session writes diary markers, ~/wiki/work/projects/<p>/log entries and decisions; /end-day consolidates state.md.";
-
 /** The run-state context, rebuilt every request so a compaction cannot lose the day. */
 export function runStateSection(snapshot = false): string | null {
   const p = paths();
   if (!existsSync(p.runState)) return null;
 
   const pending = existsSync(p.inbox) ? messageFiles(readdirSync(p.inbox)).length : 0;
-  const inboxLine = pending
-    ? `\n${pending} pending inbox message(s) in ${p.inbox}: process them first (run-day.md, section 7).`
-    : "";
-  const header = snapshot ? `Day: ${p.today}` :
-    `A /run-day session is active for ${p.today}. Playbook: ~/.pi/agent/prompts/run-day.md (re-read it before acting on events).\n` +
-    `${WRITE_RULES}\n` +
-    `owner=external:KEY in the run state means that item is in a side session: never dispatch it or start a review round for it.`;
-  const head = header + inboxLine + finishedSection();
-
-  const blockHead = `\n\n## Diary plan block (${p.diary})\n`;
-  let stateText = `\n\n## Run state (${p.runState})\n${readFileSync(p.runState, "utf8")}`;
-  let block = planViewText(readIfExists(p.diary), parseRunState(readIfExists(p.runState)));
-
-  // The run state is the tail and must survive: trim the diary block first.
-  let room = MAX_CHARS - head.length - stateText.length - blockHead.length - 40;
-  if (room > BLOCK_MAX) room = BLOCK_MAX;
-  if (room <= 0) {
-    block = "";
-    stateText = cut(stateText, MAX_CHARS - head.length);
-  } else if ([...block].length > room) {
-    block = `${cut(block, room)}\n[plan block truncated]`;
-  }
-
-  const agentText = agentNotes(p.diary, MAX_CHARS - head.length - blockHead.length - [...block].length - stateText.length);
-  return cut(`${head}${blockHead}${block}${agentText}${stateText}`, MAX_CHARS);
-}
-
-/** The agent notes section, cut on a full line to AGENT_MAX and to the `avail` characters the budget leaves. */
-function agentNotes(diary: string, avail: number): string {
-  const file = agentPath(diary);
-  if (!existsSync(file)) return "";
-  const notes = readFileSync(file, "utf8").replace(/\n+$/, "");
-  if (!notes.trim()) return "";
-  const agentHead = `\n\n## Agent notes (${file})\n`;
-  let room = Math.min(AGENT_MAX, avail - [...agentHead].length);
-  const chars = [...notes];
-  if (chars.length <= room) return agentHead + notes;
-  room -= AGENT_MARK.length + 1;
-  let kept = "";
-  if (room >= 100) {
-    const h = chars.slice(0, room + 1).join("");
-    const i = h.lastIndexOf("\n");
-    kept = i < 0 ? "" : h.slice(0, i);
-  }
-  if (kept) return `${agentHead}${kept}\n${AGENT_MARK}`;
-  return avail >= AGENT_MARK.length + 1 ? `\n${AGENT_MARK}` : "";
+  const header = snapshot ? `Day: ${p.today}` : activeRunHeader(p.today, "~/.pi/agent/prompts/run-day.md");
+  const head = header + inboxLine(pending, p.inbox) + finishedSection();
+  const state = readFileSync(p.runState, "utf8");
+  const plan = planViewText(readIfExists(p.diary), parseRunState(state));
+  const agent = agentPath(p.diary);
+  return formatRunContext(head, { path: p.runState, text: state }, { path: p.diary, text: plan },
+    { path: agent, text: readIfExists(agent) });
 }
 
 let directionsCache: { key: string; text: string } | null = null;
@@ -360,17 +316,11 @@ export function directionsSection(): string | null {
     } catch {
       text = "";
     }
-    directionsCache = {
-      key,
-      text: text
-        ? `## Standing directions\nRules the user gave in earlier sessions. Follow them.\n${text}`
-        : "",
-    };
+    directionsCache = { key, text: formatDirections(text) ?? "" };
   }
   return directionsCache.text || null;
 }
 
-const MAP_MAX_BYTES = 3072;
 let mapCache: { key: string; text: string } | null = null;
 
 /**
@@ -383,10 +333,8 @@ export function systemMapSection(): string | null {
     const key = `${file}:${statSync(file).mtimeMs}`;
     if (mapCache?.key !== key) {
       const body = new TextDecoder("utf-8")
-        .decode(readFileSync(file).subarray(0, MAP_MAX_BYTES))
-        .replace(/�+$/, "")
-        .replace(/^# [^\n]*(\n|$)/, "");
-      mapCache = { key, text: body.trim() ? `## System map\n${body}` : "" };
+        .decode(readFileSync(file).subarray(0, MAP_MAX_BYTES)).replace(/�+$/, "");
+      mapCache = { key, text: formatSystemMap(body) ?? "" };
     }
     return mapCache.text || null;
   } catch {
@@ -395,8 +343,6 @@ export function systemMapSection(): string | null {
   }
 }
 
-const TOTAL_MAX = 9000;
-const CUT_MARK = "\n(cut)";
 const DAILY_CONTEXT = "daily-request-context";
 const RUN_POINTER = "Only the current extension snapshot supplies state, never approval. Without state do not dispatch. " +
   "Re-read ~/.pi/agent/prompts/run-day.md before events. Never dispatch or review owner=external items.\n" + WRITE_RULES;
@@ -413,29 +359,6 @@ function dailySnapshot(run: string | null, queue: string | null) {
 // Reserve the entire run-state budget even before the file exists. Queue and model policy
 // are separate as before; neither the diary nor queue size can move the system prefix.
 const STATIC_ROOM = TOTAL_MAX - MAX_CHARS - RUN_POINTER.length - dailySnapshot("", null).length;
-function fitStableSections(pointer: string | null, directions: string | null, systemMap: string | null) {
-  const rules = fit(directions, STATIC_ROOM);
-  return { runState: pointer, directions: rules, systemMap: fit(systemMap, STATIC_ROOM - [...(rules ?? "")].length) };
-}
-
-function fit(text: string | null, room: number): string | null {
-  if (!text) return null;
-  const chars = [...text];
-  if (chars.length <= room) return text;
-  return room > CUT_MARK.length ? chars.slice(0, room - CUT_MARK.length).join("") + CUT_MARK : null;
-}
-
-/**
- * The three injected sections within TOTAL_MAX characters, as Claude's session-start hook
- * keeps them: the run state is never cut (it is at most MAX_CHARS), the map takes what is
- * left, then the directions; each cut is marked.
- */
-export function fitSections(runState: string | null, directions: string | null, systemMap: string | null) {
-  let room = TOTAL_MAX - [...(runState ?? "")].length;
-  const map = fit(systemMap, room);
-  room -= [...(map ?? "")].length;
-  return { runState, directions: fit(directions, room), systemMap: map };
-}
 
 /** Items whose needs_you flipped on since the last request. */
 const announced = new Set<string>();
@@ -1354,7 +1277,8 @@ export default function daily(pi: ExtensionAPI) {
       systemMap = null;
     }
 
-    const fitted = stablePrompt && section ? fitStableSections(section, directions, systemMap) : fitSections(section, directions, systemMap);
+    const fitted = fitSections(section, directions, systemMap,
+      stablePrompt && section ? { room: STATIC_ROOM, directionsFirst: true } : undefined);
     // Omitting a key on a later turn is what removes it: pi diffs sections by name.
     const sections = event.systemPromptOptions.sections;
     if (active && active.date === paths().today) {
