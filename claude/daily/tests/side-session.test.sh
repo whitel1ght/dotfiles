@@ -4,33 +4,59 @@ set -uo pipefail
 TEST_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$TEST_DIR/lib.sh"
 C="$TEST_DIR/../commands"
+P="$TEST_DIR/../../../pi/prompts"
 
 echo "== /handoff =="
-F="$C/handoff.md"
-frontmatter_has "$F" description
-frontmatter_has "$F" argument-hint
-has "$F" "owner=external:<KEY>" "sets the run-state owner"
-has "$F" "needs_you=no" "clears needs_you"
-has "$F" "~/.local/state/run-day/handoff/<KEY>.md" "writes the hand-off note"
-has "$F" 'day-agent note <key> with-you "<KEY>"' "marks the item through the agent file"
-has "$F" 'Bash(day-agent:*)' "allows day-agent"
-has "$F" 'Old format' "keeps the old suffix rule for days with no agent file"
-has "$F" 'claude -n <KEY> "/daily:pickup <KEY>"' "gives the namespaced pickup command"
-lacks "$F" 'test -n "$TMUX"' "does not decide on \$TMUX, which a harness shell can lack"
-lacks "$F" 'Bash(handoff-open:*)' "does not allow handoff-open"
-lacks "$F" 'handoff-open' "never opens or focuses a tmux window"
-has "$F" 'Do not run the command' "leaves opening the harness to the user"
-has "$F" '`/daily:report-back done`' "tells the user the namespaced report-back"
-has "$F" 'a bare number (`18169`) is `ECFX-` plus the number' "bare number is an ECFX key"
-lacks "$F" "disable-model-invocation" "the day session may run handoff itself"
-lacks "$F" 'claude -n <KEY> "/pickup' "no bare /pickup in the command"
-
-has "$F" "TaskStop" "stops the running agent"
-has "$F" "worktree is kept" "keeps the worktree"
-lacks "$F" "worktree remove" "never removes the worktree"
-has "$F" 'worktrees/<repo>/<KEY>' "derives the repo from the worktree path"
-has "$F" 'Never write to `~/wiki`' "keeps the write rule"
-has "$F" 'Never write in the note that Duplo Cloud' "handoff never routes Duplo work to the main session"
+H="$C/handoff.md"
+PH="$P/handoff.md"
+B="$TEST_DIR/../templates/playbooks/handoff.md"
+playbook_loads "$H" "$B" '../templates/playbooks/handoff.md' '${CLAUDE_PLUGIN_ROOT}/templates/playbooks/handoff.md'
+playbook_loads "$PH" "$B" '../../claude/daily/templates/playbooks/handoff.md' '~/projects/dotfiles/claude/daily/templates/playbooks/handoff.md'
+G='Only when the user explicitly asks to work this item themselves; never on your own initiative.'
+for f in "$H" "$PH"; do
+  frontmatter_has "$f" description
+  frontmatter_has "$f" argument-hint
+  has "$f" 'Arguments: $ARGUMENTS' "passes explicit arguments: $f"
+  has "$f" "$G" "explicit-request guard at discovery: $f"
+  has "$f" 'claude -n <KEY> "/daily:pickup <KEY>"' "gives the namespaced pickup command: $f"
+  has "$f" '`/daily:report-back done`' "gives namespaced report-back: $f"
+done
+has "$H" 'Usage: `/daily:handoff <KEY> [repo]`' "Claude usage is namespaced"
+has "$PH" 'Usage: `/handoff <KEY> [repo]`' "pi usage is unnamespaced"
+has "$H" 'Bash(day-agent:*)' "allows day-agent"
+lacks "$H" 'disable-model-invocation' "the day session may run handoff itself"
+has "$PH" 'pi -n <KEY> "/pickup <KEY>"' "pi offers pi pickup too"
+has "$PH" '`/report-back done`' "pi gives pi report-back"
+for f in "$H" "$PH" "$B"; do
+  lacks "$f" 'TaskStop' "does not stop workers: $f"
+  lacks "$f" 'test -n "$TMUX"' "does not decide on \$TMUX: $f"
+  lacks "$f" 'handoff-open' "never opens or focuses a tmux window: $f"
+done
+has "$B" "$G" "explicit-request guard in the workflow"
+has "$B" 'Never stop a running worker for a transfer' "handoff never stops a worker"
+has "$B" 'either `agent=` or `round=`' "both ticket and round workers defer"
+has "$B" 'cleared the id. Return without writes' "defer until reconciled, without writes"
+awk '/^## 2\./ { gate=NR } /WT_TICKET_MOVE=0 wt add/ { create=NR } /^## 4\./ { note=NR } /^## 5\./ { state=NR } END { exit !(gate && gate < create && create < note && note < state) }' "$B" \
+  && pass "defer before worktree creation, hand-off note and ownership writes" || fail "handoff write order" "$B"
+has "$B" 'owner=external:<KEY>' "sets the run-state owner"
+has "$B" 'needs_you=no' "clears needs_you"
+has "$B" '~/.local/state/run-day/handoff/<KEY>.md' "writes the hand-off note"
+has "$B" 'day-agent note <key> with-you "<KEY>"' "marks the item through the agent file"
+has "$B" 'Old format' "keeps the old suffix rule for days with no agent file"
+has "$B" 'open a tmux window, or start pickup yourself' "leaves opening the harness to the user"
+has "$B" 'a bare number (`18169`) is `ECFX-` plus the number' "bare number is an ECFX key"
+has "$B" 'leading `~`' "worktree path expands home before presenting pickup"
+lacks "$B" 'worktree remove' "never removes the worktree"
+has "$B" 'worktrees/<repo>/<KEY>' "derives the repo from the worktree path"
+has "$B" 'never write to `~/wiki`' "keeps the write rule"
+has "$B" 'Never write in the note that Duplo Cloud' "handoff never routes Duplo work to the main session"
+has "$B" 'decide withdraw "$id" handed off' "withdraws the item's open decisions"
+lacks "$B" 'asks the user directly' "does not tell the side session to ask in chat"
+has "$B" '.pre-run.md' "provisional state avoids starting the day"
+has "$B" 'triage=needed' "marks triage pending"
+has "$B" 'exactly one matching open top-level' "requires an unambiguous planned key"
+has "$B" 'WT_TICKET_MOVE=0 wt add' "worktree creation does not move Jira"
+has "$B" 'preserving all other state' "preserves existing state"
 
 echo "== /pickup =="
 F="$C/pickup.md"
@@ -103,17 +129,27 @@ has "$F" '--session <KEY> -- "$KEY" "$SUMMARY"' "-- guards the positional args"
 lacks "$F" "Bash(git:*)" "no blanket git"
 has "$F" "Bash(git branch:*)" "allows git branch"
 has "$F" "Bash(git rev-parse:*)" "allows git rev-parse"
+
+echo "== jira-write shared policy =="
 J="$TEST_DIR/../skills/jira-write/SKILL.md"
-grep -qx "allowed-tools: Bash" "$J" && fail "jira-write is not unscoped Bash" "unscoped Bash" || pass "jira-write is not unscoped Bash"
-has "$J" "allowed-tools: Bash(*/jira-write --dry-run:*)" "only the dry run is pre-approved"
-lacks "$J" '"${CLAUDE_PLUGIN_ROOT}' "script path is unquoted so the allow rule matches"
-lacks "$J" '"$S"' "no variable carried between Bash calls"
-
-
-H="$C/handoff.md"
-has "$H" "decide withdraw" "handoff withdraws the item's open decisions"
-has "$H" "handed off" "with the reason handed off"
-lacks "$H" "asks the user directly" "handoff does not tell the side session to ask in the chat"
+JP="$TEST_DIR/../../../pi/skills/jira-write/SKILL.md"
+frontmatter_has "$J" name
+frontmatter_has "$J" description
+grep -qxF 'allowed-tools: Bash(*/jira-write --dry-run:*)' "$J" \
+  && pass "only the dry run is pre-approved" || fail "dry-run-only allowed-tools" "$J"
+has "$J" '~/projects/dotfiles/pi/skills/jira-write/SKILL.md' "Claude reads the pi canonical skill"
+has "$J" 'before taking any workflow action' "Claude loads policy before a Jira action"
+has "$J" '`${CLAUDE_PLUGIN_ROOT}/skills/jira-write/scripts/jira-write`' "Claude uses the unquoted plugin path"
+for f in "$J" "$JP"; do
+  has "$f" 'move ECFX-123 to Ready for QA' "discovery uses the correct QA default: $f"
+  lacks "$f" 'transition ECFX-123 "In QA"' "no In QA default example: $f"
+done
+has "$JP" 'In MR → **Ready for QA**' "merge target is Ready for QA"
+has "$JP" 'not In QA or Done' "merge does not skip QA readiness"
+has "$JP" '0021-merged-bug-drafts-its-resolution-summary.md' "preserves the automatic merge exception"
+has "$JP" '"$J" --dry-run transition ECFX-123 "Ready for QA"' "dry run uses Ready for QA"
+has "$JP" '"$J" transition ECFX-123 "Ready for QA"' "confirmed example uses Ready for QA"
+has "$JP" '### Bug to Ready for QA or In QA' "legitimate In QA operations retain the summary rule"
 
 echo "== namespaced names in Claude-facing text =="
 CL="$TEST_DIR/../.."
@@ -123,48 +159,18 @@ else
   pass "no bare daily command names under claude/"
 fi
 rm -f /tmp/bare-names.$$
-P="$TEST_DIR/../../../pi/prompts"
-has "$P/handoff.md" 'Arguments: $ARGUMENTS' "pi handoff: exposes the typed command argument"
-has "$P/handoff.md" 'a bare number (`18169`) is `ECFX-` plus the number' "pi handoff: bare number rule"
-has "$P/handoff.md" "pi -n <KEY> \"/pickup <KEY>\"" "pi handoff opens pi with /pickup KEY"
 has "$P/pickup.md" 'a bare number, `18384`, is `ECFX-18384`' "pi pickup: bare number rule"
 has "$P/pickup.md" 'Questions for the user go on a card (`ask_user`)' "pi pickup: side sessions ask on a card"
 has "$P/pickup.md" 'never end a turn on a question asked only in the chat' "pi pickup: no turn ends on a chat-only question"
-has "$P/handoff.md" 'Never write in the note that Duplo Cloud' "pi handoff never routes Duplo work to the main session"
 has "$P/pickup.md" 'Duplo Cloud and production checks and changes are yours' "pi pickup: side sessions run their Duplo checks themselves"
 has "$P/pickup.md" 'Never hand them to the main/day/owner session' "pi pickup: side sessions never defer Duplo work to the day session"
-lacks "$P/handoff.md" "asks the user directly" "pi handoff does not tell the side session to ask in the chat"
 has "$R" "daily:handoff" "run-day tells the day session to run the handoff itself"
 
-echo "== pre-run handoff in both harnesses =="
-for f in "$H" "$P/handoff.md"; do
-  has "$f" '.pre-run.md' "provisional state avoids starting the day: $f"
-  has "$f" 'triage=needed' "marks triage pending: $f"
-  has "$f" 'exactly one matching open top-level ticket line' "requires an unambiguous planned key: $f"
-  has "$f" 'WT_TICKET_MOVE=0 wt add' "worktree creation does not move Jira: $f"
-  has "$f" 'preserving all other state' "preserves existing state: $f"
-done
+echo "== pre-run handoff promotion in both harnesses =="
 for f in "$R" "$P/run-day.md"; do
   has "$f" '.pre-run.md' "promotes provisional state: $f"
   has "$f" 'external rows unchanged' "preserves external rows through triage: $f"
   has "$f" 'remove `triage=needed`' "clears pending triage: $f"
 done
-
-echo "== handoff guard and window reuse =="
-G="Only when the user explicitly asks to work this item themselves; never on your own initiative."
-has "$H" "$G" "claude handoff: explicit-request guard"
-has "$P/handoff.md" "$G" "pi handoff: explicit-request guard"
-for f in "$H" "$P/handoff.md"; do
-  [ "$(grep -cF -- "$G" "$f")" -ge 2 ] && pass "guard in description and body: $f" || fail "guard twice" "$f"
-done
-lacks "$H" "never a second claude session" "does not reuse or open a window"
-has "$H" 'a leading `~` becomes `$HOME`' "worktree is absolute"
-has "$P/handoff.md" 'pi -n <KEY> "/pickup <KEY>"' "pi gives the pickup command"
-lacks "$P/handoff.md" "never a second pi session" "pi does not reuse or open a window"
-lacks "$P/handoff.md" "handoff-open" "pi handoff never opens a window"
-has "$P/handoff.md" 'day-agent note <key> with-you "<KEY>"' "pi: marks the item through the agent file"
-has "$P/handoff.md" 'Old format' "pi: keeps the old suffix rule for days with no agent file"
-lacks "$P/handoff.md" 'test -n "$TMUX"' "pi does not decide on \$TMUX"
-has "$P/handoff.md" 'a leading `~` becomes `$HOME`' "pi: worktree is absolute"
 
 finish

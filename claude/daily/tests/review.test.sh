@@ -52,7 +52,8 @@ has "$R" "nothing to commit" "identical regeneration is fine"
 lacks "$R" "ls ~/wiki/diary" "no failing diary glob"
 has "$R" 'Copy `<scratchpad>/review-<id>.full.md` to' "copy step names the file literally, not \$OUT"
 has "$R" "merged_mrs\` fields of STATS" "subagent gets merged_mrs with the other stats fields"
-for c in "$TEST_DIR"/../commands/*.md "$TEST_DIR"/../skills/*/SKILL.md "$TEST_DIR"/../../commands/end-day.md "$R"; do
+for c in "$TEST_DIR"/../commands/*.md "$TEST_DIR"/../skills/*/SKILL.md \
+  "$TEST_DIR"/../../commands/end-day.md "$TEST_DIR"/../templates/playbooks/end-day.md "$R"; do
   [ -f "$c" ] || continue
   if grep -nE '\$[0-9]' "$c" >/dev/null; then fail "$(basename "$c") has no \$0-\$9" "$(grep -nE '\$[0-9]' "$c" | head -3)"; else pass "$(basename "$c") has no \$0-\$9"; fi
 done
