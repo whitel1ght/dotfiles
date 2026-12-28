@@ -42,7 +42,7 @@ test("every missing/stranded disposition remains actionable; valid waits are not
   assert.equal(blockedMark.goal.pending, 1);
   const ext = reconcileQueue({ ...base, state: state(row().replace("owner=main", "owner=external:ECFX-11")) });
   assert.equal(ext.goal.waiting, 1); assert.equal(ext.goal.pending, 0);
-  const paused = reconcileQueue({ ...base, state: state() + "\npause: ecfx-11" });
+  const paused = reconcileQueue({ ...base, state: state().replace("priority: -", "priority: -\npause: ecfx-11") });
   assert.equal(paused.goal.waiting, 1); assert.equal(paused.goal.pending, 0);
   const locked = reconcileQueue({ ...base, diary: plan("- [ ] ECFX-11 fix", "- [ ] ECFX-12 fix"),
     state: state(row("ecfx-11") + " | waiting=merge", row("ecfx-12")).replace("priority: -", "priority: ecfx-11") });

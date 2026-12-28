@@ -12,7 +12,7 @@ const roles = new Set([
 ]);
 export type Review = {
   call: string; label: string; role: string; targets: { key: string; revision: string }[];
-  id?: string; consumed?: boolean;
+  at?: string; id?: string; consumed?: boolean;
 };
 export function validReviews(value: unknown): value is Review[] {
   if (!Array.isArray(value) || value.length > 100) return false;
@@ -25,6 +25,7 @@ export function validReviews(value: unknown): value is Review[] {
       new Set(r.targets.map((t: { key: string }) => t.key)).size !== r.targets.length ||
       !r.consumed && labels.has(r.label) ||
       r.consumed !== undefined && typeof r.consumed !== "boolean" ||
+      r.at !== undefined && (typeof r.at !== "string" || !Number.isFinite(Date.parse(r.at))) ||
       r.id !== undefined && (typeof r.id !== "string" || !/^[\w-]+$/.test(r.id) || ids.has(r.id))) return false;
     calls.add(r.call); if (r.id) ids.add(r.id); if (!r.consumed) labels.add(r.label);
     return true;
@@ -61,7 +62,7 @@ export function reserveReview(q: Queue, reviews: Review[], call: string, input: 
     return { key: c.key, revision: c.revision };
   });
   if (new Set(targets.map(t => t.key)).size !== targets.length) throw new Error("Duplicate review target");
-  const r = { call, label: match[0], role: input.role, targets };
+  const r = { call, label: match[0], role: input.role, targets, at: new Date().toISOString() };
   if (!reviewCurrent(q, r)) throw new Error("Review target blocked: reconcile ownership, pause, priority, plan revision and planner gates");
   return r;
 }

@@ -859,7 +859,10 @@ export default function daily(pi: ExtensionAPI) {
     let changed = false;
     reviews = reviews.map(r => {
       if (r.id || r.consumed) return r;
-      const match = agents.filter(a => (a.label ?? "").toLowerCase() === r.label && !bound.has(a.id)).at(-1);
+      const since = r.at ? Date.parse(r.at) : NaN;
+      if (!Number.isFinite(since)) return r;
+      const match = agents.filter(a => (a.label ?? "").toLowerCase() === r.label && !bound.has(a.id) &&
+        Number.isFinite(Date.parse(a.started_at)) && Date.parse(a.started_at) >= since).at(-1);
       if (!match) return r;
       bound.add(match.id);
       changed = true;

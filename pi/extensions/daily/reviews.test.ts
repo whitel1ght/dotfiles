@@ -52,7 +52,8 @@ test("review admission preserves exact roles and tools, capacity, ownership, pau
   assert.throws(() => reserveReview(q, [], "a", input, base.pool), /read-only/);
   writeFileSync(file, body);
   for (const changed of [state.replace("owner=main", "owner=external:ECFX-11"), state.replace("priority: -", "priority: ecfx-12"),
-    state + "\npause: all", state + "\npause: ecfx-11", state.replace("needs_you=no", "needs_you=yes"), state + "\nmax_agents: ?"]) {
+    state.replace("priority: -", "priority: -\npause: all"), state.replace("priority: -", "priority: -\npause: ecfx-11"),
+    state.replace("needs_you=no", "needs_you=yes"), state.replace("max_agents: 1", "max_agents: ?")]) {
     const denied = reconcileQueue({ ...base, state: changed });
     assert.throws(() => reserveReview(denied, [], "a", input, base.pool));
     assert.ok(!reviewCurrent(denied, r));
@@ -214,8 +215,15 @@ test("uncertain review launch reconciles by label after reload and releases fini
   const launch = (call: string, role: string, label: string) =>
     a.call(call, { ...input, role, label, task: "Review only." });
   assert.equal(launch("uncertain", specialist, "review:ecfx-11:security"), undefined);
-  writeMeta({ id: "revrun", role: specialist, model: input.model, label: "review:ecfx-11:security", owner_session: "owner" } as never);
+  assert.equal(launch("oldonly", specialist, "review:ecfx-12:security"), undefined);
+  writeMeta({ id: "20251231-120000-old1", role: specialist, model: input.model, label: "review:ecfx-12:security",
+    owner_session: "owner", started_at: "2025-12-31T12:00:00Z" } as never);
+  exit("20251231-120000-old1");
+  writeMeta({ id: "revrun", role: specialist, model: input.model, label: "review:ecfx-11:security",
+    owner_session: "owner", started_at: new Date().toISOString() } as never);
   a.fire("session_shutdown"); a = await open();
+  assert.equal(latestReviews().find(r => r.call === "oldonly").id, undefined,
+    "an older same-label agent from a prior day never binds to a new review reservation");
   await a.commands.get("daily-review").handler("release uncertain", ctx);
   assert.match(notices.at(-1)!, /exists or is uncertain/);
   assert.equal(latestReviews()[0].id, "revrun", "reload reconciles the uncertain label to the pi-sub agent id");
@@ -225,7 +233,8 @@ test("uncertain review launch reconciles by label after reload and releases fini
   assert.equal(latestReviews()[0].consumed, true, "release by agent-id finds the label-bound review");
 
   assert.equal(launch("uncertain2", "prod-readiness", "review:ecfx-11:prod"), undefined);
-  writeMeta({ id: "revdone", role: "prod-readiness", model: input.model, label: "review:ecfx-11:prod", owner_session: "owner" } as never);
+  writeMeta({ id: "revdone", role: "prod-readiness", model: input.model, label: "review:ecfx-11:prod",
+    owner_session: "owner", started_at: new Date().toISOString() } as never);
   exit("revdone");
   a.fire("session_shutdown"); a = await open();
   await a.commands.get("daily-review").handler("release uncertain2", ctx);

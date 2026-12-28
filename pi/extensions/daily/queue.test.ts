@@ -429,7 +429,9 @@ test("v2 replay: approved approach brief and review gate guards", async t => {
   a.bash("~/.local/bin/review-gate ecfx/ecfx-dashboard 7");
   assert.equal(a.call("DASHBOARD-7", "worker", v2Defaults.bounded, "review brief", "rev-fail-launch"), undefined);
   a.handlers.tool_result({ toolName: "subagent", toolCallId: "rev-fail-launch", input: {}, isError: true, details: {} }, f.ctx);
-  assert.equal(a.call("DASHBOARD-7", "worker", v2Defaults.bounded, "review brief", "rev-2"), undefined, "sync launch error restores the consumed review gate");
+  assert.equal(a.call("DASHBOARD-7", "worker", v2Defaults.bounded, "review brief", "rev-blocked"), undefined, "sync launch error restores the consumed review gate");
+  a.handlers.tool_execution_end({ toolName: "subagent", toolCallId: "rev-blocked", isError: true }, f.ctx);
+  assert.equal(a.call("DASHBOARD-7", "worker", v2Defaults.bounded, "review brief", "rev-2"), undefined, "later-guard block restores the consumed review gate");
   a.result("rev-2", "revJob");
   assert.equal(f.outcomes.filter(o => o.kind === "dispatch").length, 2, "failed launch records no dispatch");
 });
