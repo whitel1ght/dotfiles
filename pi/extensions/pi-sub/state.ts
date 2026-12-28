@@ -40,6 +40,9 @@ export type Meta = {
   argv: string[];
 };
 
+/** Fallback for a vanished wrapper when a malformed exit.json already exists. */
+export const VANISHED_EXIT = "exit.vanished.json";
+
 export type Exit = {
   code: number | null;
   signal: string | null;
@@ -178,19 +181,24 @@ export function readExit(id: string): Exit | undefined {
   const sig = signature(st);
   const hit = exitCache.get(id);
   if (hit !== undefined && hit.sig === sig) return hit.exit;
+  let raw: string;
   try {
-    // A half-written exit.json is not an exit: the agent is still running.
-    const exit = parseExit(readFileSync(path, "utf8"));
-    if (exit === undefined) {
-      exitCache.delete(id);
-      return undefined;
-    }
-    exitCache.set(id, { sig, exit });
-    return exit;
+    raw = readFileSync(path, "utf8");
   } catch {
     exitCache.delete(id);
     return undefined;
   }
+  const exit = parseExit(raw);
+  if (exit === undefined) {
+    exitCache.delete(id);
+    try {
+      return parseExit(readFileSync(join(agentDir(id), VANISHED_EXIT), "utf8"));
+    } catch {
+      return undefined;
+    }
+  }
+  exitCache.set(id, { sig, exit });
+  return exit;
 }
 
 export function isDelivered(id: string): boolean {

@@ -13,6 +13,7 @@ import {
   readExit,
   readMeta,
   stateDir,
+  VANISHED_EXIT,
   writeMeta,
   type Exit,
   type Meta,
@@ -870,19 +871,166 @@ test("recordWrapperVanished never replaces a valid exit published during publica
   }
 });
 
-test("recordWrapperVanished safely replaces a malformed exit", () => {
+test("recordWrapperVanished keeps a malformed exit and publishes a separate fallback", () => {
   const root = sandbox();
   try {
     const m = meta();
     writeMeta(m);
-    writeFileSync(join(stateDir(), m.id, "exit.json"), `{"how":"done","cod`);
+    const dir = join(stateDir(), m.id);
+    const bad = `{"how":"done","cod`;
+    writeFileSync(join(dir, "exit.json"), bad);
     const got = recordWrapperVanished(m.id, new Date("2026-10-14T10:05:00Z"));
     assert.equal(got.how, "failed");
     assert.equal(got.reason, "interrupted");
     assert.equal(got.error, "wrapper vanished");
+    assert.equal(readFileSync(join(dir, "exit.json"), "utf8"), bad);
     assert.deepEqual(readExit(m.id), got);
-    const leftovers = readdirSync(join(stateDir(), m.id)).filter((f) => /\.(tmp|bad)$/.test(f));
+    assert.ok(existsSync(join(dir, VANISHED_EXIT)));
+    const leftovers = readdirSync(dir).filter((f) => /\.(tmp|bad)$/.test(f));
     assert.deepEqual(leftovers, []);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("recordWrapperVanished lets a valid exit beat a malformed one during publication", () => {
+  const root = sandbox();
+  try {
+    const m = meta();
+    writeMeta(m);
+    const dir = join(stateDir(), m.id);
+    writeFileSync(join(dir, "exit.json"), `{"how":"done","cod`);
+    const valid: Exit = { code: 42, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "failed", reason: "error" };
+    const original = fs.linkSync;
+    let injected = false;
+    (fs as any).linkSync = (...args: any[]) => {
+      if (!injected) {
+        injected = true;
+        writeExit(m.id, valid);
+      }
+      return (original as any)(...args);
+    };
+    syncBuiltinESMExports();
+    try {
+      const got = recordWrapperVanished(m.id, new Date("2026-10-14T10:05:00Z"));
+      assert.equal(injected, true);
+      assert.deepEqual(got, valid);
+      assert.deepEqual(readExit(m.id), valid);
+      assert.equal(existsSync(join(dir, VANISHED_EXIT)), false);
+    } finally {
+      (fs as any).linkSync = original;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("recordWrapperVanished never overwrites a raced vanished fallback", () => {
+  const root = sandbox();
+  try {
+    const m = meta();
+    writeMeta(m);
+    const dir = join(stateDir(), m.id);
+    writeFileSync(join(dir, "exit.json"), `{"how":"done","cod`);
+    const competitor: Exit = { code: null, signal: null, ended_at: "2026-10-14T10:04:00Z", how: "failed", reason: "interrupted", error: "wrapper vanished" };
+    const original = fs.linkSync;
+    let injected = false;
+    (fs as any).linkSync = (...args: any[]) => {
+      if (String(args[1]).endsWith(VANISHED_EXIT) && !injected) {
+        injected = true;
+        writeFileSync(String(args[1]), JSON.stringify(competitor));
+      }
+      return (original as any)(...args);
+    };
+    syncBuiltinESMExports();
+    try {
+      const got = recordWrapperVanished(m.id, new Date("2026-10-14T10:05:00Z"));
+      assert.equal(injected, true);
+      assert.deepEqual(got, competitor);
+      assert.deepEqual(readExit(m.id), competitor);
+    } finally {
+      (fs as any).linkSync = original;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("recordWrapperVanished does not fall back on a transient exit.json read error", () => {
+  const root = sandbox();
+  try {
+    const m = meta();
+    writeMeta(m);
+    const dir = join(stateDir(), m.id);
+    const bad = `{"how":"done","cod`;
+    writeFileSync(join(dir, "exit.json"), bad);
+    const original = fs.readFileSync;
+    (fs as any).readFileSync = (...args: any[]) => {
+      if (String(args[0]).endsWith("exit.json")) {
+        const err: any = new Error("transient read failure");
+        err.code = "EIO";
+        throw err;
+      }
+      return (original as any)(...args);
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => recordWrapperVanished(m.id, new Date("2026-10-14T10:05:00Z")), /cannot confirm malformed exit\.json/);
+      assert.equal(existsSync(join(dir, VANISHED_EXIT)), false);
+      assert.equal(original(join(dir, "exit.json"), "utf8"), bad);
+    } finally {
+      (fs as any).readFileSync = original;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("Watcher reports a vanished publication failure without delivering, then retries", async () => {
+  const root = sandbox();
+  try {
+    const m = meta({ pid: 4194304, pgid: 4194304 });
+    writeMeta(m);
+    const dir = join(stateDir(), m.id);
+    writeFileSync(join(dir, "exit.json"), `{"how":"done","cod`);
+    const sent: string[] = [];
+    const errors: unknown[] = [];
+    const watcher = new Watcher("sess-a", () => {}, (t) => sent.push(t), {
+      ps: () => "",
+      onError: (e) => errors.push(e),
+      now: () => Date.parse("2026-10-14T10:04:12Z"),
+    });
+    const original = fs.linkSync;
+    let failed = false;
+    (fs as any).linkSync = (...args: any[]) => {
+      if (String(args[1]).endsWith(VANISHED_EXIT) && !failed) {
+        failed = true;
+        const err: any = new Error("disk full");
+        err.code = "ENOSPC";
+        throw err;
+      }
+      return (original as any)(...args);
+    };
+    syncBuiltinESMExports();
+    try {
+      await (watcher as any).sweep();
+    } finally {
+      (fs as any).linkSync = original;
+      syncBuiltinESMExports();
+    }
+    assert.equal(failed, true);
+    assert.equal(errors.length, 1);
+    assert.equal(sent.length, 0);
+    assert.equal(isDelivered(m.id), false);
+    assert.equal(readExit(m.id), undefined);
+    await (watcher as any).sweep();
+    assert.equal(sent.length, 1);
+    assert.ok(isDelivered(m.id));
+    assert.equal(readExit(m.id)?.error, "wrapper vanished");
+    assert.ok(existsSync(join(dir, VANISHED_EXIT)));
   } finally {
     cleanup(root);
   }

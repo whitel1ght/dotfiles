@@ -15,6 +15,7 @@ import {
   readExit,
   readMeta,
   stateDir,
+  VANISHED_EXIT,
   writeMeta,
   type Exit,
   type Meta,
@@ -119,6 +120,22 @@ test("readExit returns undefined for an unparseable exit.json", () => {
   // A half-written exit.json is not an exit: the agent is still running.
   writeFileSync(join(stateDir(), m.id, "exit.json"), `{"how":"done","cod`);
   assert.equal(readExit(m.id), undefined);
+  cleanup(root);
+});
+
+test("readExit falls back to the vanished record only when exit.json is malformed", () => {
+  const root = sandbox();
+  const m = meta();
+  writeMeta(m);
+  const dir = join(stateDir(), m.id);
+  const fallback: Exit = { code: null, signal: null, ended_at: "2026-10-14T10:20:00Z", how: "failed", reason: "interrupted" };
+  writeFileSync(join(dir, VANISHED_EXIT), JSON.stringify(fallback));
+  assert.equal(readExit(m.id), undefined);
+  writeFileSync(join(dir, "exit.json"), `{"how":"done","cod`);
+  assert.deepEqual(readExit(m.id), fallback);
+  const real: Exit = { code: 0, signal: null, ended_at: "2026-10-14T10:21:00Z", how: "done" };
+  writeExit(m.id, real);
+  assert.deepEqual(readExit(m.id), real);
   cleanup(root);
 });
 
