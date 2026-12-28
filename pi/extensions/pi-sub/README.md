@@ -35,9 +35,14 @@ the owner session branch. A watcher in the owning session batches same-sweep com
 recovery-format `[pi-sub]` wake with `triggerTurn`, each block carrying the last 30 lines/2,500 chars
 of `result.md` (with `… (truncated)` when cut) and the result/activity paths, so the session reacts
 without anyone typing. Enqueue does not mark
-delivery: only a persisted `custom_message` on the current branch (checked at `turn_end` or
-reconciled once at startup) writes `delivered`. In-flight wakes are not resent on sweeps,
-unconfirmed wakes recover on restart or after a cleared queue, and the custom details
+delivery: only a persisted `custom_message` on the current branch (checked at `agent_settled`
+and reconciled at `session_start`) writes `delivered`. In-flight wakes are not resent on sweeps;
+an aborted settlement reconciles persisted entries first but retains unconfirmed queued wakes
+until the next normal settlement or restart, and unconfirmed wakes recover on restart or after
+a cleared queue. Failed idle-start sends retry through `deliverPending` with capped exponential
+backoff (1s base, 30s cap, at most five retries: 1s, 2s, 4s, 8s, 16s) only while the same
+session is idle and no `agent_start` occurred since the wake, never timing out active or queued
+sends, and the custom details
 (`{ version: 2, blocks: [{ id, ended_at, role, status, model, label, start, end }] }`, UTF-16
 content offsets; version 1 still parses for legacy acks) let delivery matching ignore stale owners
 and sessions without copying report bodies. Sending a wake never acknowledges or releases a review;
