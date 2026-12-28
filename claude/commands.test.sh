@@ -29,7 +29,19 @@ done
 for f in claude/commands/orchestrate.md pi/prompts/orchestrate.md; do
   echo "$f"
   file="$ROOT/$f"
-  for needle in 'Batch independent work' 'Unknown CLI syntax' 'dependent' 'parallel'; do
+  if [ "$f" = claude/commands/orchestrate.md ]; then
+    heavy="claude/orchestrate-heavy.md"  # pi has no superpowers: lean only, no heavy file
+    if [ -s "$ROOT/$heavy" ] && grep -qF "/$heavy" "$file"; then
+      pass "links to $heavy"
+    else
+      fail "links to $heavy" "missing reference or link in $f"
+    fi
+  elif grep -qF 'superpowers:' "$file" || [ -e "$ROOT/pi/orchestrate-heavy.md" ]; then
+    fail "pi twin stays lean (no superpowers heavy route)" "heavy route crept into the pi twin"
+  else
+    pass "pi twin stays lean (no superpowers heavy route)"
+  fi
+  for needle in 'git diff --stat' 'dependent pieces in order' 'independent pieces in parallel'; do
     if grep -qF -- "$needle" "$file"; then pass "has $needle"; else fail "has $needle" "[$needle] not in $f"; fi
   done
 done
