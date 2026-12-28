@@ -316,18 +316,10 @@ sync_git_exclude() {
 }
 
 # Claude Code configuration
-# Skills are no longer linked into ~/.claude/skills. That directory was a single
-# namespace shared by every project, so everything in it reached the system
-# prompt of every session whether or not it applied. They are published as a
-# marketplace instead: a repository names the plugins it wants in its own
-# .claude/settings.json, the names arrive namespaced, and nothing loads unasked.
-#
-#   claude plugin install personal@dmitry-dotfiles --scope project
-#
-# Refresh vendored third-party skills first — the sync also regenerates the
-# personal wrapper and the marketplace manifest. Guarded because install.sh runs
-# under `set -e`: a failed sync must fall back to the committed copies, not abort
-# the install.
+# Personal skills live in pi/skills. Claude's daily and vendored plugins are
+# available from the dotfiles marketplace, not linked into ~/.claude/skills.
+# Refresh vendored skills and the marketplace manifest first. A failed sync
+# falls back to the committed copies instead of aborting the install.
 if [ "${SKILLS_SYNC:-1}" != "0" ] && [ -x "$DOTFILES_DIR/claude/vendor-sync.sh" ]; then
     "$DOTFILES_DIR/claude/vendor-sync.sh" || log_warn "Vendor sync failed — using committed copies"
 fi
@@ -342,7 +334,7 @@ if [ -f "$DOTFILES_DIR/claude/CLAUDE.md" ]; then
     create_symlink "$DOTFILES_DIR/claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
 fi
 
-# Commands are the exception to the rule above: global, but typed only. Each
+# These commands are global, but typed only. Each
 # declares `disable-model-invocation: true`, which keeps its description out of
 # the system prompt — the body loads only when invoked as /name.
 link_dir_contents "$DOTFILES_DIR/claude/commands" "$HOME/.claude/commands"

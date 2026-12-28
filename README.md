@@ -12,7 +12,7 @@ Personal configuration files for macOS development tools.
 ├── superfile/      # superfile terminal file manager config
 ├── nvim/           # Neovim configuration
 ├── zsh/            # Zsh configuration (.zshrc, .zprofile, .p10k.zsh)
-├── claude/         # Claude Code: personal skills, agents, commands, settings, CLAUDE.md
+├── claude/         # Claude Code: daily and vendored plugins, commands, CLAUDE.md
 ├── pi/             # Pi: settings, models, MCP servers, skills, modules, extensions
 ├── repy/           # repy ebook reader config
 ├── mrglass/        # mrglass credentials template (Jira)
@@ -91,7 +91,7 @@ The brew script will:
 - **Neovim**: `~/.config/nvim/`
 - **Zsh**: `~/.zshrc`, `~/.zprofile`, `~/.p10k.zsh`
 - **Claude Code**: `~/.claude/CLAUDE.md`, `~/.claude/settings.json`, and per-item
-  links inside `~/.claude/skills/` and `~/.claude/agents/`
+  links inside `~/.claude/commands/`
 - **repy**: `~/.config/repy/configuration.json`, and `macdict` in `~/.local/bin/`
 
 ## macOS daemons
@@ -394,22 +394,16 @@ Settings that differ from the stock defaults:
 
 ## Claude Code
 
-Personal Claude Code components live in `claude/`:
-
-```
-claude/
-├── skills/         # personal skills (one directory per skill)
-├── agents/         # personal subagent definitions
-├── settings.json   # global Claude Code settings
-└── CLAUDE.md       # global personal instructions
-```
+`claude/` holds the daily plugin, vendored plugins, global commands, and shared
+instructions. Personal skills such as `find-auto-tickets` and `vendor-skill`
+live only in `pi/skills/`.
 
 ### Vendored third-party skills
 
 `claude/vendor/` holds skills cherry-picked from other people's repos. Each
-subdirectory is one upstream author, packaged as a Claude Code *skills-dir
-plugin* — so its skills load namespaced (`mattpocock:grilling`) and can never
-collide with the bare names in `claude/skills/`.
+subdirectory packages one upstream source as a Claude Code plugin, so its
+skills load namespaced (`mattpocock:grilling`). Use the pi `vendor-skill` skill
+or declare sources directly.
 
 Declare what you want in `claude/vendor.json`:
 
@@ -423,53 +417,20 @@ Declare what you want in `claude/vendor.json`:
 `ref` takes a branch or tag name — not a raw commit SHA. It defaults to `HEAD`,
 the remote's default branch; pin a tag to freeze one source.
 
-`./install.sh` re-syncs every source on each run and `install.sh` links the
-wrappers into `~/.claude/skills/`. Skip the network with
-`SKILLS_SYNC=0 ./install.sh`.
+`./install.sh` syncs vendored sources and registers or refreshes the
+`dmitry-dotfiles` marketplace. Skip the vendor sync with
+`SKILLS_SYNC=0 ./install.sh`. From a project that needs a vendored plugin,
+run `claude plugin install <author>@dmitry-dotfiles --scope project`.
 
 Updates are applied to the working tree but **never committed**, so
 `git diff claude/vendor/` always shows exactly what upstream changed — review it
 before committing. `claude/vendor.lock.json` records the exact commit vendored.
 
-Contents of `claude/vendor/*/skills/` are byte-exact upstream copies and are
-destroyed on the next sync. To modify one, copy it into `claude/skills/`.
+Contents of `claude/vendor/*/skills/` are byte-exact upstream copies; local
+edits are lost on sync. For a customized Claude version, vendor from a fork.
+For a pi-only adaptation, maintain it under `pi/skills/`.
 
 Requires `jq`. Run `./claude/vendor-sync.test.sh` to test the sync itself.
-
-`settings.json` and `CLAUDE.md` are symlinked as whole files. **Skills and agents
-are linked per item**, not as whole directories — this is deliberate. The work
-repo [`claude-components`](https://gitlab.com/ecfx/claude-components) symlinks all
-of `~/.claude/skills` and `~/.claude/agents` to itself, so linking the directories
-here would clobber it. Linking each skill individually lets personal and work
-components share one directory:
-
-```
-~/.claude/skills/           <- claude-components (whole directory)
-├── commit-msg/             (work)
-├── mr-review/              (work)
-└── vendor-skill/  -> ~/projects/dotfiles/claude/skills/vendor-skill
-```
-
-### Adding a personal skill
-
-1. `mkdir -p claude/skills/my-skill` and add a `SKILL.md` with YAML frontmatter
-   (`name` and `description` are required — without them the skill is silently
-   undiscoverable).
-2. Run `./install.sh`.
-
-Both the symlink and the ignore-list entry (below) are handled automatically.
-
-### Interaction with claude-components
-
-Because personal skills are linked *into* a directory that claude-components owns,
-they appear inside that repo's working tree. `install.sh` keeps a managed block in
-`claude-components/.git/info/exclude` listing them, so they stay out of its
-`git status`. That file is local-only and never committed, so it affects nobody
-else. Override the location with `CLAUDE_COMPONENTS_DIR` if you clone it elsewhere.
-
-Order doesn't matter: run either repo's setup script first. If `claude-components`
-later replaces the `~/.claude/skills` symlink, re-run `./install.sh` to restore the
-personal links.
 
 ## Pi
 

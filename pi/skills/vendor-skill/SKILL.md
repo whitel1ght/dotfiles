@@ -7,9 +7,8 @@ description: >-
 
 # Vendor Skill
 
-Add a third-party skill to `claude/vendor.json` and sync it, so it loads
-namespaced as `<author>:<skill>` and cannot collide with the personal skills in
-`claude/skills/`.
+This pi skill adds a third-party skill to `claude/vendor.json` and syncs it for
+Claude, where it loads as `<author>:<skill>` when its plugin is enabled.
 
 Read `README.md`'s "Vendored third-party skills" section if you need background
 on the mechanism.
@@ -23,13 +22,13 @@ A repo, and optionally a skill name:
 
 ## Steps
 
-Work from the dotfiles repo. `find-skill.sh` sits beside this file; call it by
-its path in the repo, not through `~/.claude/skills/`.
+Work from the dotfiles repo. Run `find-skill.sh` beside this file in
+`pi/skills/vendor-skill/`.
 
 ### 1. Find the skill
 
 ```bash
-./claude/skills/vendor-skill/find-skill.sh <repo> [name]
+./pi/skills/vendor-skill/find-skill.sh <repo> [name]
 ```
 
 Exit codes: `0` printed at least one path, `1` nothing matched, `2` the repo
@@ -44,13 +43,13 @@ could not be read.
 - **no name given** — show the full list, grouped by their parent directory so
   categories read clearly, and ask which to vendor.
 
-Stop and ask whenever the answer is not exactly one path. Vendoring the wrong
-skill is silent — it just quietly appears in every session.
+Stop and ask whenever the answer is not exactly one path, so the wrapper
+doesn't quietly pick up the wrong skill.
 
 ### 2. Resolve the canonical URL and the wrapper
 
 ```bash
-URL=$(./claude/skills/vendor-skill/find-skill.sh --url <repo>)
+URL=$(./pi/skills/vendor-skill/find-skill.sh --url <repo>)
 ```
 
 Always match against this URL, never the shorthand — `claude/vendor.json`
@@ -106,24 +105,32 @@ instead if the user asks to pin it. A raw commit SHA is not supported.
 ./claude/vendor-sync.sh
 ```
 
-**If the wrapper is new, also run `./install.sh`** — the sync writes
-`claude/vendor/<wrapper>/`, but it is `install.sh` that symlinks it into
-`~/.claude/skills/`. Without that step a brand-new author is vendored but never
-loads. An existing wrapper is already linked, so the sync alone is enough.
+The sync writes `claude/vendor/<wrapper>/` and regenerates the marketplace.
+To enable the wrapper after reviewing the diff, first register the marketplace
+with `claude plugin marketplace add "$PWD/claude"` from the dotfiles root, or
+refresh an existing registration with `claude plugin marketplace update dmitry-dotfiles`.
+Then, from the target project:
+
+```bash
+claude plugin install <wrapper>@dmitry-dotfiles --scope project
+```
+
+If already installed, use `claude plugin update <wrapper>@dmitry-dotfiles`
+instead.
 
 ### 6. Report
 
 ```bash
-claude plugin details <wrapper>@skills-dir
+claude plugin details <wrapper>@dmitry-dotfiles
 ```
 
-Tell the user what was added, the wrapper's new always-on token cost, and that
-the skill is available next session.
+Tell the user what was vendored, the projected token cost if available, and
+whether the plugin still needs to be installed or updated in the target project.
 
 Then show them the pending change:
 
 ```bash
-git status --short claude/vendor claude/vendor.json claude/vendor.lock.json
+git status --short claude/vendor claude/vendor.json claude/vendor.lock.json claude/.claude-plugin/marketplace.json
 ```
 
 **Do not commit.** Leaving the change unstaged is deliberate throughout this
@@ -132,9 +139,10 @@ content before accepting it. Offer to commit; let them answer.
 
 ## Notes
 
-- Vendored directories are byte-exact upstream copies and are destroyed on the
-  next sync. To modify one, copy it into `claude/skills/` instead.
+- Vendored directories are byte-exact upstream copies; local edits are lost on
+  sync. For a customized Claude version, vendor from a fork. For a pi-only
+  adaptation, put the maintained copy under `pi/skills/`.
 - Removing a skill is the reverse: delete its path from `claude/vendor.json` and
   run `./claude/vendor-sync.sh`. Removing a source's last skill leaves an empty
   `skills` array, which the sync rejects — delete the whole source entry instead.
-- `find-skill.sh` has tests: `./claude/skills/vendor-skill/find-skill.test.sh`.
+- `find-skill.sh` has tests: `./pi/skills/vendor-skill/find-skill.test.sh`.

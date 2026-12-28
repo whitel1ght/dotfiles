@@ -24,9 +24,8 @@ expand_repo_url() {
     esac
 }
 
-# The dotfiles repo root, resolved from this script's PHYSICAL location. The
-# script is symlinked into ~/.claude/skills/, so following the link matters:
-# dirname of the symlink would point at the wrong tree entirely.
+# Find the dotfiles root from the script's physical path, even if invoked
+# through a symlink outside the checkout.
 repo_root() {
     local src="${BASH_SOURCE[0]}" dir
     while [ -L "$src" ]; do

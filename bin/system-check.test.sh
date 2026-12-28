@@ -45,14 +45,13 @@ cask "sing-box"
 EOF
 cat > "$REPO/install.sh" <<'EOF'
 #!/bin/bash
-#   claude plugin install personal@my-dotfiles --scope project
 if command -v claude >/dev/null 2>&1; then
     claude plugin marketplace add "$DOTFILES_DIR/claude" >/dev/null 2>&1 \
         || claude plugin marketplace update my-dotfiles >/dev/null 2>&1
 fi
 EOF
 cat > "$REPO/claude/.claude-plugin/marketplace.json" <<'EOF'
-{"name": "my-dotfiles", "plugins": [{"name": "personal"}, {"name": "daily"}]}
+{"name": "my-dotfiles", "plugins": [{"name": "daily"}]}
 EOF
 cat > "$REPO/pi/settings.json" <<'EOF'
 {"packages": ["npm:pi-web-access", "npm:@scope/pkg@1.2.0", "git:github.com/obra/superpowers", "npm:not-installed"]}

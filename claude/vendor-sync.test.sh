@@ -289,7 +289,7 @@ assert_eq "yes" "$(is_file "$ROOT/dotfiles/vendor/fix/skills/grilling/SKILL.md")
 assert_eq "yes" "$(is_file "$ROOT/dotfiles/vendor/fix/skills/wayfinder/SKILL.md")" \
     "failed source leaves wayfinder intact (guards wholesale replacement staging)"
 
-# A first-ever failure must not leave an empty wrapper for install.sh to link.
+# A first-ever failure must not leave an empty wrapper on disk.
 new_sandbox
 mkdir -p "$UPSTREAM/skills/broken" && echo hi > "$UPSTREAM/skills/broken/notes.md"
 git -C "$UPSTREAM" add -A && git -C "$UPSTREAM" commit -qm "add broken"
@@ -443,7 +443,7 @@ assert_eq "yes" "$(is_dir "$ROOT/dotfiles/vendor/keep")" \
 assert_eq "null" "$(jq -r '.sources.drop // "null"' "$LOCK")" \
     "removed source is pruned from the lockfile"
 
-mkdir -p "$ROOT/dotfiles/daily/.claude-plugin"
+mkdir -p "$ROOT/dotfiles/daily/.claude-plugin" "$ROOT/dotfiles/personal"
 cp "$TEST_DIR/daily/.claude-plugin/plugin.json" "$ROOT/dotfiles/daily/.claude-plugin/"
 MP="$ROOT/dotfiles/.claude-plugin/marketplace.json"
 assert_eq './vendor/keep' "$(jq -r '.plugins[] | select(.name == "keep") | .source' "$MP")" \
@@ -458,12 +458,16 @@ assert_eq 0 "$?" "sync accepts removing the last source"
 assert_eq "no" "$(exists "$ROOT/dotfiles/vendor/keep")" "last wrapper is pruned"
 assert_eq '{"sources":{}}' "$(jq -c . "$LOCK")" "last lock entry is pruned"
 assert_eq '["./daily"]' "$(jq -c '[.plugins[].source]' "$MP")" \
-    "pruning the last source leaves only daily registered"
+    "pruning the last source leaves only daily registered, ignoring a stale personal wrapper"
 
 new_sandbox
+mkdir -p "$ROOT/dotfiles/skills/legacy"
+printf '# Legacy skill\n' > "$ROOT/dotfiles/skills/legacy/SKILL.md"
 write_manifest '{"sources":[]}'
 run_sync >/dev/null 2>&1
 assert_eq 0 "$?" "sync accepts an empty manifest on a fresh checkout"
+assert_eq "no" "$(exists "$ROOT/dotfiles/personal")" \
+    "sync no longer generates a wrapper for local skills"
 assert_eq '{"sources":{}}' "$(jq -c . "$ROOT/dotfiles/vendor.lock.json")" \
     "fresh empty manifest generates a valid lockfile"
 assert_eq '[]' "$(jq -c '.plugins' "$ROOT/dotfiles/.claude-plugin/marketplace.json")" \

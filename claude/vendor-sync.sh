@@ -156,7 +156,7 @@ fetch_source() {
 
 # Drop the staging directory, and the wrapper too when this was a first-ever
 # sync that never produced content — an empty wrapper survives prune (the source
-# is still in the manifest) and install.sh would symlink it into ~/.claude/skills/.
+# is still in the manifest) even though there is no plugin to load.
 abandon_staged() {
     rm -rf "$1/.skills.staged"
     rmdir "$1" 2>/dev/null
@@ -266,8 +266,8 @@ write_readme() {
         done
         echo
         echo "Contents of \`skills/\` are byte-exact copies of upstream."
-        echo "To modify one, copy it into \`claude/skills/\` instead — edits here"
-        echo "are destroyed on the next sync."
+        echo "Local edits are destroyed on the next sync. For a customized Claude"
+        echo "version, vendor from a fork via \`claude/vendor.json\`."
     } > "$VENDOR_DIR/$name/README.md"
 }
 
@@ -302,35 +302,12 @@ write_artefacts() {
     return 0
 }
 
-# Wrap the hand-written skills in claude/skills/ as a plugin so they load the
-# same way everything else does: named in a repository's settings, namespaced,
-# no flag. The skills stay where they are and the wrapper links to them —
-# plugin SKILLS may be symlinks (plugin AGENTS may not, but there are none here).
-build_personal_wrapper() {
-    local dir="$VENDOR_ROOT/personal" src n
-    src="$VENDOR_ROOT/skills"
-    [ -d "$src" ] || return 0
-
-    rm -rf "$dir"
-    mkdir -p "$dir/.claude-plugin" "$dir/skills" || return 1
-    for n in "$src"/*/; do
-        [ -f "${n}SKILL.md" ] || continue
-        ln -sfn "${n%/}" "$dir/skills/$(basename "${n%/}")"
-    done
-    jq -n --arg desc "$GENERATED_NOTE Personal skills from dotfiles." \
-        '{"$schema":"https://anthropic.com/claude-code/plugin.schema.json",
-          name:"personal", version:"0.0.0", description:$desc}' \
-        > "$dir/.claude-plugin/plugin.json"
-}
-
-# One marketplace over both kinds of wrapper, so `claude plugin marketplace add`
-# on this directory exposes the personal skills and every vendored source.
+# The marketplace exposes the daily plugin and every vendored source.
 write_marketplace() {
     local dir="$VENDOR_ROOT/.claude-plugin" entries name
     mkdir -p "$dir" || return 1
 
-    entries="$( { [ -d "$VENDOR_ROOT/personal" ] && jq -n \
-            '{name:"personal", description:"Personal skills from dotfiles.", source:"./personal"}'
+    entries="$( {
         [ -f "$VENDOR_ROOT/daily/.claude-plugin/plugin.json" ] && jq -n \
             '{name:"daily", description:"Daily workflow: /run-day, /daily:review, /daily:ask-wiki, jira-write and the plan panel.", source:"./daily"}'
         while IFS= read -r name; do
@@ -438,7 +415,6 @@ main() {
     done <<< "$(source_names)"
 
     prune_removed || { log_warn 'could not prune removed sources'; failed=1; }
-    build_personal_wrapper || log_warn 'could not build the personal wrapper'
     write_marketplace || { log_warn 'could not write the marketplace manifest'; failed=1; }
     [ "$failed" -eq 0 ] || return 2
     return 0
