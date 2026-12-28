@@ -551,6 +551,10 @@ fi
 if [ -f "$DOTFILES_DIR/bin/review-gate" ]; then
     create_symlink "$DOTFILES_DIR/bin/review-gate" "$HOME/.local/bin/review-gate"
 fi
+# review-metrics aggregates per-lens finding yield from /review-local JSONL rows.
+if [ -f "$DOTFILES_DIR/bin/review-metrics" ]; then
+    create_symlink "$DOTFILES_DIR/bin/review-metrics" "$HOME/.local/bin/review-metrics"
+fi
 # commit-claim checks a reported commit against its assigned worktree HEAD before run-day accepts a report.
 if [ -f "$DOTFILES_DIR/bin/commit-claim" ]; then
     create_symlink "$DOTFILES_DIR/bin/commit-claim" "$HOME/.local/bin/commit-claim"
