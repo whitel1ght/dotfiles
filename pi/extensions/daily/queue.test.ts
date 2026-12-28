@@ -14,6 +14,15 @@ const row = (key: string, stage = "simple") => `- ${key} | class=auto | agent=- 
 const state = (...rows: string[]) => [`# run-day ${today}`, "max_agents: 2", "priority: -", ...rows, "notes:"].join("\n");
 const fixture: QueueInput = { today, diary: plan("- [ ] ECFX-11 fix", "- [ ] ECFX-12 fix", "- [ ] audit <!-- p1 -->"),
   state: state(row("p1"), row("ecfx-12", "approach"), row("ecfx-11")), provisional: "", pool: [v2Defaults.worker, v2Defaults.bounded], approved: true };
+test("a priority lock reads only the top-level priority header and blocks other plan lines", () => {
+  const diary = plan("- [ ] ECFX-11 fix", "- [ ] ECFX-12 fix");
+  const s = `${state(row("ecfx-11"), row("ecfx-12")).replace("priority: -", "priority: ecfx-11")}\n  priority: ecfx-12`;
+  const q = reconcileQueue({ ...fixture, diary, state: s });
+  assert.equal(q.error, "");
+  assert.deepEqual(q.eligible.map(c => c.label), ["ECFX-11"]);
+  assert.equal(q.candidates.find(c => c.key === "ecfx-12")?.blocked, "priority lock");
+});
+
 const labels = (overrides: Partial<QueueInput>) => reconcileQueue({ ...fixture, ...overrides }).eligible.map(c => c.label);
 
 // Invoke every handler registered for an event (accounting's message_end and the queue's

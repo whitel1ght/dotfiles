@@ -1,5 +1,5 @@
 import { test, expect } from 'claude-code/testing'
-import { externalKey, parseRunState } from './runstate.ts'
+import { externalKey, parseRunState, priorityKeys, runStateHeader } from './runstate.ts'
 import { RUN_STATE } from './fixtures.ts'
 
 test('parseRunState reads every field and lowercases the key', async () => {
@@ -69,4 +69,30 @@ test('round reads the id, and a dash or a missing field is empty', async () => {
   expect(parseRunState('- ecfx-1 | agent=- | round=abc')[0].round).toBe('abc')
   expect(parseRunState('- ecfx-1 | round=-')[0].round).toBe('')
   expect(parseRunState('- ecfx-1 | agent=a1')[0].round).toBe('')
+})
+
+test('runStateHeader reads top-level headers only, tolerates case and leading whitespace', async () => {
+  const state = [
+    '# run-day 2026-01-01',
+    '  Max_Agents: 3',
+    'Priority: ECFX-11, ECFX-12',
+    '- ecfx-11 | class=auto',
+    'notes:',
+    '  priority: ecfx-99',
+  ].join('\n')
+  expect(runStateHeader(state, 'max_agents')).toBe('3')
+  expect(runStateHeader(state, 'priority')).toBe('ecfx-11, ecfx-12')
+  expect(runStateHeader(state, 'pause')).toBe(null)
+})
+
+test('a duplicate header reads empty, and a notes line never acts as a header', async () => {
+  expect(runStateHeader('Priority: ecfx-1\npriority: ecfx-2\n- ecfx-1 | class=auto\n', 'priority')).toBe('')
+  expect(runStateHeader('# run-day 2026-01-01\nnotes:\n  priority: ecfx-12\n', 'priority')).toBe(null)
+})
+
+test('priorityKeys lists the named keys, with dash, empty or duplicate as none', async () => {
+  expect(priorityKeys('priority: -\n')).toEqual([])
+  expect(priorityKeys('priority: ECFX-11, ecfx-12\n')).toEqual(['ecfx-11', 'ecfx-12'])
+  expect(priorityKeys('priority: ecfx-1\npriority: ecfx-2\n')).toEqual([])
+  expect(priorityKeys('')).toEqual([])
 })
