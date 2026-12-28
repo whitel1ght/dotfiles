@@ -38,17 +38,23 @@ validate_manifest() {
         log_error "No manifest at $MANIFEST"
         return 1
     fi
-    if ! jq -e . "$MANIFEST" >/dev/null 2>&1; then
-        log_error "Manifest is not valid JSON: $MANIFEST"
+    # Require exactly one object with an explicit sources array. Reject empty
+    # fields and values that cannot round-trip through the line-based readers.
+    if ! jq -se '
+        def field: type == "string" and length > 0 and
+            (explode | all(. != 0 and . != 10 and . != 13));
+        length == 1 and (.[0] | type == "object" and
+            (.sources | type == "array" and all(.[];
+                type == "object" and (.name | field) and (.repo | field) and
+                (if has("ref") then (.ref == "" or (.ref | field)) else true end) and
+                (.skills | type == "array" and length > 0 and all(.[]; field)))))
+    ' "$MANIFEST" >/dev/null 2>&1; then
+        log_error "Invalid manifest: expected a JSON object with a sources array of valid source entries: $MANIFEST"
         return 1
     fi
 
-    local names name repo paths basenames
+    local names name paths basenames
     names="$(source_names)" || return 1
-    if [ -z "$names" ]; then
-        log_error "Manifest declares no sources"
-        return 1
-    fi
 
     if [ "$(printf '%s\n' "$names" | sort | uniq -d)" != "" ]; then
         log_error "Duplicate source names in manifest"
@@ -68,17 +74,7 @@ validate_manifest() {
             *[!A-Za-z0-9._-]*) log_error "Invalid source name: $name"; return 1 ;;
         esac
 
-        repo="$(source_field "$name" repo)"
-        if [ -z "$repo" ]; then
-            log_error "Source '$name' has no repo"
-            return 1
-        fi
-
-        paths="$(source_skills "$name")"
-        if [ -z "$paths" ]; then
-            log_error "Source '$name' lists no skills"
-            return 1
-        fi
+        paths="$(source_skills "$name")" || return 1
 
         # Wrapper namespacing means cross-source names cannot clash, but two
         # upstream paths sharing a basename would collide inside one wrapper.
@@ -360,15 +356,24 @@ prune_removed() {
         # -xF and `--`: the name is data, not a pattern and not an option.
         if ! printf '%s\n' "$names" | grep -qxF -- "$name"; then
             log_info "$name: pruning (no longer in manifest)"
-            rm -rf "$entry"
+            rm -rf "$entry" || return 1
         fi
     done
 
-    [ -f "$LOCKFILE" ] || return 0
-    tmp="$(mktemp)"
-    jq --argjson keep "$(printf '%s\n' "$names" | jq -R . | jq -s .)" \
-       '.sources |= with_entries(select(.key as $k | $keep | index($k)))' \
-       "$LOCKFILE" > "$tmp" && chmod 644 "$tmp" && mv "$tmp" "$LOCKFILE"
+    [ -z "$names" ] || [ -f "$LOCKFILE" ] || return 0
+    tmp="$(mktemp)" || return 1
+    if {
+        if [ -z "$names" ]; then
+            jq -n '{sources:{}}'
+        else
+            jq --argjson keep "$(jq -c '[.sources[].name]' "$MANIFEST")" \
+                '.sources |= with_entries(select(.key as $k | $keep | index($k)))' "$LOCKFILE"
+        fi
+    } > "$tmp" && chmod 644 "$tmp" && mv "$tmp" "$LOCKFILE"; then
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
 }
 
 main() {
@@ -432,9 +437,9 @@ main() {
         rm -rf "$tmp"
     done <<< "$(source_names)"
 
-    prune_removed
+    prune_removed || { log_warn 'could not prune removed sources'; failed=1; }
     build_personal_wrapper || log_warn 'could not build the personal wrapper'
-    write_marketplace  || log_warn 'could not write the marketplace manifest'
+    write_marketplace || { log_warn 'could not write the marketplace manifest'; failed=1; }
     [ "$failed" -eq 0 ] || return 2
     return 0
 }

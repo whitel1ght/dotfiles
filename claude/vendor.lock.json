@@ -1,24 +1,3 @@
 {
-  "sources": {
-    "mattpocock": {
-      "repo": "https://github.com/mattpocock/skills.git",
-      "ref": "main",
-      "resolved": "61703f8f71d668e40369940cc95e0d758d02e67b",
-      "fetchedAt": "2026-12-17T11:19:00Z",
-      "license": "LICENSE",
-      "skills": {
-        "teach": "skills/productivity/teach"
-      }
-    },
-    "lackeyjb": {
-      "repo": "https://github.com/lackeyjb/playwright-skill.git",
-      "ref": "HEAD",
-      "resolved": "dd47a6a023e249eb1b36e9e943eab89d0900865d",
-      "fetchedAt": "2026-10-08T11:36:32Z",
-      "license": "LICENSE",
-      "skills": {
-        "playwright-skill": "skills/playwright-skill"
-      }
-    }
-  }
+  "sources": {}
 }

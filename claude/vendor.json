@@ -1,20 +1,3 @@
 {
-  "sources": [
-    {
-      "name": "mattpocock",
-      "repo": "https://github.com/mattpocock/skills.git",
-      "ref": "main",
-      "skills": [
-        "skills/productivity/teach"
-      ]
-    },
-    {
-      "name": "lackeyjb",
-      "repo": "https://github.com/lackeyjb/playwright-skill.git",
-      "ref": "HEAD",
-      "skills": [
-        "skills/playwright-skill"
-      ]
-    }
-  ]
+  "sources": []
 }

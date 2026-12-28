@@ -92,6 +92,16 @@ new_sandbox
 write_manifest '{ not json'
 assert_fails 1 "malformed manifest is a hard error" -- run_sync
 
+for invalid in '{}' 'null' '[]' '{"sources":null}' '{"sources":{}}' \
+    '{"sources":[null]}' '{"sources":[{"name":"","repo":"repo","skills":["skill"]}]}' \
+    '{"sources":[{"name":"x","repo":"repo","skills":{"x":"skill"}}]}' \
+    '{"sources":[]} {"sources":[]}'; do
+    write_manifest "$invalid"
+    assert_fails 1 "invalid manifest shape is rejected: $invalid" -- run_sync
+done
+assert_eq "no" "$(exists "$ROOT/dotfiles/vendor.lock.json")" \
+    "invalid manifests do not create a lockfile"
+
 new_sandbox
 write_manifest "$(cat <<JSON
 { "sources": [ { "name": "dup", "repo": "$UPSTREAM_URL", "skills": [
@@ -432,6 +442,32 @@ assert_eq "yes" "$(is_dir "$ROOT/dotfiles/vendor/keep")" \
     "remaining source survives prune"
 assert_eq "null" "$(jq -r '.sources.drop // "null"' "$LOCK")" \
     "removed source is pruned from the lockfile"
+
+mkdir -p "$ROOT/dotfiles/daily/.claude-plugin"
+cp "$TEST_DIR/daily/.claude-plugin/plugin.json" "$ROOT/dotfiles/daily/.claude-plugin/"
+MP="$ROOT/dotfiles/.claude-plugin/marketplace.json"
+assert_eq './vendor/keep' "$(jq -r '.plugins[] | select(.name == "keep") | .source' "$MP")" \
+    "last source is registered before pruning"
+write_manifest '{}'
+assert_fails 1 "missing sources is not treated as an empty list" -- run_sync
+assert_eq "yes" "$(is_dir "$ROOT/dotfiles/vendor/keep")" \
+    "invalid manifest leaves the last wrapper intact"
+write_manifest '{"sources":[]}'
+run_sync >/dev/null 2>&1
+assert_eq 0 "$?" "sync accepts removing the last source"
+assert_eq "no" "$(exists "$ROOT/dotfiles/vendor/keep")" "last wrapper is pruned"
+assert_eq '{"sources":{}}' "$(jq -c . "$LOCK")" "last lock entry is pruned"
+assert_eq '["./daily"]' "$(jq -c '[.plugins[].source]' "$MP")" \
+    "pruning the last source leaves only daily registered"
+
+new_sandbox
+write_manifest '{"sources":[]}'
+run_sync >/dev/null 2>&1
+assert_eq 0 "$?" "sync accepts an empty manifest on a fresh checkout"
+assert_eq '{"sources":{}}' "$(jq -c . "$ROOT/dotfiles/vendor.lock.json")" \
+    "fresh empty manifest generates a valid lockfile"
+assert_eq '[]' "$(jq -c '.plugins' "$ROOT/dotfiles/.claude-plugin/marketplace.json")" \
+    "fresh empty manifest without local plugins generates an empty marketplace"
 
 # prune matches on-disk names against the manifest. The name is data: it must
 # not be read as a grep option, nor as a regex that shadows a different wrapper.

@@ -1,9 +1,0 @@
-{
-  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
-  "name": "mattpocock",
-  "version": "0.0.0+61703f8",
-  "description": "Managed by claude/vendor-sync.sh — do not edit by hand. Vendored skills for mattpocock.",
-  "skills": [
-    "./skills/teach"
-  ]
-}
