@@ -107,7 +107,15 @@ python3 - "$T/payload.json" > "$tools_file" <<'EOF'
 import json, sys
 
 payload = json.load(open(sys.argv[1]))
-for tool in payload.get("tools") or []:
+tools = list(payload.get("tools") or [])
+input_items = payload.get("input")
+if isinstance(input_items, list):
+    for item in input_items:
+        if isinstance(item, dict) and item.get("type") == "additional_tools":
+            extra = item.get("tools")
+            if isinstance(extra, list):
+                tools.extend(extra)
+for tool in tools:
     if not isinstance(tool, dict):
         continue
     name = tool.get("name")

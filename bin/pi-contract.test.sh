@@ -39,9 +39,39 @@ actual = extract({
 })
 assert actual == ["responses_tool", "completions_tool"], actual
 assert extract({}) == []
+assert extract({
+    "tools": [{"type": "function", "name": "root_tool"}],
+    "input": [
+        {
+            "type": "additional_tools",
+            "role": "developer",
+            "tools": [
+                {"type": "function", "name": "subagent"},
+                {"type": "function", "name": "subagent_stop"},
+            ],
+        }
+    ],
+}) == ["root_tool", "subagent", "subagent_stop"]
 assert extract({"tools": [
     None, {}, {"name": ""}, {"name": 7}, {"function": {"name": ""}},
     {"function": "bad"}, "not an object",
 ]}) == []
+assert extract({
+    "input": [
+        "plain text",
+        None,
+        {},
+        {"tools": [{"type": "function", "name": "untyped_tool"}]},
+        {"type": "message", "role": "user", "tools": [{"type": "function", "name": "message_tool"}]},
+        {"type": "additional_tools", "role": "user", "tools": "not a list"},
+        {"type": "additional_tools", "role": "user", "tools": [None, {}, {"type": "function", "name": ""}]},
+        {"type": "additional_tools", "role": "user", "tools": [{
+            "type": "function",
+            "name": "outer_tool",
+            "nested": {"tools": [{"type": "function", "name": "nested_tool"}]},
+        }]},
+    ]
+}) == ["outer_tool"]
+assert extract({"input": {"type": "additional_tools", "tools": [{"name": "object_input_tool"}]}}) == []
 print("pi-contract extractor: ok")
 PY
