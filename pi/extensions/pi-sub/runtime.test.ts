@@ -20,15 +20,21 @@ import {
 import {
   addSleep,
   checkLimits,
+  confirmPersistedWakes,
   deliverPending,
+  DeliveryTracker,
   flagText,
   formatDur,
   idleText,
   ownsPid,
+  parseWakeDetails,
   recordWrapperVanished,
   stop,
+  WAKE_CUSTOM_TYPE,
+  wakeMessage,
   wakeText,
   Watcher,
+  type WakeDetails,
 } from "./runtime.ts";
 
 function sandbox() {
@@ -71,6 +77,12 @@ function writeExit(id: string, exit: Exit) {
 function writeStderr(id: string, text: string) {
   writeFileSync(join(stateDir(), id, "stderr.log"), text);
 }
+
+function persistedWake(text: string, details: WakeDetails | undefined) {
+  return { type: "custom_message", customType: WAKE_CUSTOM_TYPE, content: text, details };
+}
+
+type SentWake = { text: string; details: WakeDetails | undefined };
 
 /** Append one byte so events.jsonl's mtime becomes "the last event". */
 function touchEvents(id: string) {
@@ -132,6 +144,7 @@ test("historical agents require one snapshot per sweep and recovery", async () =
     for (let i = 0; i < 1000; i++) assert.equal(watcher.activeChildren, 0);
     const sweepMs = performance.now() - start;
     const sweepScans = scans;
+    markDelivered("history-119");
     rmSync(join(stateDir(), "history-119", "delivered"));
     scans = 0;
     const recoveryStart = performance.now();
@@ -362,29 +375,37 @@ test("recovery delivers a zero-exit failure without echoing stderr", () => {
     writeMeta(m);
     writeFileSync(join(stateDir(), m.id, "stderr.log"), "private provider diagnostic");
     writeExit(m.id, { code: 0, signal: null, ended_at: m.started_at, how: "failed", reason: "interrupted" });
-    const sent: string[] = [];
-    deliverPending("sess-a", (s) => sent.push(s));
-    assert.match(sent[0], /failed \(no usable final report\).*\nerror: interrupted/);
-    assert.doesNotMatch(sent[0], /private|exit 0/);
+    const sent: SentWake[] = [];
+    deliverPending("sess-a", (s, details) => sent.push({ text: s, details }));
+    assert.match(sent[0].text, /failed \(no usable final report\).*\nerror: interrupted/);
+    assert.doesNotMatch(sent[0].text, /private|exit 0/);
+    assert.ok(!isDelivered(m.id));
+    assert.deepEqual(confirmPersistedWakes("sess-a", [persistedWake(sent[0].text, sent[0].details)]), [m.id]);
     assert.ok(isDelivered(m.id));
   } finally {
     cleanup(root);
   }
 });
 
-test("deliverPending: exit recorded while owner was down, delivered once", () => {
+test("deliverPending: queued wake is not delivered until persisted, and repeats in flight are suppressed", () => {
   const root = sandbox();
   try {
     const m = meta({ id: "20261014-101500-01aa" });
     writeMeta(m);
     writeExit(m.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
-    const sent: string[] = [];
-    const delivered = deliverPending("sess-a", (t) => sent.push(t));
+    const sent: SentWake[] = [];
+    const delivered = deliverPending("sess-a", (t, details) => sent.push({ text: t, details }));
     assert.equal(sent.length, 1);
     assert.equal(delivered.length, 1);
+    assert.equal(delivered[0], sent[0].text);
+    // Enqueue only: no marker until the branch has the persisted message.
+    assert.ok(!isDelivered(m.id));
+    // A second recovery/sweep while the wake is in flight sends nothing.
+    assert.deepEqual(deliverPending("sess-a", (t, details) => sent.push({ text: t, details })), []);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(confirmPersistedWakes("sess-a", [persistedWake(sent[0].text, sent[0].details)]), [m.id]);
     assert.ok(isDelivered(m.id));
-    // A second run (e.g. after a crash) never re-delivers.
-    deliverPending("sess-a", (t) => sent.push(t));
+    assert.deepEqual(deliverPending("sess-a", (t, details) => sent.push({ text: t, details })), []);
     assert.equal(sent.length, 1);
   } finally {
     cleanup(root);
@@ -429,21 +450,23 @@ test("deliverPending: three pending exits are exactly one sendMessage call", () 
       writeFileSync(join(stateDir(), id, "result.md"), `answer from job ${i + 1}\n`);
     });
     let calls = 0;
-    const sent: string[] = [];
-    deliverPending("sess-a", (t) => {
+    const sent: SentWake[] = [];
+    deliverPending("sess-a", (t, details) => {
       calls++;
-      sent.push(t);
+      sent.push({ text: t, details });
     });
     assert.equal(calls, 1, "three finishes cost one wake");
     for (const n of [1, 2, 3]) {
-      assert.ok(sent[0].includes(`#${n} worker`), `#${n} is listed`);
-      assert.ok(sent[0].includes(`job ${n}`), `job ${n} label is listed`);
-      assert.ok(sent[0].includes(`answer from job ${n}`), `job ${n} result tail is listed`);
+      assert.ok(sent[0].text.includes(`#${n} worker`), `#${n} is listed`);
+      assert.ok(sent[0].text.includes(`job ${n}`), `job ${n} label is listed`);
+      assert.ok(sent[0].text.includes(`answer from job ${n}`), `job ${n} result tail is listed`);
     }
-    for (const id of ids) assert.ok(isDelivered(id));
-    // Nothing is pending afterwards: a later sweep sends nothing.
-    assert.deepEqual(deliverPending("sess-a", () => calls++), []);
+    for (const id of ids) assert.ok(!isDelivered(id));
+    // Nothing is pending while in flight; after persistence all three ack.
+    assert.deepEqual(deliverPending("sess-a", (t, details) => sent.push({ text: t, details })), []);
     assert.equal(calls, 1);
+    assert.deepEqual(confirmPersistedWakes("sess-a", [persistedWake(sent[0].text, sent[0].details)]).sort(), [...ids].sort());
+    for (const id of ids) assert.ok(isDelivered(id));
   } finally {
     cleanup(root);
   }
@@ -480,22 +503,28 @@ test("snapshot numbering includes delivered and newly adopted agents; failed sen
       writeExit(m.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
     }
     markDelivered(old.id);
-    const sent: string[] = [];
+    const sent: SentWake[] = [];
     let fail = true;
-    const watcher = new Watcher("sess-a", () => {}, (text) => {
+    const watcher = new Watcher("sess-a", () => {}, (text, details) => {
       if (fail) { fail = false; throw new Error("retry"); }
-      sent.push(text);
+      sent.push({ text, details });
     });
     await (watcher as any).sweep();
     assert.equal(isDelivered(pending.id), false);
     writeMeta({ ...adopted, owner_session: "sess-a" });
     await (watcher as any).sweep();
-    assert.match(sent[0], /#2 worker/);
-    assert.match(sent[1], /#3 worker/);
+    assert.match(sent[0].text, /#2 worker/);
+    assert.match(sent[1].text, /#3 worker/);
+    assert.ok(!isDelivered(pending.id));
+    assert.ok(!isDelivered(adopted.id));
+    await (watcher as any).sweep();
+    assert.equal(sent.length, 2, "later sweeps do not resend in-flight wakes");
+    assert.deepEqual(
+      confirmPersistedWakes("sess-a", sent.map((s) => persistedWake(s.text, s.details))).sort(),
+      [pending.id, adopted.id].sort(),
+    );
     assert.ok(isDelivered(pending.id));
     assert.ok(isDelivered(adopted.id));
-    await (watcher as any).sweep();
-    assert.equal(sent.length, 2);
   } finally {
     cleanup(root);
   }
@@ -519,7 +548,7 @@ test("deliverPending skips other owners, running agents, and the delivered", () 
   }
 });
 
-test("deliverPending is at-least-once: an already-marked agent is never re-sent", () => {
+test("deliverPending retries a synchronous send failure, keeps unconfirmed in flight, and never re-sends once acked", () => {
   const root = sandbox();
   try {
     const first = meta({ id: "20261014-101500-01aa" });
@@ -536,18 +565,125 @@ test("deliverPending is at-least-once: an already-marked agent is never re-sent"
       }),
     );
     assert.equal(calls, 1);
-    // The batch was never sent, so nothing is marked: it is pending again.
     assert.ok(!isDelivered(first.id));
     assert.ok(!isDelivered(second.id));
-    // The retry is one message for both, and only this once.
-    const sent: string[] = [];
-    deliverPending("sess-a", (t) => sent.push(t));
+    // The retry is one message for both, not yet acked.
+    const sent: SentWake[] = [];
+    deliverPending("sess-a", (t, details) => sent.push({ text: t, details }));
     assert.equal(sent.length, 1);
-    assert.ok(sent[0].includes("01aa") && sent[0].includes("02bb"));
+    assert.ok(sent[0].text.includes("01aa") && sent[0].text.includes("02bb"));
+    assert.ok(!isDelivered(first.id));
+    assert.ok(!isDelivered(second.id));
+    assert.deepEqual(deliverPending("sess-a", (t, details) => sent.push({ text: t, details })), []);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(confirmPersistedWakes("sess-a", [persistedWake(sent[0].text, sent[0].details)]).sort(), [first.id, second.id].sort());
     assert.ok(isDelivered(first.id));
     assert.ok(isDelivered(second.id));
-    assert.deepEqual(deliverPending("sess-a", (t) => sent.push(t)), []);
+    assert.deepEqual(deliverPending("sess-a", (t, details) => sent.push({ text: t, details })), []);
     assert.equal(sent.length, 1);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("wake details are versioned, carry completion identities and content boundaries, and never copy content", () => {
+  const root = sandbox();
+  try {
+    const one = meta({ id: "20261014-101500-01aa", label: "one" });
+    const two = meta({ id: "20261014-101500-02bb", label: "two", started_at: "2026-10-14T10:01:00Z" });
+    for (const m of [one, two]) {
+      writeMeta(m);
+      writeExit(m.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
+      writeFileSync(join(stateDir(), m.id, "result.md"), `answer ${m.id}\n`);
+    }
+    const single = wakeMessage([{ m: one, x: readExit(one.id)!, ordinal: 1 }]);
+    assert.deepEqual(parseWakeDetails(single.details), single.details);
+    assert.deepEqual(single.details, {
+      version: 1,
+      blocks: [{ id: one.id, ended_at: "2026-10-14T10:04:12Z", start: 0, end: single.text.length }],
+    });
+    const batchPending = [
+      { m: one, x: readExit(one.id)!, ordinal: 1 },
+      { m: two, x: readExit(two.id)!, ordinal: 2 },
+    ];
+    const batch = wakeMessage(batchPending);
+    assert.equal(batch.details.version, 1);
+    assert.equal(batch.details.blocks.length, 2);
+    assert.deepEqual(
+      batch.details.blocks.map((b) => [b.id, b.ended_at, batch.text.slice(b.start, b.end)]),
+      batchPending.map(({ m, x, ordinal }) => [m.id, x.ended_at, wakeText(m, x, ordinal)]),
+    );
+    assert.ok(!JSON.stringify(batch.details).includes("answer"));
+    assert.equal(parseWakeDetails({ version: 2, blocks: batch.details.blocks }), undefined);
+    assert.equal(parseWakeDetails({ version: 1, blocks: [{ ...batch.details.blocks[0], end: -1 }] }), undefined);
+    assert.equal(parseWakeDetails({ version: 1, blocks: [{ ...batch.details.blocks[0], start: 99, end: 1 }] }), undefined);
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("confirmation matches only pending owned real exits on the current branch", () => {
+  const root = sandbox();
+  try {
+    const mine = meta({ id: "20261014-101500-01aa" });
+    const foreign = meta({ id: "20261014-101500-02bb", owner_session: "sess-b" });
+    const running = meta({ id: "20261014-101500-03cc" });
+    const done = meta({ id: "20261014-101500-04dd" });
+    for (const m of [mine, foreign, running, done]) writeMeta(m);
+    for (const m of [mine, foreign, done]) {
+      writeExit(m.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
+    }
+    markDelivered(done.id);
+    const sent: SentWake[] = [];
+    deliverPending("sess-a", (t, details) => sent.push({ text: t, details }), { delivery: new DeliveryTracker() });
+    assert.equal(sent.length, 1);
+    const block = sent[0].details!.blocks[0];
+    const branch = [
+      // Stale ended_at, invalid version, bad boundaries, another owner, running, delivered.
+      persistedWake(sent[0].text, { version: 1, blocks: [{ ...block, ended_at: "2026-10-14T10:00:00Z" }] }),
+      persistedWake(sent[0].text, { version: 2, blocks: [block] }),
+      persistedWake("short", { version: 1, blocks: [{ ...block, end: 999 }] }),
+      persistedWake(sent[0].text, { version: 1, blocks: [{ ...block, id: foreign.id }] }),
+      persistedWake(sent[0].text, { version: 1, blocks: [{ ...block, id: running.id }] }),
+      persistedWake(sent[0].text, { version: 1, blocks: [{ ...block, id: done.id }] }),
+      { type: "custom", customType: WAKE_CUSTOM_TYPE, data: sent[0].details },
+      { type: "custom_message", customType: "other", content: sent[0].text, details: sent[0].details },
+    ];
+    assert.deepEqual(confirmPersistedWakes("sess-a", branch), []);
+    assert.ok(!isDelivered(mine.id));
+    assert.deepEqual(confirmPersistedWakes("sess-a", [...branch, persistedWake(sent[0].text, sent[0].details)]), [mine.id]);
+    assert.ok(isDelivered(mine.id));
+    // Already delivered/foreign/running entries were untouched.
+    assert.ok(isDelivered(done.id));
+    assert.ok(!isDelivered(foreign.id));
+    assert.ok(!isDelivered(running.id));
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("DeliveryTracker release after a cleared queue allows a later sweep to recover", async () => {
+  const root = sandbox();
+  try {
+    const m = meta({ id: "20261014-101500-01aa", pid: 4194304, pgid: 4194304 });
+    writeMeta(m);
+    writeExit(m.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
+    const delivery = new DeliveryTracker();
+    const sent: SentWake[] = [];
+    const watcher = new Watcher("sess-a", () => {}, (t, details) => sent.push({ text: t, details }), {
+      delivery,
+      ps: () => "",
+      now: () => Date.parse("2026-10-14T10:05:00Z"),
+    });
+    await (watcher as any).sweep();
+    assert.equal(sent.length, 1);
+    await (watcher as any).sweep();
+    assert.equal(sent.length, 1, "no per-sweep resend while in flight");
+    delivery.release("sess-a");
+    await (watcher as any).sweep();
+    assert.equal(sent.length, 2, "released unconfirmed wake is sent again");
+    await (watcher as any).sweep();
+    assert.equal(sent.length, 2);
   } finally {
     cleanup(root);
   }
@@ -623,9 +759,9 @@ test("Watcher delivers an exit that appears while it runs", async () => {
     const m = meta({ pid: 4194304, pgid: 4194304 });
     writeMeta(m);
     touchEvents(m.id);
-    const sent: string[] = [];
+    const sent: SentWake[] = [];
     let changes = 0;
-    const watcher = new Watcher("sess-a", () => changes++, (t) => sent.push(t), {
+    const watcher = new Watcher("sess-a", () => changes++, (t, details) => sent.push({ text: t, details }), {
       pollMs: 40,
       ps: () => `node -e sleeper PI_SUB_ID=${m.id}`,
       graceMs: 200,
@@ -638,12 +774,16 @@ test("Watcher delivers an exit that appears while it runs", async () => {
       writeExit(m.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
       await waitFor("delivery", () => sent.length === 1);
       assert.equal(
-        sent[0],
+        sent[0].text,
         `[pi-sub] #1 worker (prov/model) done in 4m12s · implement runtime\n` +
           `result: ${join(stateDir(), m.id, "result.md")}   activity: ${join(stateDir(), m.id, "events.jsonl")}`,
       );
-      assert.ok(isDelivered(m.id));
+      assert.ok(!isDelivered(m.id));
+      await sleep(120);
+      assert.equal(sent.length, 1, "in-flight wake is not resent on sweeps");
       assert.ok(changes > 0, "onChange fired");
+      assert.deepEqual(confirmPersistedWakes("sess-a", [persistedWake(sent[0].text, sent[0].details)]), [m.id]);
+      assert.ok(isDelivered(m.id));
     } finally {
       watcher.stop();
     }
@@ -770,8 +910,8 @@ test("Watcher treats a vanished wrapper as ended and delivers the failure", asyn
     // SIGKILL'd wrapper: no exit.json and the pid is not ours any more.
     const m = meta({ pid: 4194304, pgid: 4194304 });
     writeMeta(m);
-    const sent: string[] = [];
-    const watcher = new Watcher("sess-a", () => {}, (t) => sent.push(t), {
+    const sent: SentWake[] = [];
+    const watcher = new Watcher("sess-a", () => {}, (t, details) => sent.push({ text: t, details }), {
       pollMs: 40,
       ps: () => "",
       graceMs: 200,
@@ -788,11 +928,13 @@ test("Watcher treats a vanished wrapper as ended and delivers the failure", asyn
       assert.ok(!Number.isNaN(Date.parse(exit.ended_at)), "ended_at is a valid timestamp");
       await waitFor("vanish delivery", () => sent.length === 1);
       assert.equal(
-        sent[0],
+        sent[0].text,
         `[pi-sub] #1 worker (prov/model) failed (exit unknown) in 4m12s · implement runtime\n` +
           `error: wrapper vanished\n` +
           `result: ${join(stateDir(), m.id, "result.md")}   activity: ${join(stateDir(), m.id, "events.jsonl")}`,
       );
+      assert.ok(!isDelivered(m.id));
+      assert.deepEqual(confirmPersistedWakes("sess-a", [persistedWake(sent[0].text, sent[0].details)]), [m.id]);
       assert.ok(isDelivered(m.id));
     } finally {
       watcher.stop();
@@ -808,8 +950,8 @@ test("Watcher re-reads a real exit that lands during a failed PID check", async 
     const m = meta({ pid: 4194304, pgid: 4194304 });
     writeMeta(m);
     const real: Exit = { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" };
-    const sent: string[] = [];
-    const watcher = new Watcher("sess-a", () => {}, (t) => sent.push(t), {
+    const sent: SentWake[] = [];
+    const watcher = new Watcher("sess-a", () => {}, (t, details) => sent.push({ text: t, details }), {
       ps: () => {
         writeExit(m.id, real);
         return "";
@@ -819,7 +961,9 @@ test("Watcher re-reads a real exit that lands during a failed PID check", async 
     await (watcher as any).sweep();
     assert.deepEqual(readExit(m.id), real);
     assert.equal(sent.length, 1);
-    assert.match(sent[0], /done in 4m12s/);
+    assert.match(sent[0].text, /done in 4m12s/);
+    assert.ok(!isDelivered(m.id));
+    assert.deepEqual(confirmPersistedWakes("sess-a", [persistedWake(sent[0].text, sent[0].details)]), [m.id]);
     assert.ok(isDelivered(m.id));
   } finally {
     cleanup(root);
@@ -931,9 +1075,9 @@ test("Watcher: a corrupt meta.json or truncated exit.json never stops delivery o
       [brokenMeta.pid, brokenMeta.id],
       [truncated.pid, truncated.id],
     ]);
-    const sent: string[] = [];
+    const sent: SentWake[] = [];
     const errors: unknown[] = [];
-    const watcher = new Watcher("sess-a", () => {}, (t) => sent.push(t), {
+    const watcher = new Watcher("sess-a", () => {}, (t, details) => sent.push({ text: t, details }), {
       pollMs: 40,
       ps: (pid) => `node -e sleeper PI_SUB_ID=${pidToId.get(pid) ?? "none"}`,
       graceMs: 200,
@@ -941,9 +1085,11 @@ test("Watcher: a corrupt meta.json or truncated exit.json never stops delivery o
     });
     try {
       watcher.start();
-      await waitFor("good agent delivered", () => sent.length === 1);
+      await waitFor("good agent wake", () => sent.length === 1);
+      assert.ok(!isDelivered(good.id));
+      assert.ok(sent[0].text.includes("01aa"));
+      assert.deepEqual(confirmPersistedWakes("sess-a", [persistedWake(sent[0].text, sent[0].details)]), [good.id]);
       assert.ok(isDelivered(good.id));
-      assert.ok(sent[0].includes("01aa"));
       // The truncated exit is not an exit and the agent stays undelivered.
       assert.ok(!isDelivered(truncated.id));
       // The corrupt dir never threw: watching stayed alive for the good agent.
@@ -965,11 +1111,11 @@ test("Watcher: a throwing send for agent A still delivers agent B", async () => 
       writeMeta(m);
       writeExit(m.id, { code: 0, signal: null, ended_at: "2026-10-14T10:04:12Z", how: "done" });
     }
-    const sent: string[] = [];
+    const sent: SentWake[] = [];
     const errors: unknown[] = [];
-    const watcher = new Watcher("sess-a", () => {}, (t) => {
+    const watcher = new Watcher("sess-a", () => {}, (t, details) => {
       if (t.includes("01aa")) throw new Error("send channel broken");
-      sent.push(t);
+      sent.push({ text: t, details });
     }, {
       pollMs: 40,
       ps: () => "",
@@ -978,11 +1124,13 @@ test("Watcher: a throwing send for agent A still delivers agent B", async () => 
     });
     try {
       watcher.start();
-      await waitFor("agent B delivered", () => sent.length === 1);
-      assert.ok(sent[0].includes("02bb"));
+      await waitFor("agent B wake", () => sent.length === 1);
+      assert.ok(sent[0].text.includes("02bb"));
+      assert.ok(!isDelivered(b.id));
+      assert.deepEqual(confirmPersistedWakes("sess-a", [persistedWake(sent[0].text, sent[0].details)]), [b.id]);
       assert.ok(isDelivered(b.id));
-      // A's send failed before its mark, so it stays pending (at-least-once)
-      // and the failure was reported instead of killing the sweep.
+      // A's send failed before its in-flight record, so it stays pending and
+      // the failure was reported instead of killing the sweep.
       assert.ok(!isDelivered(a.id));
       assert.ok(errors.length >= 1);
       assert.match(String(errors[0]), /send channel broken/);

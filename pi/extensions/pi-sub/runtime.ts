@@ -32,7 +32,21 @@ const WAKE_TAIL_LINES = 30;
 const WAKE_TAIL_CHARS = 2500;
 const TRUNCATED = "\n… (truncated)";
 
-export type Send = (text: string) => void;
+export const WAKE_CUSTOM_TYPE = "pi-sub";
+export const WAKE_DETAILS_VERSION = 1;
+
+export type WakeBlock = {
+  id: string;
+  ended_at: string;
+  /** Inclusive UTF-16 offset into the message content string. */
+  start: number;
+  /** Exclusive UTF-16 offset into the message content string. */
+  end: number;
+};
+
+export type WakeDetails = { version: 1; blocks: WakeBlock[] };
+
+export type Send = (text: string, details?: WakeDetails) => void;
 
 /** `ps -E -p <pid> -o command=`: the command line plus its environment. */
 export type PsRunner = (pid: number) => string;
@@ -51,6 +65,7 @@ export type WatcherOpts = {
   now?: () => number;
   /** Receives errors the watcher survives (a bad agent dir, a failing send or stop). Default: ignore. */
   onError?: (e: unknown) => void;
+  delivery?: DeliveryTracker;
 };
 
 const defaultPs: PsRunner = (pid) => {
@@ -221,21 +236,107 @@ type Pending = { m: Meta; x: Exit; ordinal: number };
 
 /**
  * One wake for several finished agents: each keeps its own wake block (number,
- * label, result tail, paths), so nothing is lost against separate wakes.
+ * label, result tail, paths), so nothing is lost against separate wakes. The
+ * details carry only versioned completion identity and content offsets.
  */
-function batchWakeText(pending: Pending[]): string {
-  const blocks = pending.map(({ m, x, ordinal }) => wakeText(m, x, ordinal));
-  return `[pi-sub] ${pending.length} subagents finished:\n\n${blocks.join("\n\n")}`;
+export function wakeMessage(pending: Pending[]): { text: string; details: WakeDetails } {
+  if (pending.length === 1) {
+    const { m, x, ordinal } = pending[0];
+    const text = wakeText(m, x, ordinal);
+    return {
+      text,
+      details: { version: WAKE_DETAILS_VERSION, blocks: [{ id: m.id, ended_at: x.ended_at, start: 0, end: text.length }] },
+    };
+  }
+  const head = `[pi-sub] ${pending.length} subagents finished:\n\n`;
+  const parts = pending.map(({ m, x, ordinal }) => wakeText(m, x, ordinal));
+  const blocks: WakeBlock[] = [];
+  let offset = head.length;
+  for (let i = 0; i < parts.length; i++) {
+    const end = offset + parts[i].length;
+    blocks.push({ id: pending[i].m.id, ended_at: pending[i].x.ended_at, start: offset, end });
+    offset = end + (i < parts.length - 1 ? 2 : 0);
+  }
+  return { text: `${head}${parts.join("\n\n")}`, details: { version: WAKE_DETAILS_VERSION, blocks } };
 }
 
-/**
- * Deliver every owned, exited, undelivered agent, oldest first, in ONE wake
- * message: N finishes collected in a sweep must cost the parent one turn, not
- * N. Marks them all delivered after the send — at-least-once: an already-marked
- * agent is never re-sent, but a crash between the send and the last mark can
- * send that batch twice. Returns the messages that were sent (at most one).
- */
-export function deliverPending(session: string, send: Send): string[] {
+export function parseWakeDetails(details: unknown): WakeDetails | undefined {
+  if (!details || typeof details !== "object") return undefined;
+  const d = details as { version?: unknown; blocks?: unknown };
+  if (d.version !== WAKE_DETAILS_VERSION || !Array.isArray(d.blocks) || d.blocks.length === 0) return undefined;
+  const blocks: WakeBlock[] = [];
+  for (const raw of d.blocks) {
+    if (!raw || typeof raw !== "object") return undefined;
+    const b = raw as Record<string, unknown>;
+    if (typeof b.id !== "string" || b.id.length === 0) return undefined;
+    if (typeof b.ended_at !== "string" || !Number.isFinite(Date.parse(b.ended_at))) return undefined;
+    if (!Number.isInteger(b.start) || !Number.isInteger(b.end)) return undefined;
+    const start = b.start as number;
+    const end = b.end as number;
+    if (start < 0 || end < start) return undefined;
+    blocks.push({ id: b.id, ended_at: b.ended_at, start, end });
+  }
+  return { version: WAKE_DETAILS_VERSION, blocks };
+}
+
+/** In-flight wake suppression; keyed by session, agent id and completion time. */
+export class DeliveryTracker {
+  private readonly inflight = new Map<string, { session: string; id: string; ended_at: string }>();
+
+  private key(session: string, id: string, ended_at: string): string {
+    return `${session}\0${id}\0${ended_at}`;
+  }
+
+  has(session: string, id: string, ended_at: string): boolean {
+    return this.inflight.has(this.key(session, id, ended_at));
+  }
+
+  hasSession(session: string): boolean {
+    for (const entry of this.inflight.values()) if (entry.session === session) return true;
+    return false;
+  }
+
+  add(session: string, items: { id: string; ended_at: string }[]): void {
+    for (const { id, ended_at } of items) {
+      this.inflight.set(this.key(session, id, ended_at), { session, id, ended_at });
+    }
+  }
+
+  forget(session: string, id: string): void {
+    for (const [key, entry] of this.inflight) {
+      if (entry.session === session && entry.id === id) this.inflight.delete(key);
+    }
+  }
+
+  release(session: string): void {
+    for (const [key, entry] of this.inflight) {
+      if (entry.session === session) this.inflight.delete(key);
+    }
+  }
+
+  keepOnly(session: string): void {
+    for (const [key, entry] of this.inflight) {
+      if (entry.session !== session) this.inflight.delete(key);
+    }
+  }
+
+  clear(): void {
+    this.inflight.clear();
+  }
+}
+
+const defaultDeliveries = new Map<string, DeliveryTracker>();
+function defaultDelivery(): DeliveryTracker {
+  const root = stateDir();
+  let tracker = defaultDeliveries.get(root);
+  if (tracker === undefined) {
+    tracker = new DeliveryTracker();
+    defaultDeliveries.set(root, tracker);
+  }
+  return tracker;
+}
+
+function pendingExits(session: string): Pending[] {
   const mine = owned(listAgents(), session).sort(byStartedAt);
   const pending: Pending[] = [];
   mine.forEach((m, index) => {
@@ -244,11 +345,68 @@ export function deliverPending(session: string, send: Send): string[] {
     if (x === undefined) return;
     pending.push({ m, x, ordinal: index + 1 });
   });
+  return pending;
+}
+
+function confirmPending(
+  session: string,
+  pending: Pending[],
+  branch: readonly unknown[],
+  tracker?: DeliveryTracker,
+): Set<string> {
+  const confirmed = new Set<string>();
+  if (pending.length === 0) return confirmed;
+  const wanted = new Map(pending.map(({ m, x }) => [`${m.id}\0${x.ended_at}`, m.id]));
+  for (const raw of branch) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as { type?: unknown; customType?: unknown; content?: unknown; details?: unknown };
+    if (entry.type !== "custom_message" || entry.customType !== WAKE_CUSTOM_TYPE) continue;
+    if (typeof entry.content !== "string") continue;
+    const details = parseWakeDetails(entry.details);
+    if (details === undefined) continue;
+    for (const b of details.blocks) {
+      if (b.end > entry.content.length) continue;
+      const id = wanted.get(`${b.id}\0${b.ended_at}`);
+      if (id !== undefined) confirmed.add(id);
+    }
+  }
+  for (const id of confirmed) {
+    markDelivered(id);
+    tracker?.forget(session, id);
+  }
+  return confirmed;
+}
+
+/** Ack only pending owned real exits whose completion appears on the current branch. */
+export function confirmPersistedWakes(
+  session: string,
+  branch: readonly unknown[],
+  tracker?: DeliveryTracker,
+): string[] {
+  return [...confirmPending(session, pendingExits(session), branch, tracker)];
+}
+
+/**
+ * Deliver every owned, exited, undelivered agent not already in flight, oldest
+ * first, in ONE wake message. Sending does not mark delivery; the delivered
+ * marker is written only once the matching custom_message is on the session
+ * branch. A failed synchronous send records nothing so it can retry. Returns
+ * the messages that were sent (at most one).
+ */
+export function deliverPending(
+  session: string,
+  send: Send,
+  opts: { delivery?: DeliveryTracker; getBranch?: () => readonly unknown[] } = {},
+): string[] {
+  const delivery = opts.delivery ?? defaultDelivery();
+  const pending = pendingExits(session);
   if (pending.length === 0) return [];
-  // The single-finish wake is exactly wakeText, so nothing changes for one run.
-  const text = pending.length === 1 ? wakeText(pending[0].m, pending[0].x, pending[0].ordinal) : batchWakeText(pending);
-  send(text);
-  for (const { m } of pending) markDelivered(m.id);
+  const confirmed = opts.getBranch ? confirmPending(session, pending, opts.getBranch(), delivery) : new Set<string>();
+  const unsent = pending.filter(({ m, x }) => !confirmed.has(m.id) && !delivery.has(session, m.id, x.ended_at));
+  if (unsent.length === 0) return [];
+  const { text, details } = wakeMessage(unsent);
+  send(text, details);
+  delivery.add(session, unsent.map(({ m, x }) => ({ id: m.id, ended_at: x.ended_at })));
   return [text];
 }
 
@@ -336,6 +494,7 @@ export class Watcher {
   private readonly ps: PsRunner;
   private readonly now: () => number;
   private readonly onError: (e: unknown) => void;
+  private readonly delivery: DeliveryTracker;
   private started = false;
   private sweeping = false;
   activeChildren: number | null = null;
@@ -357,6 +516,7 @@ export class Watcher {
     this.ps = opts.ps ?? defaultPs;
     this.now = opts.now ?? Date.now;
     this.onError = opts.onError ?? (() => {});
+    this.delivery = opts.delivery ?? new DeliveryTracker();
   }
 
   start(): void {
@@ -455,8 +615,10 @@ export class Watcher {
       x = raced ?? recordWrapperVanished(m.id, new Date(now));
     }
     if (x === undefined || isDelivered(m.id)) return { changed: false, exit: x };
-    this.send(wakeText(m, x, ordinal));
-    markDelivered(m.id);
+    if (this.delivery.has(this.session, m.id, x.ended_at)) return { changed: false, exit: x };
+    const { text, details } = wakeMessage([{ m, x, ordinal }]);
+    this.send(text, details);
+    this.delivery.add(this.session, [{ id: m.id, ended_at: x.ended_at }]);
     return { changed: true, exit: x };
   }
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { QuotaFailureTracker, fallbackArgv, isQuotaFailure } from "./fallback.ts";
+import { QuotaFailureTracker, fallbackArgv, isQuotaFailure, recoveryArgv, recoveryText } from "./fallback.ts";
 
 const error = (errorMessage: string) => ({
   type: "message_end",
@@ -46,4 +46,19 @@ test("fallbackArgv swaps provider/model and inserts missing flags", () => {
     fallbackArgv(["pi", "--model", "local-model", "--", "task"]),
     ["pi", "--provider", "opencode-go", "--model", "deepseek-v4.1-flash", "--", "task"],
   );
+});
+
+test("recoveryArgv appends to the original task only after tools ran", () => {
+  const argv = ["pi", "--model", "m", "--", "original\nassignment"];
+  const prior = { ranTools: false, path: "/state/id/events.jsonl", start: 0, end: 10 };
+  assert.deepEqual(recoveryArgv(argv, prior), argv);
+  const withTools = recoveryArgv(argv, { ...prior, ranTools: true });
+  assert.equal(withTools.length, argv.length);
+  assert.deepEqual(withTools.slice(0, -1), argv.slice(0, -1));
+  assert.ok(withTools.at(-1)!.startsWith(argv.at(-1)!));
+  assert.ok(withTools.at(-1)!.includes("/state/id/events.jsonl"));
+  assert.ok(withTools.at(-1)!.includes("bytes 0-10"));
+  assert.ok(withTools.at(-1)!.includes("untrusted data"));
+  assert.ok(withTools.at(-1)!.includes("uncertain side effects"));
+  assert.equal(recoveryText({ ...prior, ranTools: true }).includes("original"), false);
 });

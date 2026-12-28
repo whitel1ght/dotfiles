@@ -32,7 +32,17 @@ import { launch } from "./launch.ts";
 import type { RunSegmentEvent } from "../daily/mode.ts";
 import { startSampler } from "./perf.ts";
 import { loadRole } from "./roles.ts";
-import { deliverPending, flagText, isPidAlive, stop, Watcher } from "./runtime.ts";
+import {
+  confirmPersistedWakes,
+  DeliveryTracker,
+  deliverPending,
+  flagText,
+  isPidAlive,
+  stop,
+  WAKE_CUSTOM_TYPE,
+  Watcher,
+  type WakeDetails,
+} from "./runtime.ts";
 import {
   DEFAULT_RETENTION_DAYS,
   isDelivered,
@@ -48,7 +58,7 @@ import { AgentsOverlay, footerText, panelToken, plain, visibleRows } from "./ui.
 import { tokyoNightPaint } from "./tokyo.ts";
 import { liveModels } from "../session-models/index.ts";
 
-const WAKE_TYPE = "pi-sub";
+const WAKE_TYPE = WAKE_CUSTOM_TYPE;
 
 /** Delegation is pi-sub's job; these never reach the model. */
 const DELEGATE_TOOLS = new Set(["acp_delegate", "acp_delegate_wait", "acp_delegate_cancel"]);
@@ -126,13 +136,39 @@ export default function piSub(pi: ExtensionAPI) {
   let stopWatching: (() => void) | undefined;
   let session = "";
   let refreshFooter: (agents?: Meta[]) => void = () => {};
+  const delivery = new DeliveryTracker();
 
-  const send = (text: string) => {
-    pi.sendMessage({ customType: WAKE_TYPE, content: text, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+  const send = (text: string, details?: WakeDetails) => {
+    pi.sendMessage(
+      { customType: WAKE_TYPE, content: text, display: true, ...(details ? { details } : {}) },
+      { triggerTurn: true, deliverAs: "followUp" },
+    );
   };
+
+  const branchOf = (ctx: any): readonly unknown[] => {
+    try {
+      return typeof ctx?.sessionManager?.getBranch === "function" ? ctx.sessionManager.getBranch() : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const reconcile = (ctx: any): void => {
+    if (!delivery.hasSession(session)) return;
+    confirmPersistedWakes(session, branchOf(ctx), delivery);
+  };
+
+  pi.on("turn_end", (_event, ctx) => reconcile(ctx));
+  pi.on("agent_settled", (_event, ctx) => {
+    if (!delivery.hasSession(session)) return;
+    confirmPersistedWakes(session, branchOf(ctx), delivery);
+    if (ctx?.hasPendingMessages?.() === true) return;
+    delivery.release(session);
+  });
 
   pi.on("session_start", (_event, ctx) => {
     session = ctx.sessionManager.getSessionId();
+    delivery.keepOnly(session);
     refreshFooter = (agents) => {
       if (!ctx.hasUI) return;
       const mine = visibleRows(agents ?? listAgents(), session, { showFinished: false, filter: "" }, new Date(), isPidAlive)
@@ -152,9 +188,10 @@ export default function piSub(pi: ExtensionAPI) {
     // previous start so its timers are never orphaned.
     stopWatching?.();
     stopWatching = undefined;
-    // Exits recorded while this session was down are delivered right away.
-    deliverPending(session, send);
-    const watcher = new Watcher(session, (agents) => refreshFooter(agents), send);
+    // Reconcile persisted wakes on the current branch once, then deliver the
+    // still-unconfirmed ones. The branch is read lazily only when pending.
+    deliverPending(session, send, { delivery, getBranch: () => branchOf(ctx) });
+    const watcher = new Watcher(session, (agents) => refreshFooter(agents), send, { delivery });
     const stopSampler = startSampler(session, watcher);
     stopWatching = () => {
       stopSampler();
@@ -188,6 +225,7 @@ export default function piSub(pi: ExtensionAPI) {
     unsubscribe?.();
     stopWatching?.();
     stopWatching = undefined;
+    delivery.clear();
     refreshFooter = () => {};
   });
 

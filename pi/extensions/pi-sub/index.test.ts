@@ -9,8 +9,8 @@ import { fileURLToPath } from "node:url";
 
 import piSub, { resolvePath } from "./index.ts";
 import { readEvents } from "./helpers.ts";
-import { deliverPending } from "./runtime.ts";
-import { listAgents, readMeta, stateDir, writeMeta, type Exit, type Meta } from "./state.ts";
+import { deliverPending, parseWakeDetails } from "./runtime.ts";
+import { isDelivered, listAgents, readMeta, stateDir, writeMeta, type Exit, type Meta } from "./state.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fakePi = join(here, "test", "fake-pi.mjs");
@@ -666,13 +666,200 @@ test("session_start delivers pending runs and lists orphans", async (t) => {
     assert.equal(sent[0].message.customType, "pi-sub");
     assert.equal(sent[0].message.display, true);
     assert.deepEqual(sent[0].options, { triggerTurn: true, deliverAs: "followUp" });
+    const details = parseWakeDetails(sent[0].message.details);
+    assert.ok(details);
+    assert.deepEqual(details!.blocks.map((b) => [b.id, b.ended_at, b.start, b.end]), [
+      [pending.id, exit("done").ended_at, 0, sent[0].message.content.length],
+    ]);
+    // Enqueue is not delivery; the wake stays pending until the branch has it.
+    assert.ok(!isDelivered(pending.id));
     const orphanMsg = sent[sent.length - 1].message.content;
     assert.match(orphanMsg, /orphaned agent/);
     assert.ok(orphanMsg.includes(orphan.id));
     assert.match(orphanMsg, /subagent_adopt/);
+    assert.equal(sent[sent.length - 1].message.details, undefined);
     // The pending run is delivered exactly once, not again by the watcher.
     const wakes = sent.filter((s) => /done in/.test(s.message.content));
     assert.equal(wakes.length, 1);
+  } finally {
+    handlers.session_shutdown({});
+  }
+});
+
+const persistedMessage = (sent: { message: any }) => ({
+  type: "custom_message",
+  customType: sent.message.customType,
+  content: sent.message.content,
+  details: sent.message.details,
+});
+
+function sessionCtx(root: string, session: string, branch: unknown[], extra: Record<string, unknown> = {}) {
+  return stubCtx(root, {
+    sessionManager: {
+      getSessionId: () => session,
+      getBranch: () => branch,
+      getSessionFile: () => undefined,
+    },
+    ...extra,
+  });
+}
+
+test("wake is confirmed only by the authoritative branch after turn_end, not enqueue", (t) => {
+  const root = sandbox(t);
+  const { pi, handlers, sent } = stubPi();
+  piSub(pi);
+  const pending = meta({ id: "20261014-100000-21w", started_at: "2026-10-14T10:00:00Z" });
+  writeMeta(pending);
+  mark(pending.id, { exit: exit("done") });
+  const branch: unknown[] = [];
+  const ctx = sessionCtx(root, "sess-main", branch);
+  try {
+    handlers.session_start({}, ctx);
+    assert.equal(sent.length, 1);
+    assert.ok(!isDelivered(pending.id));
+    // A turn ending without the persisted custom_message does not ack.
+    handlers.turn_end({}, ctx);
+    assert.ok(!isDelivered(pending.id));
+    // Persistence on the current branch followed by turn_end does.
+    branch.push(persistedMessage(sent[0]));
+    handlers.turn_end({}, ctx);
+    assert.ok(isDelivered(pending.id));
+  } finally {
+    handlers.session_shutdown({});
+  }
+});
+
+test("startup reconciliation acks an unmarked persisted wake once without resending", (t) => {
+  const root = sandbox(t);
+  const { pi, handlers, sent } = stubPi();
+  piSub(pi);
+  const pending = meta({ id: "20261014-100000-22p", started_at: "2026-10-14T10:00:00Z" });
+  writeMeta(pending);
+  mark(pending.id, { exit: exit("done") });
+  const content = "persisted wake body";
+  const branch = [{
+    type: "custom_message",
+    customType: "pi-sub",
+    content,
+    details: { version: 1, blocks: [{ id: pending.id, ended_at: exit("done").ended_at, start: 0, end: content.length }] },
+  }];
+  const ctx = sessionCtx(root, "sess-main", branch);
+  try {
+    handlers.session_start({}, ctx);
+    assert.equal(sent.length, 0);
+    assert.ok(isDelivered(pending.id));
+  } finally {
+    handlers.session_shutdown({});
+  }
+});
+
+test("queued but not persisted wakes do not resend on sweeps and recover on restart or after cleared queues", async (t) => {
+  const root = sandbox(t);
+  const pending = meta({ id: "20261014-100000-23q", started_at: "2026-10-14T10:00:00Z" });
+  writeMeta(pending);
+  mark(pending.id, { exit: exit("done") });
+  const branch: unknown[] = [];
+  const ctx = sessionCtx(root, "sess-main", branch);
+
+  const first = stubPi();
+  piSub(first.pi);
+  try {
+    first.handlers.session_start({}, ctx);
+    assert.equal(first.sent.length, 1);
+    assert.ok(!isDelivered(pending.id));
+    // A second start in the same process (recovery) keeps the wake in flight.
+    first.handlers.session_start({ reason: "reload" }, ctx);
+    assert.equal(first.sent.filter((s) => /done in/.test(s.message.content)).length, 1);
+  } finally {
+    first.handlers.session_shutdown({});
+  }
+  assert.ok(!isDelivered(pending.id));
+
+  // Restart: fresh extension state resends the still-unpersisted wake.
+  const second = stubPi();
+  piSub(second.pi);
+  try {
+    second.handlers.session_start({}, ctx);
+    const wakes = second.sent.filter((s) => /done in/.test(s.message.content));
+    assert.equal(wakes.length, 1);
+    // Clearing the queue settles without persistence: release in-flight so the
+    // next watcher sweep recovers, not every tick while it is queued.
+    second.handlers.agent_settled({ aborted: true }, ctx);
+    await waitFor("watch sweep resends after cleared queue", () =>
+      second.sent.filter((s) => /done in/.test(s.message.content)).length === 2);
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(second.sent.filter((s) => /done in/.test(s.message.content)).length, 2);
+    // Persist the latest wake and confirm.
+    branch.push(persistedMessage(second.sent[second.sent.length - 1]));
+    second.handlers.turn_end({}, ctx);
+    assert.ok(isDelivered(pending.id));
+  } finally {
+    second.handlers.session_shutdown({});
+  }
+});
+
+test("stale-owner and session-switch wake entries do not ack or suppress the new owner", (t) => {
+  const root = sandbox(t);
+  const pending = meta({ id: "20261014-100000-24s", started_at: "2026-10-14T10:00:00Z" });
+  writeMeta(pending);
+  mark(pending.id, { exit: exit("done") });
+  const content = "old session wake";
+  const staleEntry = {
+    type: "custom_message",
+    customType: "pi-sub",
+    content,
+    details: { version: 1, blocks: [{ id: pending.id, ended_at: exit("done").ended_at, start: 0, end: content.length }] },
+  };
+
+  const { pi, handlers, sent } = stubPi();
+  piSub(pi);
+  try {
+    // Old session: the agent is owned elsewhere, so its old branch entry is ignored.
+    const oldBranch = [staleEntry];
+    handlers.session_start({}, sessionCtx(root, "sess-other", oldBranch));
+    assert.equal(sent.filter((s) => /done in/.test(s.message.content)).length, 0);
+    assert.ok(!isDelivered(pending.id));
+    // Switch to the real owner: the stale entry is on another branch and does not ack,
+    // while a fresh wake is sent for the new owner.
+    const newBranch: unknown[] = [];
+    const ctx = sessionCtx(root, "sess-main", newBranch);
+    handlers.session_start({ reason: "new" }, ctx);
+    assert.equal(sent.filter((s) => /done in/.test(s.message.content)).length, 1);
+    assert.ok(!isDelivered(pending.id));
+    newBranch.push(persistedMessage(sent[sent.length - 1]));
+    handlers.turn_end({}, ctx);
+    assert.ok(isDelivered(pending.id));
+  } finally {
+    handlers.session_shutdown({});
+  }
+});
+
+test("getBranch is only read when there is a pending wake", (t) => {
+  const root = sandbox(t);
+  const { pi, handlers, sent } = stubPi();
+  piSub(pi);
+  let branches = 0;
+  const ctx = stubCtx(root, {
+    sessionManager: {
+      getSessionId: () => "sess-main",
+      getBranch: () => {
+        branches++;
+        return [];
+      },
+    },
+  });
+  try {
+    handlers.session_start({}, ctx);
+    handlers.turn_end({}, ctx);
+    handlers.agent_settled({}, ctx);
+    assert.equal(sent.length, 0);
+    assert.equal(branches, 0);
+    const pending = meta({ id: "20261014-100000-25g", started_at: "2026-10-14T10:00:00Z" });
+    writeMeta(pending);
+    mark(pending.id, { exit: exit("done") });
+    handlers.session_start({}, ctx);
+    assert.equal(sent.length, 1);
+    assert.equal(branches, 1);
   } finally {
     handlers.session_shutdown({});
   }

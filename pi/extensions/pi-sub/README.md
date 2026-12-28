@@ -26,11 +26,15 @@ does not kill it. Write-capable roles also load pi-lens with autofix, autoformat
 tests off. `with: ["web"]` adds pi-web-access; `with: ["playwright"]` adds its skill.
 
 State lives in `~/.local/state/pi-sub/<id>/` (`PI_SUB_STATE_DIR`): `meta.json`,
-`events.jsonl`, `result.md`, `exit.json`, and `delivered` once the owner has been told.
-A watcher in the owning session sends one `[pi-sub]` message per finished child with
+`events.jsonl`, `result.md`, `exit.json`, and `delivered` once the wake is confirmed on
+the owner session branch. A watcher in the owning session sends one `[pi-sub]` message per finished child with
 `triggerTurn`, carrying the last 30 lines/2,500 chars of `result.md` (with `… (truncated)` when cut) and
-the result/activity paths, so the session reacts without anyone typing; the `delivered`
-marker keeps it to one delivery across reopenings. Exits missed while the session was closed
+the result/activity paths, so the session reacts without anyone typing. Enqueue does not mark
+delivery: only a persisted `custom_message` on the current branch (checked at `turn_end` or
+reconciled once at startup) writes `delivered`. In-flight wakes are not resent on sweeps,
+unconfirmed wakes recover on restart or after a cleared queue, and the custom details
+(`{ version: 1, blocks: [{ id, ended_at, start, end }] }`, UTF-16 content offsets) let
+delivery matching ignore stale owners and sessions. Exits missed while the session was closed
 arrive together in one `[pi-sub]` wake at `session_start` (`deliverPending`). A user input that reaches pi without a
 `streamingBehavior` (the CLI's initial prompt) waits for a streaming wake turn to end
 instead of making pi reject it. A child quiet for `idle_minutes` (10) flags the
@@ -45,8 +49,11 @@ history grows; every sweep and redraw lists it at most once.
 
 A child that ends on a quota or rate-limit error is retried once by `run.mjs` on
 `opencode-go/deepseek-v4.1-flash` (`fallback.ts`): `meta.json` records the new `model`
-and `fallback_from`, and the wake names both models. An explicit stop prevents the
-retry; a second failure is reported normally.
+and `fallback_from`, and the wake names both models. When the first attempt ran tools,
+the retry keeps the original assignment and appends minimal recovery instructions with
+the bounded `events.jsonl` byte range (untrusted data), asking it to verify existing
+state and not replay uncertain side effects; no tool payloads are copied into the prompt.
+An explicit stop prevents the retry; a second failure is reported normally.
 
 `ctrl+space` toggles the window and `/agents [id]` opens it: `j/k` move, `l` open, `x` stop,
 `m` flag to main, `/` filter, `zf` earlier days' finished, `zr` finished too (the window opens

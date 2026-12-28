@@ -25,9 +25,15 @@ for (let i = 0; !quota && i < Number(process.env.FAKE_DELTAS ?? 0); i++) {
 }
 let events;
 if (quota) {
-  events = [
-    { type: "message_end", message: { role: "assistant", stopReason: "error", content: [], errorMessage: "Codex error: The usage limit has been reached" } },
-  ];
+  events = [];
+  if (process.env.FAKE_QUOTA_TOOLS === "1") {
+    events.push(
+      { type: "tool_execution_start", toolCallId: "call-1", toolName: "bash", args: { command: "printf SECRET_TOOL_PAYLOAD" } },
+      { type: "tool_execution_end", toolCallId: "call-1", toolName: "bash", result: { content: [{ type: "text", text: "SECRET_TOOL_RESULT" }] }, isError: false },
+      { type: "message_end", message: { role: "toolResult", toolCallId: "call-1", toolName: "bash", content: [{ type: "text", text: "SECRET_TOOL_RESULT" }], isError: false } },
+    );
+  }
+  events.push({ type: "message_end", message: { role: "assistant", stopReason: "error", content: [], errorMessage: "Codex error: The usage limit has been reached" } });
 } else {
   events = process.env.FAKE_EVENTS
     ? JSON.parse(process.env.FAKE_EVENTS)

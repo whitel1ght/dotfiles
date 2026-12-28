@@ -7,11 +7,11 @@
 
 import { spawn } from "node:child_process";
 import { existsSync, openSync, readFileSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import { childLedger } from "./ledger.ts";
 import { LineBuffer, TerminalReport } from "./events.ts";
-import { fallbackArgv, FALLBACK_MODEL, QuotaFailureTracker } from "./fallback.ts";
+import { fallbackArgv, FALLBACK_MODEL, QuotaFailureTracker, recoveryArgv } from "./fallback.ts";
 import { atomicWrite, validOwnerSession } from "./state.ts";
 
 const dir = process.argv[2];
@@ -50,7 +50,17 @@ const stopPath = join(dir, "stop-request.json");
 // and the live activity need. Everything else is teed verbatim, line by line.
 const usage = process.argv[4] && childLedger({ date: process.argv[3], segment: process.argv[4] }, meta.id, meta.role);
 
-function writeEvent(line, terminal, quota) {
+let eventsBytes = 0;
+
+function ranTool(event) {
+  if (event.type === "tool_execution_start" || event.type === "tool_execution_end") return true;
+  const m = event.message;
+  if (event.type !== "message_end" || m?.role !== "assistant") return false;
+  return m.stopReason === "toolUse" ||
+    (Array.isArray(m.content) && m.content.some((p) => p && typeof p === "object" && p.type === "toolCall"));
+}
+
+function writeEvent(line, terminal, quota, attempt) {
   try {
     const event = JSON.parse(line);
     if (event && typeof event === "object") {
@@ -58,11 +68,12 @@ function writeEvent(line, terminal, quota) {
       terminal.push(event);
       quota.push(event);
       usage?.event(event);
+      if (ranTool(event)) attempt.ranTools = true;
     }
   } catch {
     // Not parseable, so not known to be a delta: keep it exactly as it came.
   }
-  writeSync(out, `${line}\n`);
+  eventsBytes += writeSync(out, `${line}\n`);
 }
 
 // A SIGTERM to the process group reaches the child too; we forward nothing
@@ -79,20 +90,25 @@ function startChild() {
   const terminal = new TerminalReport();
   const quota = new QuotaFailureTracker();
   const lines = new LineBuffer();
+  const attempt = { ranTools: false, startOffset: eventsBytes };
   const child = spawn(piBin, meta.argv.slice(1), {
     cwd: meta.cwd,
     stdio: ["ignore", "pipe", err],
   });
   // Created after the child exists so a poller never thinks the run started
   // before the child it is about to signal is alive.
-  if (out === undefined) out = openSync(join(dir, "events.jsonl"), "w");
+  if (out === undefined) {
+    out = openSync(join(dir, "events.jsonl"), "w");
+    eventsBytes = 0;
+    attempt.startOffset = 0;
+  }
 
   child.stdout.setEncoding("utf8");
   // A stream error here (the child never came up) must not be unhandled: the
   // 'error'/'close' handlers below still write result.md and exit.json.
   child.stdout.on("error", () => {});
   child.stdout.on("data", (chunk) => {
-    for (const line of lines.push(chunk)) writeEvent(line, terminal, quota);
+    for (const line of lines.push(chunk)) writeEvent(line, terminal, quota, attempt);
   });
 
   child.on("error", (err) => {
@@ -113,7 +129,7 @@ function startChild() {
     if (ended || childEnded) return;
     childEnded = true;
     // A last record without its LF still belongs to the run.
-    for (const line of lines.flush()) writeEvent(line, terminal, quota);
+    for (const line of lines.flush()) writeEvent(line, terminal, quota, attempt);
     const report = terminal.result();
     let current = meta;
     try {
@@ -131,11 +147,18 @@ function startChild() {
       baseModel !== FALLBACK_MODEL &&
       quota.failure
     ) {
+      const prior = {
+        ranTools: attempt.ranTools,
+        path: resolve(dir, "events.jsonl"),
+        start: attempt.startOffset,
+        end: eventsBytes,
+      };
+      const baseArgv = Array.isArray(current.argv) ? current.argv : meta.argv;
       meta = {
         ...current,
         model: FALLBACK_MODEL,
         fallback_from: current.model,
-        argv: fallbackArgv(Array.isArray(current.argv) ? current.argv : meta.argv),
+        argv: recoveryArgv(fallbackArgv(baseArgv), prior),
       };
       atomicWrite(join(dir, "meta.json"), `${JSON.stringify(meta, null, 2)}\n`);
       usage?.finish("fallback");

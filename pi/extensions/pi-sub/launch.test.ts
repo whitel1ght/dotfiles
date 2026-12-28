@@ -35,6 +35,7 @@ function cleanup(root: string) {
   delete process.env.FAKE_EVENTS;
   delete process.env.FAKE_DELTAS;
   delete process.env.FAKE_QUOTA_MODEL;
+  delete process.env.FAKE_QUOTA_TOOLS;
   delete process.env.FAKE_FALLBACK_HEADER_ONLY;
   delete process.env.FAKE_RAW;
 }
@@ -322,6 +323,68 @@ test("quota failure retries once on the fallback model", async () => {
     assert.equal(argv[argv.indexOf("--model") + 1], "deepseek-v4.1-flash");
   } finally {
     if (old === undefined) delete process.env.RUN_DAY_STATE_DIR; else process.env.RUN_DAY_STATE_DIR = old;
+    cleanup(root);
+  }
+});
+
+test("no-tools quota fallback keeps the original task and full argv", async () => {
+  const root = sandbox();
+  process.env.FAKE_QUOTA_MODEL = "model";
+  try {
+    const task = "original task\nwith exact spacing and $(no shell)";
+    const { meta, exit, result } = await runChild({ task });
+    assert.equal(exit.how, "done");
+    const echoed = JSON.parse(result!).argv as string[];
+    assert.equal(echoed.at(-1), task);
+    assert.equal(echoed.includes("Recovery after quota fallback"), false);
+    assert.deepEqual(echoed, readMeta(meta.id).argv.slice(1));
+    const original = meta.argv.slice(1);
+    assert.equal(echoed.length, original.length);
+    assert.equal(echoed[echoed.indexOf("--provider") + 1], "opencode-go");
+    assert.equal(echoed[echoed.indexOf("--model") + 1], "deepseek-v4.1-flash");
+  } finally {
+    cleanup(root);
+  }
+});
+
+test("tools-before-quota fallback appends bounded evidence recovery without payload copies", async () => {
+  const root = sandbox();
+  process.env.FAKE_QUOTA_MODEL = "model";
+  process.env.FAKE_QUOTA_TOOLS = "1";
+  try {
+    const task = "fix the bug\nkeep every original line";
+    const { meta, dir, exit, result } = await runChild({ task });
+    assert.equal(exit.how, "done");
+    const echoed = JSON.parse(result!).argv as string[];
+    const passedTask = echoed.at(-1)!;
+    const current = readMeta(meta.id);
+    assert.deepEqual(echoed, current.argv.slice(1));
+    assert.ok(passedTask.startsWith(task));
+    assert.ok(passedTask.includes("Recovery after quota fallback"));
+    const logPath = join(dir, "events.jsonl");
+    assert.ok(passedTask.includes(logPath));
+    const bounds = /bytes (\d+)-(\d+)/.exec(passedTask);
+    assert.ok(bounds, passedTask);
+    const start = Number(bounds[1]);
+    const end = Number(bounds[2]);
+    const raw = readFileSync(logPath);
+    assert.ok(end > start && end < raw.length, `prior range ${start}-${end} stays within ${raw.length}`);
+    const prior = raw.subarray(start, end).toString("utf8");
+    assert.match(prior, /tool_execution_start/);
+    assert.match(prior, /Codex error: The usage limit has been reached/);
+    assert.doesNotMatch(passedTask, /SECRET_TOOL_PAYLOAD|SECRET_TOOL_RESULT/);
+    assert.match(passedTask, /untrusted data/);
+    assert.match(passedTask, /uncertain side effects/);
+    // Only the assignment argument was extended; all other original args stay in place.
+    const original = meta.argv.slice(1);
+    assert.equal(echoed.length, original.length);
+    for (let i = 0; i < original.length - 1; i++) {
+      if (echoed[i] === original[i]) continue;
+      assert.ok((echoed[i - 1] === "--provider" || echoed[i - 1] === "--model"), `unexpected arg change at ${i}`);
+    }
+    assert.equal(echoed[echoed.indexOf("--provider") + 1], "opencode-go");
+    assert.equal(echoed[echoed.indexOf("--model") + 1], "deepseek-v4.1-flash");
+  } finally {
     cleanup(root);
   }
 });
