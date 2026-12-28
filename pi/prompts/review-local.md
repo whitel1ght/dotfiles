@@ -113,7 +113,7 @@ a worker when the panel is blocked. Use the exact existing specialist and its ag
 instructions; an unavailable specialist is an explicit blocker, not permission for a generic substitute.
 Record each returned agent id against its lens, not in ticket `agent=`/`round=` fields. Read finished
 results with `subagent_result({id, full: true})` to release review reservations (only a complete successful current result does),
-or use `subagent_result({id, acknowledge: true})` after the full review was already received. Use this short `task`; do not
+or use `subagent_result({id, acknowledge: true})` only after the full review was already received untruncated in its wake; otherwise read `full: true` first. Use this short `task`; do not
 inline the brief:
 
 > Read `$RUN/brief.md` (your review instructions) and `$RUN/context.md` (the change).
@@ -138,7 +138,7 @@ fresh panel or a full R2. Max 3 rounds.
 Each launch returns an agent id at once; a `[pi-sub]` wake-up names the result file when it
 finishes. End the turn after launching — never wait, sleep or poll. `subagent_result({ id })`
 shows a result tail (or the live tail), `full: true` shows the whole result, and
-`acknowledge: true` releases an already received full review; `subagent_stop({ id })` only to terminate a run.
+`acknowledge: true` releases only an already received untruncated full review (otherwise `full: true` first); `subagent_stop({ id })` only to terminate a run.
 
 Before finalising, spot-check each BLOCKER and MAJOR citation by reading only the cited
 lines (`sed -n` a small range) in the worktree. Drop or downgrade anything that doesn't

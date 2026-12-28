@@ -70,7 +70,7 @@ export type SubagentResultDetails = {
   ended_at?: string;
   /** True only when the complete nonempty result of a successful done run was returned or proven. */
   complete: boolean;
-  /** Explicit lightweight acknowledgement of an already received full review. */
+  /** True only when a canonical unredacted v2 wake block on the owner branch already carried the entire result. */
   acknowledged: boolean;
 };
 
@@ -162,7 +162,7 @@ function lastStderrLine(id: string): string | undefined {
  * failure, the last lines of the result (so the parent need not read it), then
  * the result and activity paths on their own line.
  */
-export function wakeText(m: Meta, x: Exit, ordinal: number): string {
+function wakeTextWithTail(m: Meta, x: Exit, ordinal: number, body: string): string {
   const dur = formatDur(elapsed(m, x.ended_at));
   const model = m.fallback_from ? `${m.model}, fallback from ${m.fallback_from}` : m.model;
   let head: string;
@@ -178,8 +178,56 @@ export function wakeText(m: Meta, x: Exit, ordinal: number): string {
     const failure = x.code === 0 ? "failed (no usable final report)" : `failed (exit ${exit})`;
     head = `[pi-sub] #${ordinal} ${m.role} (${model}) ${failure} in ${dur} · ${m.label}\nerror: ${detail}`;
   }
-  const body = resultTail(m);
   return `${head}${body ? `\n${body}` : ""}\n${pathsLine(m)}`;
+}
+
+export function wakeText(m: Meta, x: Exit, ordinal: number): string {
+  return wakeTextWithTail(m, x, ordinal, resultTail(m));
+}
+
+/** The full result body as wakeText carries it, or undefined when nonempty/clipping makes it incomplete. */
+function fullResultBody(resultText: string | undefined): string | undefined {
+  if (typeof resultText !== "string" || resultText.trim().length === 0) return undefined;
+  const lines = resultText.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  if (lines.length > WAKE_TAIL_LINES) return undefined;
+  const body = lines.join("\n");
+  return body.length > WAKE_TAIL_CHARS ? undefined : body;
+}
+
+/**
+ * True only when the owner's current branch has an unredacted structured v2
+ * wake block matching this completion's canonical done block, with the actual
+ * entire nonempty result (not line- or char-clipped) present in that block.
+ */
+export function hasFullResultReceipt(
+  session: string,
+  branch: readonly unknown[],
+  m: Meta,
+  x: Exit,
+  resultText: string | undefined,
+): boolean {
+  if (!session || session !== m.owner_session || x.how !== "done") return false;
+  const body = fullResultBody(resultText);
+  if (body === undefined) return false;
+  const rank = owned(listAgents(), session).sort(byStartedAt).findIndex((a) => a.id === m.id);
+  if (rank < 0) return false;
+  const canonical = wakeTextWithTail(m, x, rank + 1, body);
+  for (const raw of branch) {
+    if (!raw || typeof raw !== "object") continue;
+    const entry = raw as { type?: unknown; customType?: unknown; content?: unknown; details?: unknown };
+    if (entry.type !== "custom_message" || entry.customType !== WAKE_CUSTOM_TYPE || typeof entry.content !== "string") continue;
+    const details = parseWakeDetails(entry.details);
+    if (details === undefined || details.version !== 2) continue;
+    for (const b of details.blocks) {
+      if ("redacted" in b) continue;
+      if (b.id !== m.id || b.ended_at !== x.ended_at || b.status !== "done") continue;
+      if (b.role !== m.role || b.model !== m.model || b.label !== m.label) continue;
+      if (b.end > entry.content.length) continue;
+      if (entry.content.slice(b.start, b.end) === canonical) return true;
+    }
+  }
+  return false;
 }
 
 /** A user flag forwarded to the main session, with how long the agent ran. */
@@ -343,6 +391,8 @@ export function parseSubagentResultDetails(details: unknown): SubagentResultDeta
   if (d.terminal) {
     if (d.status === "running") return undefined;
     if (typeof d.ended_at !== "string" || !Number.isFinite(Date.parse(d.ended_at))) return undefined;
+    if (d.complete && d.status !== "done") return undefined;
+    if (d.acknowledged && (!d.complete || d.status !== "done")) return undefined;
   } else {
     if (d.status !== "running" || d.ended_at !== undefined || d.complete || d.acknowledged) return undefined;
   }

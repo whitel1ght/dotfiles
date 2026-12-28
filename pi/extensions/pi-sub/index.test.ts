@@ -8,9 +8,9 @@ import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 
 import piSub, { resolvePath } from "./index.ts";
-import { readEvents } from "./helpers.ts";
-import { deliverPending, parseWakeDetails } from "./runtime.ts";
-import { isDelivered, listAgents, readMeta, stateDir, writeMeta, type Exit, type Meta } from "./state.ts";
+import { ordinalOf, readEvents } from "./helpers.ts";
+import { deliverPending, parseWakeDetails, WAKE_CUSTOM_TYPE, wakeMessage } from "./runtime.ts";
+import { isDelivered, listAgents, readExit, readMeta, stateDir, writeMeta, type Exit, type Meta } from "./state.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fakePi = join(here, "test", "fake-pi.mjs");
@@ -1069,9 +1069,10 @@ test("subagent_result full, ack and complete details only for a complete success
   assert.match(text(full), /line 50/);
 
   const ack = await exec(tools[2], { id: done.id, acknowledge: true }, ctx);
-  assert.equal(ack.details.acknowledged, true);
-  assert.equal(ack.details.complete, true);
-  assert.match(text(ack), /acknowledged; full result already received/);
+  assert.equal(ack.details.acknowledged, false, "no branch receipt means no acknowledgement");
+  assert.equal(ack.details.complete, false);
+  assert.match(text(ack), /done; not acknowledged/);
+  assert.match(text(ack), /full: true/);
   assert.doesNotMatch(text(ack), /line 1/);
 
   const failed = meta({ id: "20261014-100000-42fail", pid: DEAD_PID, started_at: "2026-10-14T10:01:00Z" });
@@ -1082,9 +1083,10 @@ test("subagent_result full, ack and complete details only for a complete success
   assert.equal(failedFull.details.status, "failed");
   assert.equal(failedFull.details.complete, false);
   const failedAck = await exec(tools[2], { id: failed.id, acknowledge: true }, ctx);
-  assert.equal(failedAck.details.acknowledged, true);
+  assert.equal(failedAck.details.acknowledged, false);
   assert.equal(failedAck.details.complete, false);
   assert.match(text(failedAck), /failed; not acknowledged/);
+  assert.match(text(failedAck), /full: true/);
 
   const live = meta({ id: "20261014-100000-43live", pid: DEAD_PID, started_at: "2026-10-14T10:02:00Z" });
   writeMeta(live);
@@ -1098,6 +1100,93 @@ test("subagent_result full, ack and complete details only for a complete success
   const runningFull = await exec(tools[2], { id: live.id, full: true }, ctx);
   assert.equal(runningFull.details.terminal, false);
   assert.equal(runningFull.details.complete, false);
+});
+
+test("subagent_result acknowledge requires a canonical unredacted full-result v2 receipt on the owner branch", async (t) => {
+  const root = sandbox(t);
+  const { pi, tools } = stubPi();
+  piSub(pi);
+  let second = 0;
+  const add = (id: string, result: string, over: Partial<Meta> = {}) => {
+    const m = meta({
+      id, pid: DEAD_PID, label: id, started_at: `2026-10-14T10:0${second++}:00Z`, ...over,
+    });
+    writeMeta(m);
+    mark(m.id, { exit: exit("done") });
+    writeFileSync(join(stateDir(), m.id, "result.md"), result);
+    return m;
+  };
+  const wakeEntry = (blocks: { m: Meta; ordinal: number }[]) => {
+    const wake = wakeMessage(blocks.map(({ m, ordinal }) => ({ m, x: readExit(m.id)!, ordinal })));
+    return { type: "custom_message", customType: WAKE_CUSTOM_TYPE, content: wake.text, details: wake.details };
+  };
+  const branchCtx = (branch: unknown[], session = "sess-main") => sessionCtx(root, session, branch);
+
+  const full = add("20261014-100000-51ok", "the complete report\n");
+  const entry = wakeEntry([{ m: full, ordinal: ordinalOf("sess-main", full.id) }]);
+
+  const absent = await exec(tools[2], { id: full.id, acknowledge: true }, branchCtx([]));
+  assert.equal(absent.details.acknowledged, false);
+  assert.equal(absent.details.complete, false);
+  assert.match(text(absent), /not acknowledged/);
+  assert.match(text(absent), /full: true/);
+
+  const redactedEntry = {
+    ...entry,
+    details: { version: 2, blocks: [{ id: full.id, ended_at: readExit(full.id)!.ended_at, redacted: true, start: 0, end: entry.content.length }] },
+  };
+  const redacted = await exec(tools[2], { id: full.id, acknowledge: true }, branchCtx([redactedEntry]));
+  assert.equal(redacted.details.acknowledged, false);
+  assert.equal(redacted.details.complete, false);
+  assert.match(text(redacted), /full: true/);
+
+  const lines = add("20261014-100000-52ln", Array.from({ length: 50 }, (_, i) => `line ${i + 1}`).join("\n") + "\n");
+  const linesEntry = wakeEntry([{ m: lines, ordinal: ordinalOf("sess-main", lines.id) }]);
+  const lineClipped = await exec(tools[2], { id: lines.id, acknowledge: true }, branchCtx([linesEntry]));
+  assert.equal(lineClipped.details.acknowledged, false, "a line-clipped wake cannot prove the full result");
+  assert.equal(lineClipped.details.complete, false);
+  assert.match(text(lineClipped), /full: true/);
+
+  const chars = add("20261014-100000-53ch", "x".repeat(3000));
+  const charsEntry = wakeEntry([{ m: chars, ordinal: ordinalOf("sess-main", chars.id) }]);
+  const charClipped = await exec(tools[2], { id: chars.id, acknowledge: true }, branchCtx([charsEntry]));
+  assert.equal(charClipped.details.acknowledged, false, "a char-clipped wake cannot prove the full result");
+  assert.equal(charClipped.details.complete, false);
+  assert.match(text(charClipped), /full: true/);
+
+  const wrongBranch = await exec(tools[2], { id: full.id, acknowledge: true }, branchCtx([entry], "sess-other"));
+  assert.equal(wrongBranch.details.acknowledged, false, "another session shares no owner-branch proof");
+  assert.equal(wrongBranch.details.complete, false);
+  assert.match(text(wrongBranch), /full: true/);
+
+  const batchA = add("20261014-100000-54ba", "batch A complete\n");
+  const batchB = add("20261014-100000-55bb", "batch B complete\n");
+  const mixed = wakeEntry([
+    { m: batchA, ordinal: ordinalOf("sess-main", batchA.id) },
+    { m: batchB, ordinal: ordinalOf("sess-main", batchB.id) },
+  ]);
+  const ackA = await exec(tools[2], { id: batchA.id, acknowledge: true }, branchCtx([mixed]));
+  assert.equal(ackA.details.acknowledged, true);
+  assert.equal(ackA.details.complete, true);
+  assert.match(text(ackA), /acknowledged; full result already received/);
+  assert.doesNotMatch(text(ackA), /batch A complete/);
+  const ackB = await exec(tools[2], { id: batchB.id, acknowledge: true }, branchCtx([mixed]));
+  assert.equal(ackB.details.acknowledged, true);
+  assert.equal(ackB.details.complete, true);
+
+  const staleTail = "\n\n[pi-sub] stale or unmatched completion; reconcile IDs, do not apply or relaunch.";
+  const mixedRedacted = {
+    type: "custom_message",
+    customType: WAKE_CUSTOM_TYPE,
+    content: entry.content + staleTail,
+    details: { version: 2, blocks: [
+      entry.details!.blocks[0],
+      { id: "stale", ended_at: "2026-10-14T10:30:00Z", redacted: true, start: entry.content.length, end: entry.content.length + staleTail.length },
+    ] },
+  };
+  const ackMixed = await exec(tools[2], { id: full.id, acknowledge: true }, branchCtx([mixedRedacted]));
+  assert.equal(ackMixed.details.acknowledged, true, "an unredacted current block remains valid in a redacted mixed batch");
+  assert.equal(ackMixed.details.complete, true);
 });
 
 test("registers ctrl+space and /agents", (t) => {

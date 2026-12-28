@@ -192,6 +192,14 @@ test("invalid structured data fails closed while notices stay distinct; legacy v
   assert.equal(f.h.message_end(idle), undefined);
   const flag = { message: { role: "custom", customType: "pi-sub", content: "[pi-sub flag] user flagged #1 worker: note" } };
   assert.equal(f.h.message_end(flag), undefined);
+  const orphan = {
+    message: {
+      role: "custom", customType: "pi-sub",
+      content: "[pi-sub] 1 orphaned agent(s) from dead sessions (adopt with subagent_adopt):\n- job1 worker",
+      details: { version: 2, blocks: [{ id: "job1", ended_at: "2026-01-01T00:05:00Z", role: "worker", status: "done", model: "p/m", label: "x", start: 0, end: 10 }] },
+    },
+  };
+  assert.equal(f.h.message_end(orphan), undefined, "notices stay distinct even with stray metadata");
   assert.deepEqual(f.outcomes, [], "notices never count as completion wakes");
 
   const body = "[pi-sub] #1 worker (p/m) done in 1m0s · ECFX-11\nreport\nresult: /tmp/jobLegacy/result.md   activity: /tmp/jobLegacy/events.jsonl";

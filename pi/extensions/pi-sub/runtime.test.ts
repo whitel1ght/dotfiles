@@ -820,6 +820,8 @@ test("subagent result details reject malformed/redacted authority and running te
   assert.equal(parseSubagentResultDetails({ ...good, status: "running" }), undefined);
   assert.equal(parseSubagentResultDetails({ ...good, ended_at: "nope" }), undefined);
   assert.equal(parseSubagentResultDetails({ ...good, terminal: false, complete: true }), undefined);
+  assert.equal(parseSubagentResultDetails({ ...good, complete: false, acknowledged: true }), undefined);
+  assert.equal(parseSubagentResultDetails({ ...good, status: "failed", complete: false, acknowledged: true }), undefined);
   assert.equal(parseSubagentResultDetails({ ...good, id: "../bad" }), undefined);
 });
 

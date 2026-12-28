@@ -10,7 +10,7 @@ import { queueText, reconcileQueue, resultCurrent, validReservation, type Reserv
 import { assessHandoff, cancelAdvice, decideAdvice, deliverAdvice, emptyAdvice, parseConsultTask, requestConsult, validAdviceState, CONSULT_CAP, type AdviceState } from "./advice.ts";
 import { reserveReview, reviewCurrent, validReviews, REVIEW_CAP, type Review } from "./reviews.ts";
 import { listAgents, readExit, stateDir } from "../pi-sub/state.ts";
-import { parseSubagentResultDetails, parseWakeDetails } from "../pi-sub/runtime.ts";
+import { parseSubagentResultDetails, parseWakeDetails, type ParsedWakeBlock, type RedactedWakeBlock, type WakeBlockBase } from "../pi-sub/runtime.ts";
 import { agentPath, itemKey } from "./mod/agentfile.ts";
 import { activeRunHeader, fitSections, formatDirections, formatRunContext, formatSystemMap, inboxLine,
   MAP_MAX_BYTES, MAX_CHARS, TOTAL_MAX, WRITE_RULES } from "./mod/context.ts";
@@ -49,6 +49,8 @@ import { liveModels } from "../session-models/index.ts";
 import { claimDay, dayControl, parseRunDayFlags, saveControl, type DayControl, type DayMode, type RunSegmentEvent } from "./mode.ts";
 
 export { fitSections };
+
+const isRedactedBlock = (b: ParsedWakeBlock): b is RedactedWakeBlock => "redacted" in b && b.redacted === true;
 
 type Paths = {
   stateDir: string;
@@ -1416,6 +1418,7 @@ export default function daily(pi: ExtensionAPI) {
     if (m.role !== "custom" || m.customType !== "pi-sub" || typeof m.content !== "string") return;
     if (!active) return;
     const original = m.content;
+    if (/^\[pi-sub (?:flag|idle)\]/.test(original) || /^\[pi-sub\] \d+ orphaned agent/.test(original)) return;
     const legacyCompletion = /^\[pi-sub\] (?:#\d+|\d+ subagents finished:)/.test(original);
     const parsed = m.details === undefined ? undefined : parseWakeDetails(m.details);
     if (m.details !== undefined && parsed === undefined) {
@@ -1461,7 +1464,7 @@ export default function daily(pi: ExtensionAPI) {
         return stale("planner did not complete; rejected, error text not stored");
       }
       if (active?.mode !== "v2") return stale("late advice after v1 rollback");
-      let candidate;
+      let candidate: ReturnType<typeof queue>["candidates"][number] | undefined;
       try {
         current();
         const q = queue();
@@ -1501,19 +1504,10 @@ export default function daily(pi: ExtensionAPI) {
       }).join("\n\n");
       return content !== original ? { message: { ...m, content } } : undefined;
     }
-    if (parsed.version === 2 && parsed.blocks.every(b => "redacted" in b && b.redacted)) return;
+    if (parsed.version === 2 && parsed.blocks.every(isRedactedBlock)) return;
     if (!v1Fast) outcome("wake");
     const replacements = new Map<number, string>();
-    parsed.blocks.forEach((b, i) => {
-      if (parsed.version === 2 && "redacted" in b && b.redacted) return;
-      const part = original.slice(b.start, b.end);
-      let info: { label?: string; model?: string; head?: string };
-      if (parsed.version === 2) {
-        const label = /^advice:([\w-]+)$/i.exec(b.label)?.[1].toLowerCase();
-        info = { label, model: b.model, head: b.status };
-      } else {
-        info = legacyInfo(part);
-      }
+    const handle = (i: number, b: WakeBlockBase, part: string, info: { label?: string; model?: string; head?: string }) => {
       const advised = advicePart(part, info, b.id);
       if (advised !== undefined) {
         if (advised !== part) replacements.set(i, advised);
@@ -1522,29 +1516,53 @@ export default function daily(pi: ExtensionAPI) {
       if (v1Fast) return;
       const stale = completionPart(part, b.id);
       if (stale !== undefined) replacements.set(i, stale);
-    });
+    };
+    if (parsed.version === 1) {
+      parsed.blocks.forEach((b, i) => {
+        const part = original.slice(b.start, b.end);
+        handle(i, b, part, legacyInfo(part));
+      });
+    } else {
+      parsed.blocks.forEach((b, i) => {
+        if (isRedactedBlock(b)) return;
+        const part = original.slice(b.start, b.end);
+        const label = /^advice:([\w-]+)$/i.exec(b.label)?.[1].toLowerCase();
+        handle(i, b, part, { label, model: b.model, head: b.status });
+      });
+    }
     if (replacements.size === 0) return undefined;
     let content = "";
     let cursor = 0;
-    const blocks: any[] = [];
+    if (parsed.version === 1) {
+      const blocks: WakeBlockBase[] = [];
+      parsed.blocks.forEach((b, i) => {
+        content += original.slice(cursor, b.start);
+        const start = content.length;
+        content += replacements.get(i) ?? original.slice(b.start, b.end);
+        const end = content.length;
+        blocks.push({ id: b.id, ended_at: b.ended_at, start, end });
+        cursor = b.end;
+      });
+      content += original.slice(cursor);
+      return { message: { ...m, content, details: { version: 1, blocks } } };
+    }
+    const blocks: ParsedWakeBlock[] = [];
     parsed.blocks.forEach((b, i) => {
       content += original.slice(cursor, b.start);
       const start = content.length;
       content += replacements.get(i) ?? original.slice(b.start, b.end);
       const end = content.length;
-      if (parsed.version === 2) {
-        if ("redacted" in b && b.redacted || replacements.has(i)) {
-          blocks.push({ id: b.id, ended_at: b.ended_at, redacted: true, start, end });
-        } else {
-          blocks.push({ id: b.id, ended_at: b.ended_at, role: b.role, status: b.status, model: b.model, label: b.label, start, end });
-        }
+      if (isRedactedBlock(b)) {
+        blocks.push({ id: b.id, ended_at: b.ended_at, redacted: true, start, end });
+      } else if (replacements.has(i)) {
+        blocks.push({ id: b.id, ended_at: b.ended_at, redacted: true, start, end });
       } else {
-        blocks.push({ id: b.id, ended_at: b.ended_at, start, end });
+        blocks.push({ id: b.id, ended_at: b.ended_at, role: b.role, status: b.status, model: b.model, label: b.label, start, end });
       }
       cursor = b.end;
     });
     content += original.slice(cursor);
-    return { message: { ...m, content, details: { version: parsed.version, blocks } } };
+    return { message: { ...m, content, details: { version: 2, blocks } } };
   });
 
   const rejectedCalls = new Set<string>();

@@ -129,7 +129,7 @@ model. There are **six independent review slots**; saturated work slots cannot b
 reviewers never consume `max_agents`. Ownership, priority, pause, plan revision and planner gates
 still apply. Do not write reviewer IDs into ticket `agent=`/`round=` fields. Read finished results
 with `subagent_result({id, full: true})` to release their review slots only after a complete successful
-current result, or explicitly acknowledge an already received full review with `subagent_result({id, acknowledge: true})`;
+current result, or explicitly acknowledge an already received full review with `subagent_result({id, acknowledge: true})` only when its wake block carried the entire untruncated result (otherwise read `full: true` first);
 truncated tails, failed/running jobs and wakes never release a review. Duplicate callbacks never launch twice.
 An uncertain launch remains reserved across reload; reconcile it rather than retrying. For a
 finished stale job or a verified unlaunched call, `/daily-review release <call-or-id>` releases only
@@ -240,7 +240,7 @@ For each `owner=main` run-state line, call `subagent_result({id})` for its `agen
   not listed again at the next session start. Process the `subagent_result` text (`lines` raised
   until the whole report shows, or `full: true` for the whole result) exactly as step 3 for a ticket agent (a `stage=approach` item: the approach report, step 2; a `class=review` item: the review report, step 2), or step 5.5 for a review
   round; that sets `agent=-` or `round=-`, so its late `[pi-sub]` wake-up is ignored. For a review slot,
-  release it only with a complete successful result or `acknowledge: true` after the full review was received.
+  release it only with a complete successful result or `acknowledge: true` after the full untruncated review was received in its wake; otherwise read `full: true`.
 - `failed` or `stopped`, or an id pi-sub does not know → its process is gone (a live one shows
   `running` and is adopted above). A complete final report in its result (it failed, or names what
   blocks it) is a real failure: process it as step 3 or 5.5, so a failed check takes the normal

@@ -11,7 +11,9 @@ Tools (main session only; none are registered when `PI_SUBAGENT` is set):
   checks the base id, pi's `--model` parses the suffix.
 - `subagent_result({ id, lines?, full?, acknowledge? })`, `subagent_stop({ id })`:
   the tail of a finished result or live activity, the whole result/activity with `full: true`,
-  and a lightweight explicit release of an already received full result with `acknowledge: true`
+  and a lightweight explicit release with `acknowledge: true` only when an unredacted canonical
+  v2 wake block on the owner session's current branch already carried the entire nonempty result;
+  otherwise it reports `acknowledged: false`, `complete: false` and points to `full: true`.
 - `subagent_handoff()` marks this session's agents for the next session;
   `subagent_adopt({ from })` takes them over.
 
@@ -38,7 +40,9 @@ reconciled once at startup) writes `delivered`. In-flight wakes are not resent o
 unconfirmed wakes recover on restart or after a cleared queue, and the custom details
 (`{ version: 2, blocks: [{ id, ended_at, role, status, model, label, start, end }] }`, UTF-16
 content offsets; version 1 still parses for legacy acks) let delivery matching ignore stale owners
-and sessions without copying report bodies. Exits missed while the session was closed
+and sessions without copying report bodies. Sending a wake never acknowledges or releases a review;
+`acknowledge: true` requires a matching `done` block whose canonical slice contains the actual entire
+result (not clipped by the 30-line or 2,500-character wake caps). Exits missed while the session was closed
 arrive together in one `[pi-sub]` wake at `session_start` (`deliverPending`). A user input that reaches pi without a
 `streamingBehavior` (the CLI's initial prompt) waits for a streaming wake turn to end
 instead of making pi reject it. A child quiet for `idle_minutes` (10) flags the

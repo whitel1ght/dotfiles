@@ -38,6 +38,7 @@ import {
   DeliveryTracker,
   deliverPending,
   flagText,
+  hasFullResultReceipt,
   isPidAlive,
   RESULT_DETAILS_VERSION,
   stop,
@@ -409,7 +410,7 @@ export default function piSub(pi: ExtensionAPI) {
       },
       ["id"],
     ),
-    async execute(_id, params) {
+    async execute(_id, params, _signal, _onUpdate, ctx) {
       const p = params as unknown as ResultParams;
       const m = requireAgent(p.id);
       const lines = Math.max(1, p.lines ?? DEFAULT_LINES);
@@ -424,9 +425,19 @@ export default function piSub(pi: ExtensionAPI) {
       const head = `#${ordinalOf(m.owner_session, m.id)} ${m.role} (${m.model}) ${status}${reason} · ${m.label}`;
       let body: string;
       let complete = false;
+      let acknowledged = false;
       if (acknowledge) {
-        body = doneComplete ? "(acknowledged; full result already received)" : `(${status}; not acknowledged)`;
-        complete = doneComplete;
+        let currentSession = "";
+        try {
+          currentSession = ctx?.sessionManager?.getSessionId?.() ?? "";
+        } catch {
+          currentSession = "";
+        }
+        acknowledged = x !== undefined && hasFullResultReceipt(currentSession, branchOf(ctx), m, x, resultText);
+        body = acknowledged
+          ? "(acknowledged; full result already received)"
+          : `(${status}; not acknowledged — call subagent_result with full: true to retrieve the whole result)`;
+        complete = acknowledged;
       } else if (terminal) {
         const raw = resultText ?? "(no result.md)";
         if (full) {
@@ -450,7 +461,7 @@ export default function piSub(pi: ExtensionAPI) {
         status,
         ...(x ? { ended_at: x.ended_at } : {}),
         complete,
-        acknowledged: acknowledge,
+        acknowledged,
       };
       return { content: [text(`${head}\n${body}`)], details };
     },
