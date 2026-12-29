@@ -73,7 +73,10 @@ class TeamAgents(Fixture):
 
     def test_backend_agents_route_docker_tests_to_m1(self):
         self.run_gen()
-        self.assertIn('~/.agents/modules/m1-backend-test.md', (self.out / 'tdd-micronaut-v2.md').read_text())
+        backend = (self.out / 'tdd-micronaut-v2.md').read_text()
+        for rule in ('~/.agents/modules/m1-backend-test.md', 'ecfx-backend', ':module:test',
+                     'data-grpc-service', 'ecfx-wall-rules', '`:test`', 'No TRv2/Compose'):
+            self.assertIn(rule, backend)
         self.assertNotIn('m1-backend-test', (self.out / 'git-expert.md').read_text())
 
     def test_delegating_agents_get_the_pi_note(self):

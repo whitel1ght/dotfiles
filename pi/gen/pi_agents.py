@@ -79,7 +79,8 @@ def convert(text: str, *, name: str, agent_out: Path, plugin_src: Path, plugins:
     if DELEGATES.search(body):
         new_body = "\n" + PI_NOTE + new_body.lstrip("\n")
     if plugin_src.name == "backend":
-        new_body += ("\n\nIn Pi, for trusted ecfx-backend Docker/Testcontainers tests, read "
+        new_body += ("\n\nIn Pi, for trusted Docker/Testcontainers tests in ecfx-backend (`:module:test`), "
+                     "data-grpc-service and ecfx-wall-rules (`:test`), read "
                      "`~/.agents/modules/m1-backend-test.md` and use `m1-backend-test` instead of "
                      "local Gradle. No TRv2/Compose or silent local fallback.\n")
     if field(front, "memory"):

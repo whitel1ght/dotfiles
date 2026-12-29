@@ -59,12 +59,25 @@ while [ "$#" -gt 2 ]; do shift; done
 [ "$1" = m1-away ] || exit 99
 [ ! -e "$HOME/offline" ] || exit 255
 case "$2" in
-  *" start "*" demo "*) cat > "$HOME/upload"; exec /bin/sh -c "$2" < "$HOME/upload";;
+  *"' start "*) cat > "$HOME/upload"; exec /bin/sh -c "$2" < "$HOME/upload";;
 esac
 exec /bin/sh -c "$2"
 ''').chmod(0o700)
         self.put(self.home / '.docker/bin/docker', '''#!/bin/sh
 [ "$1" = info ] && [ ! -e "$HOME/no-docker" ]
+''').chmod(0o700)
+        self.put(self.home / '.local/bin/m1-gitlab-sync', '''#!/bin/sh
+set -eu
+[ "$#" = 1 ]
+echo "$1" >> "$HOME/synced"
+echo "sync progress"
+[ ! -e "$HOME/fail-sync" ] || exit 17
+repo="$HOME/projects/$1"
+if [ -e "$HOME/refresh" ]; then
+  git clone -q --no-local "$HOME/worktree" "$repo"
+elif [ ! -d "$repo" ]; then
+  git init -q "$repo"
+fi
 ''').chmod(0o700)
         self.put(self.home / '.sdkman/candidates/java/25.0.3-tem/bin/java')
         self.git('init', '-q')
@@ -153,6 +166,7 @@ echo 'Results: SUCCESS (1 tests, 1 passed, 0 failed, 0 skipped)' > projects/demo
         self.put('settings.gradle', 'edited')
         rid = self.start('Delta')
         upload = self.home / 'upload'
+        self.assertEqual((self.home / 'synced').read_text(), 'ecfx-backend\n')
         self.assertLess(upload.stat().st_size, 4096)
         with zipfile.ZipFile(upload) as archive:
             self.assertEqual(set(archive.namelist()), {'manifest', 'files/build.gradle', 'files/settings.gradle',
@@ -162,6 +176,64 @@ echo 'Results: SUCCESS (1 tests, 1 passed, 0 failed, 0 skipped)' > projects/demo
             self.assertFalse(set(manifest) & {'deleted', 'staged-deletion', '.env', 'private.pem', 'service-account.json'})
         self.assertIn('first', self.check_done(rid, 0))
         self.assertEqual((remote / 'large.bin').read_text(), 'dirty')
+
+    def test_single_root_refresh_snapshot_xml_and_cleanup(self):
+        self.put('gradlew', '''#!/bin/sh
+set -eu
+[ "$JAVA_HOME" = "$HOME/.sdkman/candidates/java/25.0.3-tem" ]
+if [ "$4" = :stopTestResourcesService ]; then echo stopped-root; exit 0; fi
+[ "$4" = :test ] && [ "$5" = --tests ] || exit 19
+[ "$(cat src/test/New.groovy)" = added ]
+[ ! -e src/test/Ignored.java ] && [ ! -e src/test/junk.txt ] || exit 20
+out=build/test-results/test
+mkdir -p "$out"
+echo 'Results: SUCCESS (1 tests, 1 passed, 0 failed, 0 skipped)' > "$out/RESULTS.txt"
+if [ "$6" = Data ]; then
+  mkdir -p .micronaut/test-resources
+  touch .micronaut/test-resources/test-resources-port.txt
+fi
+[ "$6" != Empty ] || exit 0
+echo '<testsuite tests="1" failures="0" errors="0" skipped="0"/>' > "$out/TEST-pass.xml"
+if [ "$6" = Bad ]; then
+  echo '<testsuite tests="1" failures="1" errors="0"/>' > "$out/TEST-fail.xml"
+fi
+''')
+        self.put('src/test/New.groovy', 'added')
+        self.put('src/test/Ignored.java')
+        self.put('src/test/junk.txt')
+        refresh = self.put(self.home / 'refresh')
+        for repo, pattern in [('data-grpc-service', 'Data'), ('ecfx-wall-rules', 'Wall')]:
+            self.git('remote', 'set-url', 'origin', f'https://gitlab.com/ecfx/{repo}.git')
+            rid = self.cli('start', ':test', '--tests', pattern)
+            self.assertRegex(rid, '^[0-9a-f]{32}$')
+            self.assertIn('sync progress', self.stderr)
+            self.assertEqual((self.home / 'synced').read_text().splitlines()[-1], repo)
+            with zipfile.ZipFile(self.home / 'upload') as archive:
+                self.assertTrue(json.loads(archive.read('manifest'))['build.gradle'])
+            log = self.check_done(rid, 0)
+            self.assertIn('TEST-pass.xml', log)
+            self.assertEqual('stopped-root' in log, pattern == 'Data')
+        refresh.unlink()
+        for pattern in ('Empty', 'Bad'):
+            self.check_done(self.cli('start', ':test', '--tests', pattern), 125)
+
+    def test_sync_failure_before_upload(self):
+        self.put(self.home / 'fail-sync')
+        self.assertEqual(self.cli('start', TASK, code=1), '')
+        self.assertIn('m1-gitlab-sync failed for ecfx-backend before upload', self.stderr)
+        self.assertFalse((self.home / 'upload').exists())
+        self.assertFalse(self.state.exists())
+
+    def test_origin_task_pairs_before_sync(self):
+        self.cli('start', ':test', code=1)
+        for repo in ('data-grpc-service', 'ecfx-wall-rules'):
+            self.git('remote', 'set-url', 'origin', f'git@gitlab.com:ecfx/{repo}.git')
+            self.cli('start', TASK, code=1)
+            for origin in (f'git@gitlab.com:other/{repo}', f'https://gitlab.com/ecfx/{repo}-fork',
+                           f'https://gitlab.com.invalid/ecfx/{repo}'):
+                self.git('remote', 'set-url', 'origin', origin)
+                self.cli('start', ':test', code=1)
+        self.assertFalse((self.home / 'synced').exists())
 
     def test_docker_failure_before_upload(self):
         self.put(self.home / 'no-docker')

@@ -10,7 +10,7 @@ inheritSkills: true
 advertise: true
 ---
 
-For trusted ecfx-backend Docker/Testcontainers tests, read `~/.agents/modules/m1-backend-test.md` and use `m1-backend-test` instead of local Gradle. No TRv2/Compose or silent local fallback.
+For trusted Docker/Testcontainers tests in ecfx-backend (`:module:test`), data-grpc-service and ecfx-wall-rules (`:test`), read `~/.agents/modules/m1-backend-test.md` and use `m1-backend-test` instead of local Gradle. No TRv2/Compose or silent local fallback.
 
 Implement only the supplied scope. Read instructions and source before editing. Add meaningful tests and run relevant checks. Report files changed, verification results, and unresolved failures. Do not commit or push unless explicitly authorized.
 

@@ -2,7 +2,7 @@ Read a file before editing it, and match the surrounding code's style and commen
 Verify your work: run the relevant tests or the program itself, and report failures as they are.
 Keep answers short. Cite code as `path:line`.
 
-Route trusted ecfx-backend Docker/Testcontainers tests through `m1-backend-test`, not local Gradle. Read `~/.agents/modules/m1-backend-test.md` first and pass this rule and path in every relevant delegation. No TRv2/Compose or silent local fallback.
+Route trusted Docker/Testcontainers tests in ecfx-backend (`:module:test`), data-grpc-service and ecfx-wall-rules (`:test`) through `m1-backend-test`, not local Gradle. Read `~/.agents/modules/m1-backend-test.md` first and pass this rule and path in every relevant delegation. No TRv2/Compose or silent local fallback.
 
 Before delegating, read and follow `~/.pi/agent/model-selection.md` for roles, model selection, and mechanics. Pass an exact `provider/model` from the live `<subagent_models>` list on every launch; if you cannot, do not launch.
 

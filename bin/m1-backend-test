@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run one trusted ecfx-backend Gradle module's tests on the M1."""
+"""Run one trusted ECFX Gradle test task on the M1."""
 import argparse
 import fcntl
 import hashlib
@@ -22,7 +22,7 @@ import zipfile
 
 STATE = Path.home() / '.local/state/m1-backend-test'
 RUN_ID = re.compile('[0-9a-f]{32}')
-ORIGIN = re.compile(r'(?:git@gitlab\.com:|https://gitlab\.com/|ssh://git@gitlab\.com/)ecfx/ecfx-backend(?:\.git)?')
+ORIGIN = re.compile(r'(?:git@gitlab\.com:|https://gitlab\.com/|ssh://git@gitlab\.com/)ecfx/(ecfx-backend|data-grpc-service|ecfx-wall-rules)(?:\.git)?')
 SENSITIVE = re.compile(
     r'(^|/)(\.git|\.ssh|\.aws|\.docker|\.kube|\.gnupg|\.secrets?|secrets?|\.netrc|\.npmrc|\.pypirc|'
     r'\.git-credentials|\.credentials|credentials$|id_(rsa|ed25519|ecdsa|dsa)[^/]*|auth\.json|'
@@ -36,19 +36,26 @@ def git(*args):
     return sp.check_output(['git', *args])
 
 
-OBJECTS = Path.home() / 'projects/ecfx-backend/.git'
 GIT_ENV = dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='', GIT_NO_REPLACE_OBJECTS='1')
-CAT = ['git', f'--git-dir={OBJECTS}', 'cat-file']
 
 
-def preflight(candidates):
+def cat_file(repo):
+    objects = Path.home() / 'projects' / repo / '.git'
+    return ['git', f'--git-dir={objects}', 'cat-file']
+
+
+def preflight(repo, *candidates):
     try:
         sp.run(['docker', 'info'], stdout=sp.DEVNULL, check=True, timeout=30)
     except (OSError, sp.CalledProcessError, sp.TimeoutExpired) as exc:
         sys.exit(f'M1 Docker preflight failed before upload: {exc}')
-    if candidates and OBJECTS.exists():
-        check = sp.run([*CAT, '--batch-check'], env=GIT_ENV, input='\n'.join(candidates) + '\n',
-                       text=True, stdout=sp.PIPE)
+    try:
+        sp.run([Path.home() / '.local/bin/m1-gitlab-sync', repo], stdout=sys.stderr, check=True, timeout=150)
+    except (OSError, sp.CalledProcessError, sp.TimeoutExpired) as exc:
+        sys.exit(f'M1 m1-gitlab-sync failed for {repo} before upload: {exc}')
+    if candidates:
+        check = sp.run([*cat_file(repo), '--batch-check'], env=GIT_ENV, input='\n'.join(candidates) + '\n',
+                       text=True, stdout=sp.PIPE, check=True)
         for line in check.stdout.splitlines():
             oid, kind, *_ = line.split()
             if kind == 'commit':
@@ -56,11 +63,11 @@ def preflight(candidates):
                 break
 
 
-def base_blobs(ssh):
+def base_blobs(ssh, repo):
     # Include older anchors for an M1 checkout that hasn't fetched recently.
     history = git('rev-list', '--ignore-missing', '--max-count=8192', 'HEAD', '--').decode().splitlines()
     candidates = history[:256] + history[256::32]
-    base = ssh('preflight', *candidates, capture=True)
+    base = ssh('preflight', repo, *candidates, capture=True)
     if not base:
         print('No shared M1 commit; uploading full filtered snapshot', file=sys.stderr)
         return {}
@@ -85,11 +92,16 @@ def matches(src, size, oid):
 
 def snapshot(out, module, ssh):
     os.chdir(os.fsdecode(git('rev-parse', '--show-toplevel').rstrip(b'\n')))
-    if not ORIGIN.fullmatch(git('remote', 'get-url', 'origin').decode().strip()):
-        sys.exit('Refusing non-ecfx-backend origin')
+    origin = ORIGIN.fullmatch(git('remote', 'get-url', 'origin').decode().removesuffix('\n'))
+    if not origin:
+        sys.exit('Refusing unsupported GitLab origin')
+    repo = origin[1]
+    if (repo == 'ecfx-backend') != bool(module):
+        sys.exit(f'Expected {":module:test" if repo == "ecfx-backend" else ":test"} for {repo}')
     tracked = set(git('ls-files', '-z', '--cached').split(b'\0'))
     new = set(git('ls-files', '-z', '--others', '--exclude-standard').split(b'\0'))
-    blobs = base_blobs(ssh)
+    blobs = base_blobs(ssh, repo)
+    source_dirs = ('projects', 'buildSrc') if module else ('src', 'buildSrc')
     manifest = {}
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
         for raw in sorted((tracked | new) - {b''}):
@@ -98,7 +110,7 @@ def snapshot(out, module, ssh):
             if (SENSITIVE.search(name) or name.startswith('projects/trv2_e2e/test-env/')
                     or set(path.parts) & {'.gradle', '.micronaut', 'build', 'node_modules', '.idea'}):
                 continue
-            if raw not in tracked and not (path.suffix in SOURCE and path.parts[0] in ('projects', 'buildSrc')):
+            if raw not in tracked and not (path.suffix in SOURCE and path.parts[0] in source_dirs):
                 continue
             # Open each component relative to an already-open directory. Never follow
             # a replaced parent directory, or block on a FIFO replacing a tracked file.
@@ -124,15 +136,19 @@ def snapshot(out, module, ssh):
                 continue  # unstaged deletion
             finally:
                 os.close(fd)
-        for required in ('gradlew', 'settings.gradle', 'build.gradle', f'projects/{module}/build.gradle'):
+        required_files = ['gradlew', 'settings.gradle', 'build.gradle']
+        if module:
+            required_files.append(f'projects/{module}/build.gradle')
+        for required in required_files:
             if required not in manifest:
                 sys.exit(f'Missing backend file: {required}')
         archive.writestr('manifest', json.dumps(manifest))
     print(f'Uploading {out.tell()} bytes ({len(archive.filelist)-1}/{len(manifest)} files)', file=sys.stderr)
     out.seek(0)
+    return repo
 
 
-def restore(archive, tree):
+def restore(archive, tree, repo):
     manifest = json.loads(archive.read('manifest'))
     with tempfile.TemporaryFile() as requests:
         for name, oid in manifest.items():
@@ -148,7 +164,7 @@ def restore(archive, tree):
         if not requests.tell():
             return
         requests.seek(0)
-        with sp.Popen([*CAT, '--batch'], env=GIT_ENV, stdin=requests, stdout=sp.PIPE) as proc:
+        with sp.Popen([*cat_file(repo), '--batch'], env=GIT_ENV, stdin=requests, stdout=sp.PIPE) as proc:
             for name, oid in manifest.items():
                 if oid is None:
                     continue
@@ -212,13 +228,14 @@ def stop_group(proc):
     return proc.wait(timeout=3)
 
 
-def gradle(run, tree, module, filters, deadline):
+def gradle(run, tree, project, module, filters, deadline):
     java = Path.home() / '.sdkman/candidates/java/25.0.3-tem'
     if not (java / 'bin/java').is_file():
         raise RuntimeError(f'Missing Java 25: {java}')
     env = dict(os.environ, JAVA_HOME=str(java), PATH=f'{java}/bin:{os.environ["PATH"]}', MALLOC_ARENA_MAX='2')
     base = ['./gradlew', '--no-daemon', '--max-workers=1', '--console=plain']
-    args = [*base, f':{module}:test']
+    prefix = f':{module}:' if module else ':'
+    args = [*base, prefix + 'test']
     for pattern in filters:
         args.extend(['--tests', pattern])
     print(shlex.join(args), flush=True)
@@ -234,9 +251,9 @@ def gradle(run, tree, module, filters, deadline):
         code = stop_group(proc)
         # Micronaut's server can outlive Gradle. Only address the service whose
         # port file appeared in this fresh module, never other checkouts' servers.
-        port = tree / 'projects' / module / '.micronaut/test-resources/test-resources-port.txt'
+        port = project / '.micronaut/test-resources/test-resources-port.txt'
         if port.is_file():
-            task = f':{module}:stopTestResourcesService'
+            task = prefix + 'stopTestResourcesService'
             print('Cleanup:', task, flush=True)
             cleanup = sp.Popen([*base, task], cwd=tree, env=env, start_new_session=True)
             try:
@@ -254,11 +271,11 @@ def gradle(run, tree, module, filters, deadline):
 
 def verified_results(results, module):
     summary = results / 'RESULTS.txt'
-    if summary.is_file():
+    if module and summary.is_file():
         text = summary.read_text(errors='replace')
         print(text)
         return bool(re.search(r'Results: SUCCESS \(\d+ tests, [1-9]\d* passed, 0 failed,', text))
-    if module == 'db_migrator':
+    if not module or module == 'db_migrator':
         import xml.etree.ElementTree as ET
         passed = 0
         for xml in results.glob('TEST-*.xml'):
@@ -271,7 +288,7 @@ def verified_results(results, module):
     return False
 
 
-def supervise(run, upload, seconds, module, *filters):
+def supervise(run, upload, seconds, repo, module, *filters):
     def cancel(*_):
         (run / 'cancel').touch()
     signal.signal(signal.SIGTERM, cancel)
@@ -282,13 +299,14 @@ def supervise(run, upload, seconds, module, *filters):
         with tempfile.TemporaryDirectory(dir=run) as work:
             tree = Path(work)
             with os.fdopen(int(upload), 'rb') as src, zipfile.ZipFile(src) as archive:
-                restore(archive, tree)
+                restore(archive, tree, repo)
             (tree / 'gradlew').chmod(0o700)
             if (run / 'cancel').exists():
                 outcome = 'cancelled 130'
             else:
-                outcome = gradle(run, tree, module, filters, time.monotonic() + int(seconds))
-                results = tree / 'projects' / module / 'build/test-results/test'
+                project = tree / 'projects' / module if module else tree
+                outcome = gradle(run, tree, project, module, filters, time.monotonic() + int(seconds))
+                results = project / 'build/test-results/test'
                 if not verified_results(results, module) and outcome == 'finished 0':
                     print('No passing test results; cannot confirm execution')
                     outcome = 'unverified 125'
@@ -302,7 +320,7 @@ def supervise(run, upload, seconds, module, *filters):
 def remote(source, action, rid, *args):
     os.umask(0o077)
     if action == 'preflight':
-        return preflight(args)
+        return preflight(*args)
     STATE.mkdir(parents=True, exist_ok=True)
     run = STATE / rid
     if action == 'start':
@@ -379,7 +397,7 @@ def main():
     parser.add_argument('--host', choices=['m1', 'm1-away'])
     commands = parser.add_subparsers(dest='action', required=True)
     start = commands.add_parser('start', help='upload and detach; prints a run ID')
-    start.add_argument('task', help=':module:test')
+    start.add_argument('task', help=':module:test (ecfx-backend) or :test (data-grpc-service, ecfx-wall-rules)')
     start.add_argument('--tests', action='append', default=[])
     start.add_argument('--timeout', type=int, default=3600, help='Gradle seconds (1–7200)')
     for action in ('status', 'log', 'wait', 'cancel'):
@@ -401,16 +419,17 @@ def main():
             return result.stdout.decode().strip()
 
     if args.action == 'start':
-        task = re.fullmatch(r':([a-z][a-z0-9_]*):test', args.task)
-        if not task or task[1].startswith('trv2') or not 1 <= args.timeout <= 7200:
-            parser.error('expected :module:test (no TRv2) and timeout 1–7200')
+        task = re.fullmatch(r':(?:([a-z][a-z0-9_]*):)?test', args.task)
+        if not task or args.task.startswith(':trv2') or not 1 <= args.timeout <= 7200:
+            parser.error('expected :module:test (no TRv2) or :test and timeout 1–7200')
+        module = task[1] or ''
         if any(not re.fullmatch(r'[\w.*$ ]+', pattern) for pattern in args.tests):
             parser.error('invalid --tests pattern')
         rid = uuid.uuid4().hex
         with tempfile.TemporaryFile() as upload:
-            snapshot(upload, task[1], ssh)
+            repo = snapshot(upload, module, ssh)
             print(f'{host} run {rid}', file=sys.stderr, flush=True)
-            ssh('start', str(args.timeout), task[1], *args.tests, upload=upload)
+            ssh('start', str(args.timeout), repo, module, *args.tests, upload=upload)
         print(rid)
         return
     rid = args.id
