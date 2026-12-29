@@ -78,6 +78,10 @@ def convert(text: str, *, name: str, agent_out: Path, plugin_src: Path, plugins:
     new_body = transform_text(body, skill_out=agent_out, plugin_src=plugin_src, plugins=plugins)
     if DELEGATES.search(body):
         new_body = "\n" + PI_NOTE + new_body.lstrip("\n")
+    if plugin_src.name == "backend":
+        new_body += ("\n\nIn Pi, for trusted ecfx-backend Docker/Testcontainers tests, read "
+                     "`~/.agents/modules/m1-backend-test.md` and use `m1-backend-test` instead of "
+                     "local Gradle. No TRv2/Compose or silent local fallback.\n")
     if field(front, "memory"):
         new_body = new_body.rstrip("\n") + "\n\n" + MEMORY_NOTE.format(name=name)
     return f"---\nname: {name}\n{description}tools: {tools}\n{PI_KEYS}---\n{new_body}"

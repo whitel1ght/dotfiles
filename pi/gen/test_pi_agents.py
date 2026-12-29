@@ -71,6 +71,11 @@ class TeamAgents(Fixture):
         body = (self.out / "git-expert.md").read_text().split("---\n", 2)[2]
         self.assertIn("You are a Git expert. Hand UI questions to `ux-expert`.", body)
 
+    def test_backend_agents_route_docker_tests_to_m1(self):
+        self.run_gen()
+        self.assertIn('~/.agents/modules/m1-backend-test.md', (self.out / 'tdd-micronaut-v2.md').read_text())
+        self.assertNotIn('m1-backend-test', (self.out / 'git-expert.md').read_text())
+
     def test_delegating_agents_get_the_pi_note(self):
         self.run_gen()
         self.assertIn("**In pi:**", (self.out / "tdd-micronaut-v2.md").read_text())

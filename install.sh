@@ -861,6 +861,10 @@ if [ -f "$DOTFILES_DIR/bin/laptop-watch" ]; then
     create_symlink "$DOTFILES_DIR/bin/laptop-watch" "$HOME/.local/bin/laptop-watch"
 fi
 
+if [ -f "$DOTFILES_DIR/bin/m1-backend-test" ]; then
+    create_symlink "$DOTFILES_DIR/bin/m1-backend-test" "$HOME/.local/bin/m1-backend-test"
+fi
+
 # auto-tickets runs find-auto-tickets on the M1 and ships the small vetted tickets as draft MRs unattended.
 if [ -f "$DOTFILES_DIR/bin/auto-tickets" ]; then
     create_symlink "$DOTFILES_DIR/bin/auto-tickets" "$HOME/.local/bin/auto-tickets"

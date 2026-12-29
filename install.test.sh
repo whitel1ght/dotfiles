@@ -79,6 +79,9 @@ leaked="$(env -i HOME="$SANDBOX" bash -c '
     && pass "seeded shell configs export nothing" \
     || fail "seeded shell configs export nothing" "these were set: $leaked"
 
+[ "$(readlink "$SANDBOX/.local/bin/m1-backend-test")" = "$TEST_DIR/bin/m1-backend-test" ] \
+    && pass "m1-backend-test is on PATH" || fail "m1-backend-test is on PATH" "not linked"
+
 # --- wiki sync ---------------------------------------------------------------
 echo "wiki sync"
 [ -L "$SANDBOX/.local/bin/wiki-sync" ] && pass "wiki-sync is on PATH" || fail "wiki-sync is on PATH" "not linked"

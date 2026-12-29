@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Run one trusted ecfx-backend Gradle module's tests on the M1."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import time
+import traceback
+import uuid
+import zipfile
+
+
+STATE = Path.home() / '.local/state/m1-backend-test'
+RUN_ID = re.compile('[0-9a-f]{32}')
+ORIGIN = re.compile(r'(?:git@gitlab\.com:|https://gitlab\.com/|ssh://git@gitlab\.com/)ecfx/ecfx-backend(?:\.git)?')
+SENSITIVE = re.compile(
+    r'(^|/)(\.git|\.ssh|\.aws|\.docker|\.kube|\.gnupg|\.secrets?|secrets?|\.netrc|\.npmrc|\.pypirc|'
+    r'\.git-credentials|\.credentials|credentials$|id_(rsa|ed25519|ecdsa|dsa)[^/]*|auth\.json|'
+    r'local\.properties|application-local[^/]*|[^/]*\.env[^/]*|[^/]*\.(key|pem|p12|pfx|jks|keystore|kdbx)|'
+    r'[^/]*(secret|credential|password|token|service[-_]?account|private[-_]?key)[^/]*'
+    r'\.(json|ya?ml|properties|txt|xml|conf|ini|toml|csv))(/|$)', re.I)
+SOURCE = {'.java', '.groovy', '.kt', '.kts', '.scala', '.gradle', '.sql', '.proto', '.graphql', '.gql'}
+
+
+def git(*args):
+    return sp.check_output(['git', *args])
+
+
+OBJECTS = Path.home() / 'projects/ecfx-backend/.git'
+GIT_ENV = dict(os.environ, GIT_NO_LAZY_FETCH='1', GIT_ALLOW_PROTOCOL='', GIT_NO_REPLACE_OBJECTS='1')
+CAT = ['git', f'--git-dir={OBJECTS}', 'cat-file']
+
+
+def preflight(candidates):
+    try:
+        sp.run(['docker', 'info'], stdout=sp.DEVNULL, check=True, timeout=30)
+    except (OSError, sp.CalledProcessError, sp.TimeoutExpired) as exc:
+        sys.exit(f'M1 Docker preflight failed before upload: {exc}')
+    if candidates and OBJECTS.exists():
+        check = sp.run([*CAT, '--batch-check'], env=GIT_ENV, input='\n'.join(candidates) + '\n',
+                       text=True, stdout=sp.PIPE)
+        for line in check.stdout.splitlines():
+            oid, kind, *_ = line.split()
+            if kind == 'commit':
+                print(oid)
+                break
+
+
+def base_blobs(ssh):
+    # Include older anchors for an M1 checkout that hasn't fetched recently.
+    history = git('rev-list', '--ignore-missing', '--max-count=8192', 'HEAD', '--').decode().splitlines()
+    candidates = history[:256] + history[256::32]
+    base = ssh('preflight', *candidates, capture=True)
+    if not base:
+        print('No shared M1 commit; uploading full filtered snapshot', file=sys.stderr)
+        return {}
+    if base not in candidates:
+        sys.exit('Unexpected M1 base commit')
+    blobs = {}
+    for entry in git('ls-tree', '-rz', base).split(b'\0'):
+        if entry:
+            meta, name = entry.split(b'\t', 1)
+            mode, kind, oid = meta.split()
+            if mode.startswith(b'100') and kind == b'blob':
+                blobs[name] = oid.decode()
+    return blobs
+
+
+def matches(src, size, oid):
+    digest = hashlib.new('sha1' if len(oid) == 40 else 'sha256', f'blob {size}\0'.encode())
+    for chunk in iter(lambda: src.read(1024 * 1024), b''):
+        digest.update(chunk)
+    return digest.hexdigest() == oid
+
+
+def snapshot(out, module, ssh):
+    os.chdir(os.fsdecode(git('rev-parse', '--show-toplevel').rstrip(b'\n')))
+    if not ORIGIN.fullmatch(git('remote', 'get-url', 'origin').decode().strip()):
+        sys.exit('Refusing non-ecfx-backend origin')
+    tracked = set(git('ls-files', '-z', '--cached').split(b'\0'))
+    new = set(git('ls-files', '-z', '--others', '--exclude-standard').split(b'\0'))
+    blobs = base_blobs(ssh)
+    manifest = {}
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as archive:
+        for raw in sorted((tracked | new) - {b''}):
+            name = os.fsdecode(raw)
+            path = Path(name)
+            if (SENSITIVE.search(name) or name.startswith('projects/trv2_e2e/test-env/')
+                    or set(path.parts) & {'.gradle', '.micronaut', 'build', 'node_modules', '.idea'}):
+                continue
+            if raw not in tracked and not (path.suffix in SOURCE and path.parts[0] in ('projects', 'buildSrc')):
+                continue
+            # Open each component relative to an already-open directory. Never follow
+            # a replaced parent directory, or block on a FIFO replacing a tracked file.
+            fd = os.open('.', os.O_RDONLY)
+            try:
+                for part in path.parts:
+                    child = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                    os.close(fd)
+                    fd = child
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    sys.exit(f'Unsafe file: {name}')
+                with os.fdopen(fd, 'rb', closefd=False) as src:
+                    oid = blobs.get(raw)
+                    if oid and matches(src, info.st_size, oid):
+                        manifest[name] = oid
+                    else:
+                        manifest[name] = None
+                        src.seek(0)
+                        with archive.open('files/' + name, 'w') as dst:
+                            shutil.copyfileobj(src, dst)
+            except FileNotFoundError:
+                continue  # unstaged deletion
+            finally:
+                os.close(fd)
+        for required in ('gradlew', 'settings.gradle', 'build.gradle', f'projects/{module}/build.gradle'):
+            if required not in manifest:
+                sys.exit(f'Missing backend file: {required}')
+        archive.writestr('manifest', json.dumps(manifest))
+    print(f'Uploading {out.tell()} bytes ({len(archive.filelist)-1}/{len(manifest)} files)', file=sys.stderr)
+    out.seek(0)
+
+
+def restore(archive, tree):
+    manifest = json.loads(archive.read('manifest'))
+    with tempfile.TemporaryFile() as requests:
+        for name, oid in manifest.items():
+            path = tree / name
+            if Path(name).is_absolute() or '..' in Path(name).parts or SENSITIVE.search(name):
+                raise ValueError(f'Unsafe snapshot path: {name}')
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if oid is None:
+                with archive.open('files/' + name) as src, path.open('xb') as dst:
+                    shutil.copyfileobj(src, dst)
+            else:
+                requests.write((oid + '\n').encode())
+        if not requests.tell():
+            return
+        requests.seek(0)
+        with sp.Popen([*CAT, '--batch'], env=GIT_ENV, stdin=requests, stdout=sp.PIPE) as proc:
+            for name, oid in manifest.items():
+                if oid is None:
+                    continue
+                header = proc.stdout.readline().decode().split()
+                if header[:2] != [oid, 'blob']:
+                    raise RuntimeError(f'Missing M1 Git blob for {name}')
+                remaining = int(header[2])
+                with (tree / name).open('xb') as dst:
+                    while remaining:
+                        chunk = proc.stdout.read(min(remaining, 1024 * 1024))
+                        if not chunk:
+                            raise EOFError(f'Truncated M1 Git blob for {name}')
+                        dst.write(chunk)
+                        remaining -= len(chunk)
+                if proc.stdout.read(1) != b'\n':
+                    raise ValueError('Malformed Git batch output')
+            if proc.wait():
+                raise RuntimeError('M1 Git blob extraction failed')
+
+
+def publish(run, value):
+    tmp = run / 'next'
+    tmp.write_text(value + '\n')
+    tmp.replace(run / 'status')
+
+
+def exited(proc):
+    # Keep the session leader unreaped until the last group signal so its
+    # numeric ID cannot be reused, even if descendants outlive Gradle.
+    if hasattr(os, 'waitid'):
+        return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
+    # Older macOS system Python lacks waitid.
+    return sp.check_output(['/bin/ps', '-p', str(proc.pid), '-o', 'stat=']).strip().startswith(b'Z')
+
+
+def live_group(pgid):
+    # Darwin can return EPERM for a group containing only exiting processes.
+    rows = sp.check_output(['/bin/ps', '-axo', 'pgid=,stat='], timeout=3).splitlines()
+    return any(int(group) == pgid and not state.startswith(b'Z')
+               for group, state in (row.split() for row in rows))
+
+
+def stop_group(proc):
+    for sig, grace in ((signal.SIGTERM, 8), (signal.SIGKILL, 3)):
+        if not live_group(proc.pid):
+            break
+        try:
+            os.killpg(proc.pid, sig)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            if live_group(proc.pid):
+                raise
+            break
+        until = time.monotonic() + grace
+        while time.monotonic() < until and live_group(proc.pid):
+            time.sleep(.2)
+    else:
+        if live_group(proc.pid):
+            raise RuntimeError('Test process group did not stop')
+    return proc.wait(timeout=3)
+
+
+def gradle(run, tree, module, filters, deadline):
+    java = Path.home() / '.sdkman/candidates/java/25.0.3-tem'
+    if not (java / 'bin/java').is_file():
+        raise RuntimeError(f'Missing Java 25: {java}')
+    env = dict(os.environ, JAVA_HOME=str(java), PATH=f'{java}/bin:{os.environ["PATH"]}', MALLOC_ARENA_MAX='2')
+    base = ['./gradlew', '--no-daemon', '--max-workers=1', '--console=plain']
+    args = [*base, f':{module}:test']
+    for pattern in filters:
+        args.extend(['--tests', pattern])
+    print(shlex.join(args), flush=True)
+    proc = sp.Popen(args, cwd=tree, env=env, start_new_session=True)
+    try:
+        while not exited(proc):
+            if (run / 'cancel').exists():
+                return 'cancelled 130'
+            if time.monotonic() >= deadline:
+                return 'timeout 124'
+            time.sleep(.5)
+    finally:
+        code = stop_group(proc)
+        # Micronaut's server can outlive Gradle. Only address the service whose
+        # port file appeared in this fresh module, never other checkouts' servers.
+        port = tree / 'projects' / module / '.micronaut/test-resources/test-resources-port.txt'
+        if port.is_file():
+            task = f':{module}:stopTestResourcesService'
+            print('Cleanup:', task, flush=True)
+            cleanup = sp.Popen([*base, task], cwd=tree, env=env, start_new_session=True)
+            try:
+                until = time.monotonic() + 90
+                while not exited(cleanup):
+                    if time.monotonic() >= until:
+                        raise sp.TimeoutExpired(cleanup.args, 90)
+                    time.sleep(.2)
+            finally:
+                cleanup_code = stop_group(cleanup)
+            if cleanup_code:
+                raise RuntimeError(f'{task} failed')
+    return f'finished {code if code >= 0 else 128 - code}'
+
+
+def verified_results(results, module):
+    summary = results / 'RESULTS.txt'
+    if summary.is_file():
+        text = summary.read_text(errors='replace')
+        print(text)
+        return bool(re.search(r'Results: SUCCESS \(\d+ tests, [1-9]\d* passed, 0 failed,', text))
+    if module == 'db_migrator':
+        import xml.etree.ElementTree as ET
+        passed = 0
+        for xml in results.glob('TEST-*.xml'):
+            counts = ET.parse(xml).getroot().attrib
+            print(xml.name, counts)
+            if int(counts['failures']) or int(counts['errors']):
+                return False
+            passed += int(counts['tests']) - int(counts.get('skipped', 0))
+        return passed > 0
+    return False
+
+
+def supervise(run, upload, seconds, module, *filters):
+    def cancel(*_):
+        (run / 'cancel').touch()
+    signal.signal(signal.SIGTERM, cancel)
+    signal.signal(signal.SIGINT, cancel)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    outcome = 'error 125'
+    try:
+        with tempfile.TemporaryDirectory(dir=run) as work:
+            tree = Path(work)
+            with os.fdopen(int(upload), 'rb') as src, zipfile.ZipFile(src) as archive:
+                restore(archive, tree)
+            (tree / 'gradlew').chmod(0o700)
+            if (run / 'cancel').exists():
+                outcome = 'cancelled 130'
+            else:
+                outcome = gradle(run, tree, module, filters, time.monotonic() + int(seconds))
+                results = tree / 'projects' / module / 'build/test-results/test'
+                if not verified_results(results, module) and outcome == 'finished 0':
+                    print('No passing test results; cannot confirm execution')
+                    outcome = 'unverified 125'
+    except Exception:
+        traceback.print_exc()
+        outcome = 'error 125'
+    print(outcome, flush=True)
+    publish(run, outcome)
+
+
+def remote(source, action, rid, *args):
+    os.umask(0o077)
+    if action == 'preflight':
+        return preflight(args)
+    STATE.mkdir(parents=True, exist_ok=True)
+    run = STATE / rid
+    if action == 'start':
+        # An anonymous upload vanishes even if SSH dies. Hand the supervisor both
+        # descriptors: the kernel releases the lock when its last owner exits.
+        with tempfile.TemporaryFile() as upload, (STATE / 'lock').open('a+') as lock:
+            def expired(*_):
+                sys.exit(f'M1 upload timed out after 1800s ({received} bytes received); run not started')
+            received = 0
+            signal.signal(signal.SIGALRM, expired)
+            signal.alarm(1800)
+            for chunk in iter(lambda: sys.stdin.buffer.read(1024 * 1024), b''):
+                received += upload.write(chunk)
+            signal.alarm(0)
+            upload.seek(0)
+            if not zipfile.is_zipfile(upload):
+                sys.exit(f'Incomplete upload ({received} bytes); run not started')
+            upload.seek(0)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock.seek(0)
+                sys.exit('M1 busy: ' + lock.read().strip())
+            lock.truncate(0)
+            lock.write(rid + '\n')
+            lock.flush()
+            run.mkdir()
+            publish(run, 'running')
+            with (run / 'log').open('wb') as log:
+                sp.Popen([sys.executable, '-I', '-u', '-c', source + '\nsupervise(STATE / sys.argv[1], *sys.argv[2:])', rid, str(upload.fileno()), *args],
+                         stdin=sp.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                         pass_fds=(lock.fileno(), upload.fileno()))
+            return
+    if not (run / 'status').is_file():
+        sys.exit('Unknown run: ' + rid)
+    if action == 'log':
+        with (run / 'log').open('rb') as log:
+            shutil.copyfileobj(log, sys.stdout.buffer)
+        return
+    if action == 'cancel':
+        (run / 'cancel').touch()
+    until = time.monotonic() + 300
+    while True:
+        state = (run / 'status').read_text().strip()
+        if state == 'running':
+            with (STATE / 'lock').open() as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    active = False
+                except BlockingIOError:
+                    active = lock.read().strip() == rid
+                if not active:
+                    state = (run / 'status').read_text().strip()
+                    if state == 'running':
+                        state = 'supervisor-lost 125'
+        if state != 'running' or action != 'wait' or time.monotonic() >= until:
+            print(state)
+            return
+        time.sleep(1)
+
+
+def pick_host():
+    try:
+        if sp.run(['nc', '-z', '-G', '1', 'dmitrys-macbook-air-2.local', '22'],
+                  stderr=sp.DEVNULL, timeout=3).returncode == 0:
+            return 'm1'
+    except (OSError, sp.TimeoutExpired):
+        pass
+    return 'm1-away'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--host', choices=['m1', 'm1-away'])
+    commands = parser.add_subparsers(dest='action', required=True)
+    start = commands.add_parser('start', help='upload and detach; prints a run ID')
+    start.add_argument('task', help=':module:test')
+    start.add_argument('--tests', action='append', default=[])
+    start.add_argument('--timeout', type=int, default=3600, help='Gradle seconds (1–7200)')
+    for action in ('status', 'log', 'wait', 'cancel'):
+        commands.add_parser(action).add_argument('id')
+    args = parser.parse_args()
+    source = Path(__file__).read_text()
+    host = args.host or pick_host()
+
+    def ssh(action, *extra, upload=sp.DEVNULL, capture=False):
+        cmd = 'export PATH="$HOME/.docker/bin:$HOME/.local/bin:$HOME/.pi/agent/bin:$HOME/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"; '
+        cmd += shlex.join(['python3', '-I', '-c', 'import sys;exec(sys.argv[1]);remote(*sys.argv[1:])', source, action, rid, *extra])
+        result = sp.run(['ssh', '-T', '-o', 'ConnectTimeout=10', '-o', 'BatchMode=yes', '-o', 'ServerAliveInterval=30',
+                         '-o', 'ServerAliveCountMax=3', host, cmd], stdin=upload, stdout=sp.PIPE if capture else None)
+        if result.returncode:
+            if result.returncode == 255:
+                print(f'{host} SSH failed during {action}; remote outcome unknown', file=sys.stderr)
+            sys.exit(result.returncode)
+        if capture:
+            return result.stdout.decode().strip()
+
+    if args.action == 'start':
+        task = re.fullmatch(r':([a-z][a-z0-9_]*):test', args.task)
+        if not task or task[1].startswith('trv2') or not 1 <= args.timeout <= 7200:
+            parser.error('expected :module:test (no TRv2) and timeout 1–7200')
+        if any(not re.fullmatch(r'[\w.*$ ]+', pattern) for pattern in args.tests):
+            parser.error('invalid --tests pattern')
+        rid = uuid.uuid4().hex
+        with tempfile.TemporaryFile() as upload:
+            snapshot(upload, task[1], ssh)
+            print(f'{host} run {rid}', file=sys.stderr, flush=True)
+            ssh('start', str(args.timeout), task[1], *args.tests, upload=upload)
+        print(rid)
+        return
+    rid = args.id
+    if not RUN_ID.fullmatch(rid):
+        parser.error('invalid run ID')
+    if args.action != 'wait':
+        return ssh(args.action)
+    while True:
+        state = ssh('wait', capture=True)
+        print(rid, state, file=sys.stderr, flush=True)
+        if state != 'running':
+            ssh('log')
+            return int(state.split()[-1])
+
+
+if __name__ == '__main__' and '__file__' in globals():
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit('Interrupted; use status or cancel with the run ID')
+    except (OSError, sp.CalledProcessError) as error:
+        sys.exit(str(error))
