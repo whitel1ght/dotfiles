@@ -173,7 +173,7 @@ From the repo root, with Node.js 24 (native TypeScript test support):
 
 ```sh
 ./bin/plink.test.sh
-for extension in background-terminals daily inline-files mcp-env prod-kube-guard session-models; do
+for extension in background-terminals daily inline-files mcp-env prod-kube-guard session-models toolcall-text-rescue; do
   (cd "pi/extensions/$extension" && npm test) || break
 done
 ./bin/pi-contract
