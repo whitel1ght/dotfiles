@@ -17,7 +17,7 @@ current-topic jokes -> print the list and save it to JOKES_OUT_DIR/YYYY-MM-DD.md
 Env (all optional, mostly for tests):
   JOKES_OUT_DIR   output dir        (default ~/.local/share/jokes-week)
   JOKES_WIKI_DIR  wiki backup copy  (default ~/wiki/jokes-week; needs ~/wiki to exist)
-  JOKES_MODEL     pi model for ranking (default qwen-token-plan/qwen3.8-flash)
+  JOKES_MODEL     pi model for ranking (default qwen-token-plan-individual/qwen3.8-flash)
   JOKES_SUBS      comma-separated subreddits
   JOKES_DAYS      freshness window in days (default 7)
   JOKES_MIN_SCORE minimum upvotes for reddit posts (default 50)
@@ -40,7 +40,7 @@ import time
 HOME = os.path.expanduser("~")
 OUT_DIR = os.environ.get("JOKES_OUT_DIR", os.path.join(HOME, ".local/share/jokes-week"))
 WIKI_DIR = os.environ.get("JOKES_WIKI_DIR", os.path.join(HOME, "wiki/jokes-week"))
-MODEL = os.environ.get("JOKES_MODEL", "qwen-token-plan/qwen3.8-flash")
+MODEL = os.environ.get("JOKES_MODEL", "qwen-token-plan-individual/qwen3.8-flash")
 SUBS = os.environ.get(
     "JOKES_SUBS", "Jokes,dadjokes,puns,cleanjokes,Punny,OneLiners"
 ).split(",")
@@ -71,6 +71,10 @@ def norm_key(text):
     return hashlib.md5(norm[:300].encode()).hexdigest()
 
 
+class SourceDown(Exception):
+    """The archive is serving a site-wide outage, not a per-request error."""
+
+
 def fetch_reddit(sub, since):
     """Week of posts from one subreddit, newest first, paginated with before=<oldest seen>."""
     posts, before, pages = [], None, 0
@@ -83,8 +87,11 @@ def fetch_reddit(sub, since):
             try:
                 resp = json.loads(fetch(url))
                 data = resp.get("data")
+                err = str(resp.get("error") or "")
+                if data is None and "technical difficulties" in err.lower():
+                    raise SourceDown(err[:80])
                 if data is None and attempt < 3:
-                    log(f"warning: {sub}: {str(resp.get('error'))[:80]}; retrying in {5 * attempt}s")
+                    log(f"warning: {sub}: {err[:80]}; retrying in {5 * attempt}s")
                     time.sleep(5 * attempt)
                     continue
                 break
@@ -108,7 +115,12 @@ def reddit_candidates(since):
     out = []
     for sub in [s.strip() for s in SUBS if s.strip()]:
         kept = 0
-        for p in fetch_reddit(sub, since):
+        try:
+            posts = fetch_reddit(sub, since)
+        except SourceDown as e:
+            log(f"warning: Arctic Shift is down ({e}); skipping remaining subreddits")
+            break
+        for p in posts:
             text = (p.get("title") or "").strip()
             body = (p.get("selftext") or "").strip()
             if body:

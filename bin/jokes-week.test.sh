@@ -80,7 +80,11 @@ cat > "$BIN/curl" <<EOF
 url="\${@: -1}"
 echo "\$url" >> "$SANDBOX/requests"
 case "\$url" in
-  *arctic-shift*) cat "$SANDBOX/reddit.json" ;;
+  *arctic-shift*) if [ "\${ARCTIC_DOWN:-}" = 1 ]; then
+                    printf '{"data": null, "error": "Technical difficulties"}\n'
+                  else
+                    cat "$SANDBOX/reddit.json"
+                  fi ;;
   *dailyjokes*)   [ "\${EMPTY_DAILY:-}" = 1 ] || cat "$SANDBOX/dailyjokes.html" ;;
   https://hicksandgiggles.com/jokes/) cat "$SANDBOX/hicks.html" ;;
   *) echo '{}' ;;
@@ -89,6 +93,7 @@ EOF
 # pi stub: picks candidate 2 (dailyjokes D) then 0 (A), ignoring scores
 cat > "$BIN/pi" <<'EOF'
 #!/bin/sh
+printf '%s\n' "$*" >> "$(dirname "$0")/pi-args"
 cat > /dev/null
 echo "2,0"
 EOF
@@ -99,6 +104,7 @@ export PATH="$BIN:$PATH" JOKES_NOW="$NOW" JOKES_SUBS=TestSub \
   JOKES_WIKI_DIR="$SANDBOX/wiki"
 
 echo "llm-ranked run"
+: > "$BIN/pi-args"
 out="$("$SCRIPT" 2>"$SANDBOX/err")"
 check "exit ok" "0" "$?"
 has "header has the date" "$out" "# Funniest jokes of the week"
@@ -107,6 +113,7 @@ has "second pick follows LLM order" "$out" "## 2. r/TestSub"
 has "joke text kept" "$out" "Daily joke D text."
 has "reddit permalink" "$out" "https://www.reddit.com/r/TestSub/comments/"
 has "score shown" "$out" "500 pts"
+has "uses the configured qwen token plan provider" "$(cat "$BIN/pi-args")" "qwen-token-plan-individual/qwen3.8-flash"
 check "repost deduped (A appears once)" "1" "$(printf '%s\n' "$out" | grep -c 'Joke A punchline')"
 hasnt "low-score filtered" "$out" "Low score joke"
 hasnt "old post filtered" "$out" "Old joke"
@@ -131,6 +138,14 @@ out="$("$SCRIPT" --json 2>/dev/null)"
 check "json parses" "0" "$(printf '%s' "$out" | python3 -c 'import json,sys; json.load(sys.stdin)' >/dev/null 2>&1; echo $?)"
 has "json has sources" "$out" '"source"'
 hasnt "no fallback request when primary candidates exist" "$(cat "$SANDBOX/requests")" 'hicksandgiggles.com'
+
+echo "archive outage stops after the first subreddit"
+: > "$SANDBOX/requests"
+out="$(ARCTIC_DOWN=1 JOKES_SUBS=Jokes,dadjokes "$SCRIPT" --json 2>"$SANDBOX/down-err")"
+check "outage still exits ok via other sources" "0" "$?"
+check "outage probes the archive only once" "1" "$(grep -c 'arctic-shift' "$SANDBOX/requests")"
+has "outage is logged once" "$(cat "$SANDBOX/down-err")" "Arctic Shift is down"
+hasnt "later subreddits are skipped" "$(cat "$SANDBOX/down-err")" "r/dadjokes:"
 
 echo "fallback archive when primary sources are empty or unavailable"
 out="$(JOKES_SUBS= EMPTY_DAILY=1 "$SCRIPT" --json 2>"$SANDBOX/fallback-err")"
