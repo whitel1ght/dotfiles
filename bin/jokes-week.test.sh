@@ -25,6 +25,8 @@ FRESH_DATE="$(date -r "$FRESH" +%m/%d/%Y)"
 OLD_DATE="$(date -r "$OLD" +%m/%d/%Y)"
 FRESH_ISO="$(date -r "$FRESH" +%Y-%m-%d)"
 OLD_ISO="$(date -r "$OLD" +%Y-%m-%d)"
+FRESH_TS="$(date -u -r "$FRESH" +%Y-%m-%dT%H:%M:%SZ)"
+OLD_TS="$(date -u -r "$OLD" +%Y-%m-%dT%H:%M:%SZ)"
 FUTURE_ISO="$(date -r $((NOW + 86400)) +%Y-%m-%d)"
 LONG="$(python3 -c 'print("x " * 1400)')"
 STORY="$(python3 -c 'print("y " * 150)')"  # 300 chars: past the default 240 cap
@@ -39,6 +41,19 @@ cat > "$SANDBOX/reddit.json" <<EOF
  {"title": "Too long", "selftext": "$LONG", "score": 700, "created_utc": $FRESH, "permalink": "/r/TestSub/comments/e1"},
  {"title": "Story length", "selftext": "$STORY", "score": 600, "created_utc": $FRESH, "permalink": "/r/TestSub/comments/f1"},
  {"title": "Meme caption", "selftext": "", "score": 800, "created_utc": $FRESH, "permalink": "/r/TestSub/comments/g1", "post_hint": "image"}
+]}
+EOF
+
+cat > "$SANDBOX/lemmy.json" <<EOF
+{"posts": [
+ {"post": {"id": 101, "name": "Lemmy setup", "body": "Lemmy punchline", "published": "$FRESH_TS"}, "counts": {"score": 250}},
+ {"post": {"id": 102, "name": "Lemmy image", "body": "Lemmy image caption", "published": "$FRESH_TS", "url": "https://lemmy.world/pictrs/image/x.jpg", "url_content_type": "image/jpeg"}, "counts": {"score": 900}},
+ {"post": {"id": 103, "name": "Lemmy low", "body": "", "published": "$FRESH_TS"}, "counts": {"score": 10}},
+ {"post": {"id": 104, "name": "Lemmy old", "body": "", "published": "$OLD_TS"}, "counts": {"score": 900}},
+ {"post": {"id": 105, "name": "Lemmy long", "body": "$LONG", "published": "$FRESH_TS"}, "counts": {"score": 800}},
+ {"post": {"id": 106, "name": "Lemmy story", "body": "$STORY", "published": "$FRESH_TS"}, "counts": {"score": 700}},
+ {"post": {"id": 107, "name": "Joke A setup", "body": "Joke A punchline", "published": "$FRESH_TS"}, "counts": {"score": 550}},
+ {"post": {"id": 108, "name": "Lemmy nsfw", "body": "NSFW test", "published": "$FRESH_TS", "nsfw": true}, "counts": {"score": 600}}
 ]}
 EOF
 
@@ -85,17 +100,18 @@ case "\$url" in
                   else
                     cat "$SANDBOX/reddit.json"
                   fi ;;
+  *api/v3/post/list*) cat "$SANDBOX/lemmy.json" ;;
   *dailyjokes*)   [ "\${EMPTY_DAILY:-}" = 1 ] || cat "$SANDBOX/dailyjokes.html" ;;
   https://hicksandgiggles.com/jokes/) cat "$SANDBOX/hicks.html" ;;
   *) echo '{}' ;;
 esac
 EOF
-# pi stub: picks candidate 2 (dailyjokes D) then 0 (A), ignoring scores
+# pi stub: picks candidate 3 (dailyjokes D) then 0 (A), ignoring scores
 cat > "$BIN/pi" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$(dirname "$0")/pi-args"
 cat > /dev/null
-echo "2,0"
+echo "3,0"
 EOF
 chmod +x "$BIN/curl" "$BIN/pi"
 
@@ -132,12 +148,27 @@ out="$("$SCRIPT" --no-llm 2>/dev/null)"
 first="$(printf '%s\n' "$out" | grep '^## 1' )"
 has "top-scored joke first without LLM" "$first" "r/TestSub"
 hasnt "no pi stub needed" "$(PATH="$SANDBOX/emptybin" "$SCRIPT" --no-llm 2>&1 >/dev/null; echo)" "pi"
+has "lemmy source ranked by score" "$out" "lemmy.world/c/dadjokes"
+has "lemmy text kept" "$out" "Lemmy punchline"
+has "lemmy score shown" "$out" "250 pts"
+has "lemmy permalink" "$out" "https://lemmy.world/post/101"
 
 echo "--json dumps candidates"
 out="$("$SCRIPT" --json 2>/dev/null)"
 check "json parses" "0" "$(printf '%s' "$out" | python3 -c 'import json,sys; json.load(sys.stdin)' >/dev/null 2>&1; echo $?)"
 has "json has sources" "$out" '"source"'
 hasnt "no fallback request when primary candidates exist" "$(cat "$SANDBOX/requests")" 'hicksandgiggles.com'
+check "lemmy candidate parsed and media/low/old/long/nsfw/dupes filtered" "0" "$(printf '%s' "$out" | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+l = [x for x in c if x["source"] == "lemmy.world/c/dadjokes"]
+assert len(l) == 1, l
+x = l[0]
+assert x["text"] == "Lemmy setup\nLemmy punchline" and x["score"] == 250
+assert x["url"] == "https://lemmy.world/post/101"
+assert sum("Joke A punchline" in y["text"] for y in c) == 1
+assert not any(any(w in y["text"] for w in ("Lemmy image", "Lemmy low", "Lemmy old", "Lemmy long", "Lemmy story", "NSFW test")) for y in c)
+' >/dev/null 2>&1; echo $?)"
 
 echo "archive outage stops after the first subreddit"
 : > "$SANDBOX/requests"
@@ -146,9 +177,11 @@ check "outage still exits ok via other sources" "0" "$?"
 check "outage probes the archive only once" "1" "$(grep -c 'arctic-shift' "$SANDBOX/requests")"
 has "outage is logged once" "$(cat "$SANDBOX/down-err")" "Arctic Shift is down"
 hasnt "later subreddits are skipped" "$(cat "$SANDBOX/down-err")" "r/dadjokes:"
+has "lemmy covers the archive outage" "$out" "lemmy.world/c/dadjokes"
 
 echo "fallback archive when primary sources are empty or unavailable"
-out="$(JOKES_SUBS= EMPTY_DAILY=1 "$SCRIPT" --json 2>"$SANDBOX/fallback-err")"
+: > "$SANDBOX/requests"
+out="$(JOKES_SUBS= EMPTY_DAILY=1 JOKES_LEMMY_COMMS= "$SCRIPT" --json 2>"$SANDBOX/fallback-err")"
 check "fallback exit ok" "0" "$?"
 check "fallback has one valid deduped candidate with provenance and no score" "0" "$(printf '%s' "$out" | python3 -c '
 import json, sys
@@ -158,6 +191,7 @@ assert c[0]["source"] == "hicksandgiggles.com" and c[0]["score"] is None
 assert c[0]["url"] == "https://hicksandgiggles.com/jokes/" + sys.argv[1] + "/"
 ' "$FRESH_ISO" >/dev/null 2>&1; echo $?)"
 check "fallback makes only one archive request" "1" "$(grep -c 'hicksandgiggles.com' "$SANDBOX/requests")"
+hasnt "fallback makes no lemmy request when disabled" "$(cat "$SANDBOX/requests")" "api/v3/post/list"
 
 echo
 echo "$PASS passed, $FAIL failed"

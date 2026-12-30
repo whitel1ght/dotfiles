@@ -6,6 +6,9 @@ Sources (no-login, English; primary sources are human-ranked):
     (default r/Jokes, r/dadjokes, r/puns, r/cleanjokes, r/Punny, r/OneLiners).
     Reddit's own API 403s anonymous scripts; Arctic Shift mirrors it with scores and permalinks.
     Image/video posts (post_hint) are skipped: a meme caption is not a text joke.
+  - Lemmy top posts of the last week (default lemmy.world/c/dadjokes): public,
+    no-login JSON API with scores and timestamps; a Reddit-like source while
+    Arctic Shift is unavailable or thin. Image/video link posts are skipped.
   - dailyjokes.co latest page (dated daily jokes, community-rated).
   - hicksandgiggles.com joke archive (dated, unscored fallback if primary sources are empty).
 
@@ -19,6 +22,8 @@ Env (all optional, mostly for tests):
   JOKES_WIKI_DIR  wiki backup copy  (default ~/wiki/jokes-week; needs ~/wiki to exist)
   JOKES_MODEL     pi model for ranking (default qwen-token-plan-individual/qwen3.8-flash)
   JOKES_SUBS      comma-separated subreddits
+  JOKES_LEMMY_URL       Lemmy instance for top weekly posts (default https://lemmy.world)
+  JOKES_LEMMY_COMMS     comma-separated Lemmy communities (default dadjokes; empty disables)
   JOKES_DAYS      freshness window in days (default 7)
   JOKES_MIN_SCORE minimum upvotes for reddit posts (default 50)
   JOKES_MAX_LEN   max chars of a joke text (default 240, about two lines)
@@ -28,6 +33,7 @@ Env (all optional, mostly for tests):
   JOKES_SKIP_DAILYJOKES=1  skip the dailyjokes.co source
 Flags: --no-llm ranks by upvotes only (no pi call); --json prints candidates instead of ranking.
 """
+import calendar
 import hashlib
 import html
 import json
@@ -44,6 +50,12 @@ MODEL = os.environ.get("JOKES_MODEL", "qwen-token-plan-individual/qwen3.8-flash"
 SUBS = os.environ.get(
     "JOKES_SUBS", "Jokes,dadjokes,puns,cleanjokes,Punny,OneLiners"
 ).split(",")
+LEMMY_URL = os.environ.get("JOKES_LEMMY_URL", "https://lemmy.world").rstrip("/")
+LEMMY_COMMS = [
+    s.strip()
+    for s in os.environ.get("JOKES_LEMMY_COMMS", "dadjokes").split(",")
+    if s.strip()
+]
 DAYS = int(os.environ.get("JOKES_DAYS", "7"))
 MIN_SCORE = int(os.environ.get("JOKES_MIN_SCORE", "50"))
 TOP_N = int(os.environ.get("JOKES_TOP_N", "20"))
@@ -142,6 +154,60 @@ def reddit_candidates(since):
             kept += 1
         log(f"r/{sub}: {kept} candidates")
         time.sleep(3)
+    return out
+
+
+def iso_to_epoch(ts):
+    try:
+        return calendar.timegm(time.strptime(str(ts)[:19], "%Y-%m-%dT%H:%M:%S"))
+    except (ValueError, OverflowError):
+        return 0
+
+
+def lemmy_candidates(since):
+    """Lemmy top-of-week posts: public JSON API with scores and timestamps."""
+    out = []
+    host = LEMMY_URL.split("://", 1)[-1]
+    for comm in LEMMY_COMMS:
+        url = f"{LEMMY_URL}/api/v3/post/list?community_name={comm}&sort=TopWeek&limit=50"
+        try:
+            resp = json.loads(fetch(url))
+        except json.JSONDecodeError:
+            log(f"warning: lemmy {comm}: bad response")
+            continue
+        posts = resp.get("posts") if isinstance(resp, dict) else None
+        if not isinstance(posts, list):
+            err = resp.get("error") if isinstance(resp, dict) else resp
+            log(f"warning: lemmy {comm}: {str(err)[:80]}")
+            continue
+        kept = 0
+        for item in posts:
+            post = item.get("post") or {}
+            counts = item.get("counts") or {}
+            if post.get("nsfw"):
+                continue
+            ctype = str(post.get("url_content_type") or "")
+            if ctype.startswith(("image/", "video/")):
+                continue  # meme/image posts: captions are not text jokes
+            text = (post.get("name") or "").strip()
+            body = (post.get("body") or "").strip()
+            if body:
+                text = f"{text}\n{body}" if text else body
+            score = counts.get("score") or 0
+            created = iso_to_epoch(post.get("published") or "")
+            if not text or score < MIN_SCORE or len(text) > MAX_LEN:
+                continue
+            if created < since:
+                continue
+            out.append({
+                "source": f"{host}/c/{comm}",
+                "text": text,
+                "score": score,
+                "url": f"{LEMMY_URL}/post/{post.get('id', '')}",
+                "created": created,
+            })
+            kept += 1
+        log(f"lemmy {comm}: {kept} candidates")
     return out
 
 
@@ -269,6 +335,7 @@ def main():
     args = sys.argv[1:]
     since = NOW - DAYS * 86400
     cands = reddit_candidates(since)
+    cands += lemmy_candidates(since)
     if not os.environ.get("JOKES_SKIP_DAILYJOKES"):
         cands += dailyjokes_candidates(since)
     cands = dedupe(cands)
