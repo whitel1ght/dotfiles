@@ -7,7 +7,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 // The Claude Code plugin's harness-free parsers, imported in place so both
 // harnesses read and write byte-identical state. Only the glue is pi-specific.
 import { queueText, reconcileQueue, resultCurrent, validReservation, type Reservation } from "./queue.ts";
-import { assessHandoff, cancelAdvice, decideAdvice, deliverAdvice, emptyAdvice, parseConsultTask, requestConsult, validAdviceState, CONSULT_CAP, type AdviceState } from "./advice.ts";
+import { assessHandoff, cancelAdvice, decideAdvice, deliverAdvice, emptyAdvice, FREE_KEY, parseConsultTask, requestConsult, validAdviceState, CONSULT_CAP, type AdviceState } from "./advice.ts";
 import { reserveReview, reviewCurrent, validReviews, REVIEW_CAP, type Review } from "./reviews.ts";
 import { listAgents, readExit, stateDir } from "../pi-sub/state.ts";
 import { parseSubagentResultDetails, parseWakeDetails, type ParsedWakeBlock, type RedactedWakeBlock, type WakeBlockBase } from "../pi-sub/runtime.ts";
@@ -1049,7 +1049,7 @@ export default function daily(pi: ExtensionAPI) {
   // record the user's decision on delivered advice; `cancel` clears an uncertain launch.
   // Consultations never switch the parent model.
   pi.registerCommand("daily-advice", {
-    description: "Configured planner adviser for one unresolved v2 question: /daily-advice consult <KEY> <trigger> <question> | adopt <KEY> | reject <KEY> | cancel <KEY>",
+    description: "Configured planner adviser for one unresolved v2 question: /daily-advice consult <KEY> <trigger> <question> | adopt <KEY> | reject <KEY> | cancel <KEY>. Free questions need no arming: launch planner with label advice:free in an active user turn",
     handler: async (args, ctx) => {
       const fail = (m: string) => ctx.ui.notify(m, "warning");
       try {
@@ -1464,14 +1464,18 @@ export default function daily(pi: ExtensionAPI) {
         return stale("planner did not complete; rejected, error text not stored");
       }
       if (active?.mode !== "v2") return stale("late advice after v1 rollback");
+      // Free advice has no queue item; its own recorded evidence/owner keep delivery from going falsely stale.
+      const free = record.taskKey === FREE_KEY;
       let candidate: ReturnType<typeof queue>["candidates"][number] | undefined;
-      try {
-        current();
-        const q = queue();
-        if (!q.error) candidate = q.candidates.find(c => c.key === record.taskKey && !c.reason);
-      } catch { candidate = undefined; }
+      if (!free) {
+        try {
+          current();
+          const q = queue();
+          if (!q.error) candidate = q.candidates.find(c => c.key === record.taskKey && !c.reason);
+        } catch { candidate = undefined; }
+      }
       const delivered = deliverAdvice(advice, { cacheKey: record.cacheKey, advice: part, model, planner: config.planner,
-        evidenceRevision: candidate?.revision ?? "", owner: candidate?.run?.owner ?? "", segment: active.segment, mode: active.mode });
+        evidenceRevision: free ? record.evidenceRevision : candidate?.revision ?? "", owner: free ? record.owner : candidate?.run?.owner ?? "", segment: active.segment, mode: active.mode });
       advice = delivered.state;
       saveAdvice();
       if (delivered.action !== "delivered") { outcome(delivered.action === "rejected" ? "rejected" : "stale"); return stale(delivered.reason); }
@@ -1627,24 +1631,28 @@ export default function daily(pi: ExtensionAPI) {
           if (!watch.holdsLock() || !active?.watching || `${ctx.model?.provider}/${ctx.model?.id}` !== config.orchestrator ||
             !ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === config.orchestrator))
             return { block: true, reason: "Check v2 watcher, ownership and parent model" };
-          const candidate = queue(liveModels(ctx)).candidates.find(c => c.key === key);
-          if (!candidate || candidate.reason)
+          // advice:free is a free-form question in an active user turn: no queue item, no arming,
+          // multi-line allowed; every other gate (model, watcher, interactive, cap, inflight) stays.
+          const free = key === FREE_KEY;
+          const candidate = free ? undefined : queue(liveModels(ctx)).candidates.find(c => c.key === key);
+          if (!free && (!candidate || candidate.reason))
             return { block: true, reason: `No advice for ${key}: ${candidate?.reason ?? "not on today's queue"} (externally owned and disputed items are excluded)` };
           const parsed = parseConsultTask(consultInput.task ?? "");
-          const armed = advice.armed;
+          const armed = free ? undefined : advice.armed;
           const armedForSame = armed?.taskKey === key;
           if (armedForSame && armed?.question && parsed.question && armed.question.trim() !== parsed.question.trim())
             return { block: true, reason: "Question does not match the armed consultation" };
           // Manual arming is one launch path; a real active user turn lets the parent auto-launch.
           // Packet `Interactive: yes` alone never authorizes; armed-for-another-key neither blocks nor lends its question/trigger.
-          const question = parsed.question ?? (armedForSame ? armed?.question : undefined) ?? "";
-          const trigger = parsed.trigger ?? (armedForSame ? armed?.trigger : undefined) ?? "";
-          const interactive = parsed.interactive && (armedForSame || watch.autoConsultAllowed());
+          const question = free ? (parsed.question ?? (consultInput.task ?? "").trim())
+            : (parsed.question ?? (armedForSame ? armed?.question : undefined) ?? "");
+          const trigger = free ? "user" : (parsed.trigger ?? (armedForSame ? armed?.trigger : undefined) ?? "");
+          const interactive = free ? watch.autoConsultAllowed() : (parsed.interactive && (armedForSame || watch.autoConsultAllowed()));
           const pool = liveModels(ctx);
           const plannerAvailable = pool.includes(config.planner) &&
             ctx.modelRegistry.getAvailable().some(m => `${m.provider}/${m.id}` === config.planner);
-          const consulted = requestConsult(advice, { taskKey: key, evidenceRevision: candidate.revision, question,
-            trigger, owner: candidate.run?.owner ?? "", segment: active.segment,
+          const consulted = requestConsult(advice, { taskKey: key, evidenceRevision: candidate?.revision ?? "", question,
+            trigger, owner: free ? "main" : candidate?.run?.owner ?? "", segment: active.segment,
             interactive, plannerAvailable });
           advice = consulted.state;
           if (consulted.action === "start" && consulted.record) {

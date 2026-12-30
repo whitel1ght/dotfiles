@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 // fallback to another model is never planner advice.
 
 export const CONSULT_CAP = 10; // counted consultations per day, not inference requests
+export const FREE_KEY = "free"; // advice:free — free-form question to the planner, no queue item or arming
 
 export const CONSULT_TRIGGERS = ["conflict", "scope", "design", "diagnosis", "user"] as const;
 export type ConsultTrigger = typeof CONSULT_TRIGGERS[number];
@@ -64,7 +65,8 @@ export function requestConsult(state: AdviceState, req: ConsultRequest):
     ({ state: { ...state, records, consultations }, action, record, reason });
   if (!validTrigger(req.trigger))
     return done("blocked" as never, `Consultation needs an explicit unresolved trigger (${CONSULT_TRIGGERS.join(", ")}); routine tickets, retries, reviews and wakes never consult`);
-  if (!req.question.trim() || /[\r\n]/.test(req.question.trim()))
+  // Free-form advice may be multi-line; keyed consultations keep the one-line question rule.
+  if (!req.question.trim() || (req.taskKey !== FREE_KEY && /[\r\n]/.test(req.question.trim())))
     return done("blocked" as never, "Consultation needs exactly one specific question on one line");
   if (req.owner !== "main")
     return done("blocked" as never, "Externally owned items are excluded from advice");

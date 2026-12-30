@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { mock } from "node:test";
-import { assessHandback, assessHandoff, buildPacket, cancelAdvice, CONSULT_CAP, decideAdvice, deliverAdvice, emptyAdvice, ownershipDisputed, parseConsultTask, requestConsult, validAdviceState, type AdviceState, type ConsultRequest } from "./advice.ts";
+import { assessHandback, assessHandoff, buildPacket, cancelAdvice, CONSULT_CAP, decideAdvice, deliverAdvice, emptyAdvice, FREE_KEY, ownershipDisputed, parseConsultTask, requestConsult, validAdviceState, type AdviceState, type ConsultRequest } from "./advice.ts";
 import daily from "./index.ts";
 import { v2Defaults } from "./models.ts";
 import { reconcileQueue } from "./queue.ts";
@@ -24,6 +24,42 @@ test("consultation gates: routine triggers, external owner, background flagging,
   assert.equal(flagged.state.consultations, 0, "background flagging never spends a consultation");
   assert.equal(start(emptyAdvice(), { question: "One?\nTwo?" }).action, "blocked");
   assert.equal(start(emptyAdvice(), { question: "  " }).action, "blocked");
+});
+
+test("free-form advice: multi-line question starts; interactive, cap, one-inflight and dedupe/reuse still gate", () => {
+  const freeReq = (over: Partial<ConsultRequest> = {}): ConsultRequest =>
+    req({ taskKey: FREE_KEY, evidenceRevision: "", question: "How should I think about this?\nSome context.", trigger: "user", ...over });
+  const freeDeliver = (s: AdviceState, cacheKey: string) => deliverAdvice(s, { cacheKey, advice: "Answer.", model: v2Defaults.planner,
+    planner: v2Defaults.planner, evidenceRevision: "", owner: "main", segment: seg, mode: "v2" });
+  const a = requestConsult(emptyAdvice(), freeReq());
+  assert.equal(a.action, "start", "free multi-line question starts");
+  assert.equal(a.record!.taskKey, FREE_KEY);
+  assert.equal(a.record!.trigger, "user");
+  assert.equal(requestConsult(emptyAdvice(), freeReq({ question: "  " })).action, "blocked", "free question still needs content");
+  const flagged = requestConsult(emptyAdvice(), freeReq({ interactive: false }));
+  assert.equal(flagged.action, "flagged");
+  assert.equal(flagged.state.consultations, 0, "background flagging never spends a consultation");
+  assert.equal(requestConsult(a.state, freeReq()).action, "duplicate");
+  const other = requestConsult(a.state, freeReq({ question: "Another free question?" }));
+  assert.equal(other.action, "blocked");
+  assert.match(other.reason, /One consultation in flight at a time globally/);
+  assert.equal(start(a.state).action, "blocked", "free inflight blocks keyed consults too");
+  const delivered = freeDeliver(a.state, a.record!.cacheKey);
+  assert.equal(delivered.action, "delivered");
+  const reused = requestConsult(delivered.state, freeReq());
+  assert.equal(reused.action, "reuse");
+  assert.equal(reused.state.consultations, 1, "reuse is not a new consultation");
+  let s = emptyAdvice();
+  for (let i = 0; i < CONSULT_CAP; i++) {
+    const r = requestConsult(s, freeReq({ question: `Free question ${i}?` }));
+    assert.equal(r.action, "start");
+    const d = freeDeliver(r.state, r.record!.cacheKey);
+    assert.equal(d.action, "delivered");
+    s = d.state;
+  }
+  const over = requestConsult(s, freeReq({ question: "Over cap free?" }));
+  assert.equal(over.action, "parked");
+  assert.match(over.reason, /cap/);
 });
 
 test("cache, one in flight, invalidation on evidence and ownership change", () => {
@@ -556,4 +592,96 @@ test("v2 auto-consult: active user turn launches configured planner and tells us
   assert.equal(savedAdvice().consultations, CONSULT_CAP);
   assert.match(consultCall("ecfx-60", "Over cap?").reason, /cap 10\/day/);
   assert.equal(savedAdvice().consultations, CONSULT_CAP, "over-cap auto attempt spends nothing");
+});
+
+test("v2 free-form advice: advice:free needs no queue item or arm, delivers without a candidate; keyed mismatch still blocks; cancel free works", async t => {
+  const root = mkdtempSync(join(tmpdir(), "daily-free-advice-"));
+  const old = { ...process.env };
+  Object.assign(process.env, { HOME: root, DOTFILES_DIR: root, WIKI_DIR: root, PATH: root, DECISIONS_DIR: root,
+    RUN_DAY_DATE: today, RUN_DAY_STATE_DIR: root, PI_SUB_STATE_DIR: root });
+  delete process.env.PI_SUBAGENT;
+  t.after(() => {
+    for (const k of ["HOME", "DOTFILES_DIR", "WIKI_DIR", "PATH", "DECISIONS_DIR", "RUN_DAY_DATE", "RUN_DAY_STATE_DIR", "PI_SUB_STATE_DIR"])
+      if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k];
+    if (old.PI_SUBAGENT === undefined) delete process.env.PI_SUBAGENT; else process.env.PI_SUBAGENT = old.PI_SUBAGENT;
+    rmSync(root, { force: true, recursive: true });
+  });
+  mkdirSync(join(root, "diary"), { recursive: true });
+  writeFileSync(join(root, "diary", `${today}.md`), plan("- [ ] ECFX-60 fix"));
+  writeFileSync(join(root, `${today}.md`), [`# run-day ${today}`, "max_agents: 2", "priority: -", row("ecfx-60"), "notes:"].join("\n"));
+
+  const entries: any[] = [], notices: string[] = [];
+  const parent = { provider: "opencode-go", id: "deepseek-v4.1-flash" };
+  const qwen = { provider: "qwen-token-plan-individual", id: "qwen4-max" };
+  const worker = { provider: "opencode-go", id: "muse-ember-1.1" };
+  const allModels = [parent, qwen, worker];
+  const ctx: any = { sessionManager: { getSessionId: () => "owner", getEntries: () => entries, getBranch: () => entries },
+    model: parent, scopedModels: allModels.map(model => ({ model })),
+    modelRegistry: { getAvailable: () => allModels }, isIdle: () => true, hasPendingMessages: () => false,
+    ui: { notify: (s: string) => notices.push(s) } };
+  const hub = handlerHub();
+  let watchTool: any; const commands = new Map<string, any>();
+  daily({ on: hub.add, registerTool(def: any) { if (def.name === "run_day_watch") watchTool = def; },
+    registerCommand(name: string, def: any) { commands.set(name, def); }, registerEntryRenderer() {},
+    setModel: async (m: any) => { ctx.model = m; return true; }, setThinkingLevel() {},
+    appendEntry(customType: string, data: unknown) { entries.push({ type: "custom", customType, data }); },
+    events: { emit() {} }, sendMessage() {}, sendUserMessage() {}, getSessionName: () => undefined, setSessionName() {} } as never);
+  const h = hub.handlers;
+  await h.session_start({ reason: "startup" }, ctx);
+  t.after(() => h.session_shutdown?.({}, ctx));
+  const input = (text: string, source = "interactive") => h.input({ text, source }, ctx);
+  const savedAdvice = () => entries.filter((e: any) => e.customType === "daily-advice").at(-1)?.data;
+  const freeQuestion = "What is the best way to structure this?\nHere is some context.";
+  const freeCall = (task: string, id: string, model = v2Defaults.planner) =>
+    h.tool_call({ toolName: "subagent", toolCallId: id, input: { role: "planner", model, label: "advice:free", task } }, ctx);
+  const keyedCall = (question: string, id: string) =>
+    h.tool_call({ toolName: "subagent", toolCallId: id, input: { role: "planner", model: v2Defaults.planner, label: "advice:ecfx-60",
+      task: buildPacket({ objective: "Fix ECFX-60", question, trigger: "design" }) } }, ctx);
+  const result = (callId: string, id: string) =>
+    h.tool_result({ toolName: "subagent", toolCallId: callId, input: {}, isError: false, details: { id } }, ctx);
+  const wake = (label: string, id: string, text = "recommendation") => ({ message: { role: "custom", customType: "pi-sub",
+    content: `[pi-sub] #1 planner (${v2Defaults.planner}) done in 1m0s · ${label}\n${text}\nresult: /tmp/${id}/result.md   activity: /tmp/${id}/events.jsonl` } });
+
+  await input("/run-day --v2");
+  await input("go ahead");
+  await watchTool.execute("w", { action: "start" });
+
+  // No queue item "free" and nothing armed: a multi-line free question launches; the model gate stays.
+  assert.match(freeCall(freeQuestion, "c-free-bad-model", "opencode-go/deepseek-v4.1-flash").reason, /Planner must be/);
+  assert.equal(freeCall(freeQuestion, "c-free-1"), undefined, "free multi-line question launches with no queue item or arm");
+  assert.match(notices.at(-1)!, /Advice: consulting .* on FREE \(user\)/);
+  assert.equal(savedAdvice().consultations, 1);
+  assert.equal(savedAdvice().records[0].taskKey, FREE_KEY);
+  assert.equal(savedAdvice().records[0].trigger, "user");
+  result("c-free-1", "jobFree1");
+  assert.equal(h.message_end(wake("advice:free", "jobFree1", "free-form answer"), ctx), undefined, "free completion delivered with no queue candidate");
+  assert.equal(savedAdvice().records[0].status, "delivered");
+  assert.match(savedAdvice().records[0].advice, /free-form answer/);
+  assert.match(freeCall(freeQuestion, "c-free-reuse").reason, /Unchanged planner advice reused/);
+
+  // Watcher/background/extension turns never authorize a free launch.
+  h.agent_end({ messages: [] }, ctx);
+  assert.match(freeCall("Background free question?", "c-free-bg").reason, /Background event flagged/);
+  await input("real user turn");
+  await input("extension injected", "extension");
+  assert.match(freeCall("Extension free question?", "c-free-ext").reason, /Background event flagged/);
+  await input("real user again");
+
+  // Another key armed with a different question neither blocks free nor is consumed by it.
+  await commands.get("daily-advice").handler("consult ECFX-60 design Armed question?", ctx);
+  assert.equal(freeCall("A totally different free question?", "c-free-2"), undefined, "free launches despite another key's arm");
+  result("c-free-2", "jobFree2");
+  assert.equal(h.message_end(wake("advice:free", "jobFree2"), ctx), undefined);
+  // Regression: the arm survived the free launch — keyed armed-question mismatch still blocks;
+  // the matching armed question launches and consumes the arm.
+  assert.match(keyedCall("Different question?", "c-keyed-mismatch").reason, /Question does not match the armed consultation/);
+  assert.equal(keyedCall("Armed question?", "c-keyed-armed"), undefined);
+  result("c-keyed-armed", "jobKeyed");
+  assert.equal(h.message_end(wake("advice:ecfx-60", "jobKeyed"), ctx), undefined);
+
+  // cancel free clears an uncertain launch without needing a queue item.
+  assert.equal(freeCall("Uncertain free question?", "c-free-cancel"), undefined);
+  await commands.get("daily-advice").handler("cancel free", ctx);
+  assert.match(notices.at(-1)!, /Cancelled 1 uncertain consultation/);
+  assert.equal(savedAdvice().records.find((r: any) => r.call === "c-free-cancel").status, "cancelled");
 });
